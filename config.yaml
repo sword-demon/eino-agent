@@ -1,0 +1,24 @@
+server:
+  addr: "127.0.0.1:8088"
+  shutdown_timeout: 10s
+
+sqlite:
+  path: "./data/agent.db"
+
+deepseek:
+  base_url: "https://api.deepseek.com/v1"
+  model: "deepseek-flash"
+  timeout: 60s
+
+workspace:
+  root: "./workspace"
+
+history:
+  max_messages: 20
+
+agent:
+  max_iterations: 20
+
+logging:
+  level: "info"
+  format: "text"

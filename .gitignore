@@ -1,0 +1,14 @@
+.env
+
+# Runtime data and user projects stay out of git.
+/data/*
+!/data/.gitkeep
+/workspace/*
+!/workspace/.gitkeep
+
+*.db
+*.db-shm
+*.db-wal
+
+# Test coverage output.
+/cover.out

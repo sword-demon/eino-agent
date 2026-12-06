@@ -1,0 +1,129 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/cloudwego/eino-ext/components/model/openai"
+	"github.com/gin-gonic/gin"
+
+	"eino-agent/internal/agent"
+	"eino-agent/internal/config"
+	"eino-agent/internal/conversation"
+	"eino-agent/internal/httpx"
+	"eino-agent/internal/store"
+)
+
+var (
+	version = "0.1.0"
+	commit  = "unknown"
+	builtAt = "unknown"
+)
+
+func main() {
+	if err := run(); err != nil {
+		slog.Error("server exited", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+
+	gin.SetMode(gin.ReleaseMode)
+
+	logger, err := newLogger(cfg.Logging)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(logger)
+
+	st, err := store.Open(cfg.SQLite.Path)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := st.Close(); err != nil {
+			logger.Error("close store", "error", err)
+		}
+	}()
+
+	chatModel, err := openai.NewChatModel(context.Background(), &openai.ChatModelConfig{
+		APIKey:  cfg.DeepSeek.APIKey,
+		BaseURL: cfg.DeepSeek.BaseURL,
+		Model:   cfg.DeepSeek.Model,
+		Timeout: cfg.DeepSeek.Timeout,
+	})
+	if err != nil {
+		return fmt.Errorf("build deepseek chat model: %w", err)
+	}
+
+	mainAgent, err := agent.New(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations)
+	if err != nil {
+		return err
+	}
+	service := conversation.New(st, mainAgent, logger)
+	router := httpx.NewRouter(httpx.Deps{
+		Chat:    service,
+		Logger:  logger,
+		Version: version,
+		Commit:  commit,
+		BuiltAt: builtAt,
+	})
+
+	server := &http.Server{
+		Addr:              cfg.Server.Addr,
+		Handler:           router,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	serverErr := make(chan error, 1)
+	go func() {
+		logger.Info("server listening", "addr", cfg.Server.Addr, "version", version)
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
+		}
+	}()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	select {
+	case err := <-serverErr:
+		return fmt.Errorf("serve: %w", err)
+	case <-ctx.Done():
+		logger.Info("shutdown signal received")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("shutdown server: %w", err)
+	}
+	logger.Info("server stopped")
+	return nil
+}
+
+func newLogger(cfg config.LoggingConfig) (*slog.Logger, error) {
+	level, err := config.ParseLogLevel(cfg.Level)
+	if err != nil {
+		return nil, err
+	}
+	options := &slog.HandlerOptions{Level: level}
+	if strings.EqualFold(cfg.Format, "json") {
+		return slog.New(slog.NewJSONHandler(os.Stdout, options)), nil
+	}
+	return slog.New(slog.NewTextHandler(os.Stdout, options)), nil
+}
