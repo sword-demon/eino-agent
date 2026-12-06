@@ -11,6 +11,8 @@ import (
 )
 
 func (h *handler) chatHandler(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, h.maxBodyBytes)
+
 	var request dto.ChatRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
 		c.JSON(http.StatusOK, dto.Error(dto.CodeBadRequest, "invalid request body", traceID(c)))

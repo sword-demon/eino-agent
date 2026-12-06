@@ -17,6 +17,21 @@ import (
 // ErrNotFound is returned when a requested record does not exist.
 var ErrNotFound = errors.New("record not found")
 
+const defaultSessionTitle = "新会话"
+
+// Role identifies who authored a chat message.
+type Role string
+
+const (
+	RoleUser      Role = "user"
+	RoleAssistant Role = "assistant"
+)
+
+// Valid reports whether the role is one the P1 store accepts.
+func (r Role) Valid() bool {
+	return r == RoleUser || r == RoleAssistant
+}
+
 // Store owns the SQLite connection and the P1 persistence operations.
 type Store struct {
 	db *gorm.DB
@@ -33,7 +48,7 @@ type Session struct {
 type Message struct {
 	ID           string    `gorm:"primaryKey;type:text"`
 	SessionID    string    `gorm:"index;not null"`
-	Role         string    `gorm:"not null"`
+	Role         Role      `gorm:"not null"`
 	Content      string    `gorm:"not null"`
 	RenderEvents string    `gorm:"type:text;not null;default:''"`
 	CreatedAt    time.Time `gorm:"not null"`
@@ -44,10 +59,17 @@ func (Message) TableName() string {
 }
 
 // Open creates the SQLite file and applies the P1 schema.
-func Open(path string) (*Store, error) {
+func Open(path string, busyTimeout time.Duration) (*Store, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, errors.New("sqlite path is required")
+	}
+	if busyTimeout <= 0 {
+		return nil, errors.New("sqlite busy timeout must be positive")
+	}
+	busyMillis := busyTimeout.Milliseconds()
+	if busyMillis < 1 {
+		busyMillis = 1
 	}
 	if path != ":memory:" {
 		dir := filepath.Dir(path)
@@ -75,7 +97,7 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("sqlite path %q: ping: %w", path, err)
 	}
 	for _, pragma := range []string{
-		"PRAGMA busy_timeout = 5000",
+		fmt.Sprintf("PRAGMA busy_timeout = %d", busyMillis),
 		"PRAGMA journal_mode = WAL",
 		"PRAGMA foreign_keys = ON",
 	} {
@@ -108,7 +130,7 @@ func (s *Store) CreateSession(ctx context.Context, userID string) (*Session, err
 	session := &Session{
 		ID:        uuid.NewString(),
 		UserID:    userID,
-		Title:     "新会话",
+		Title:     defaultSessionTitle,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
@@ -130,22 +152,27 @@ func (s *Store) GetSession(ctx context.Context, id string) (*Session, error) {
 	return &session, nil
 }
 
-func (s *Store) ListSessions(ctx context.Context) ([]Session, error) {
+func (s *Store) ListSessions(ctx context.Context, userID string) ([]Session, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil, errors.New("user id is required")
+	}
 	var sessions []Session
-	if err := s.db.WithContext(ctx).Order("created_at DESC").Find(&sessions).Error; err != nil {
+	if err := s.db.WithContext(ctx).
+		Where("user_id = ?", userID).
+		Order("created_at DESC").
+		Find(&sessions).Error; err != nil {
 		return nil, fmt.Errorf("list sessions: %w", err)
 	}
 	return sessions, nil
 }
 
-func (s *Store) AppendMessage(ctx context.Context, sessionID, role, content string) (*Message, error) {
+func (s *Store) AppendMessage(ctx context.Context, sessionID string, role Role, content string) (*Message, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
 		return nil, errors.New("session id is required")
 	}
-	switch role {
-	case "user", "assistant":
-	default:
+	if !role.Valid() {
 		return nil, fmt.Errorf("unsupported message role %q", role)
 	}
 

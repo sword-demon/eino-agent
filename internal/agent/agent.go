@@ -17,6 +17,8 @@ type Agent struct {
 	runner *adk.Runner
 }
 
+const mainAgentName = "compose"
+
 // New builds the main agent around an injected chat model. Tests supply a fake
 // model; production supplies the DeepSeek-backed OpenAI-compatible model.
 func New(ctx context.Context, chatModel model.BaseModel[*schema.Message], instruction string, maxIterations int) (*Agent, error) {
@@ -24,11 +26,11 @@ func New(ctx context.Context, chatModel model.BaseModel[*schema.Message], instru
 		return nil, errors.New("chat model is required")
 	}
 	if maxIterations <= 0 {
-		maxIterations = 20
+		return nil, errors.New("max iterations must be positive")
 	}
 
 	mainAgent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
-		Name:          "edu_agent_code",
+		Name:          mainAgentName,
 		Description:   "代码学习与项目分析助手",
 		Instruction:   instruction,
 		Model:         chatModel,
@@ -47,45 +49,10 @@ func (a *Agent) Chat(ctx context.Context, input string) (string, error) {
 		return "", errors.New("input is required")
 	}
 
-	iterator := a.runner.Query(ctx, input)
-	var reply string
-	for {
-		event, ok := iterator.Next()
-		if !ok {
-			break
-		}
-		if event == nil {
-			continue
-		}
-		if event.Err != nil {
-			return "", fmt.Errorf("agent run: %w", event.Err)
-		}
-		if event.Output == nil || event.Output.MessageOutput == nil {
-			continue
-		}
-
-		output := event.Output.MessageOutput
-		if output.IsStreaming {
-			if output.MessageStream == nil {
-				continue
-			}
-			text, err := drainStream(output.MessageStream)
-			if err != nil {
-				return "", err
-			}
-			if text != "" {
-				reply = text
-			}
-			continue
-		}
-		if output.Message == nil || output.Message.Role != schema.Assistant {
-			continue
-		}
-		if output.Message.Content != "" {
-			reply = output.Message.Content
-		}
+	reply, err := consumeEvents(a.runner.Query(ctx, input))
+	if err != nil {
+		return "", err
 	}
-
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -93,6 +60,48 @@ func (a *Agent) Chat(ctx context.Context, input string) (string, error) {
 		return "", errors.New("agent returned an empty response")
 	}
 	return reply, nil
+}
+
+func consumeEvents(iterator *adk.AsyncIterator[*adk.AgentEvent]) (string, error) {
+	var reply string
+	for {
+		event, ok := iterator.Next()
+		if !ok {
+			break
+		}
+		text, err := eventReply(event)
+		if err != nil {
+			return "", err
+		}
+		if text != "" {
+			reply = text
+		}
+	}
+	return reply, nil
+}
+
+func eventReply(event *adk.AgentEvent) (string, error) {
+	if event == nil {
+		return "", nil
+	}
+	if event.Err != nil {
+		return "", fmt.Errorf("agent run: %w", event.Err)
+	}
+	if event.Output == nil || event.Output.MessageOutput == nil {
+		return "", nil
+	}
+
+	output := event.Output.MessageOutput
+	if output.IsStreaming {
+		if output.MessageStream == nil {
+			return "", nil
+		}
+		return drainStream(output.MessageStream)
+	}
+	if output.Message == nil || output.Message.Role != schema.Assistant {
+		return "", nil
+	}
+	return output.Message.Content, nil
 }
 
 func drainStream(stream *schema.StreamReader[*schema.Message]) (string, error) {

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -50,7 +51,7 @@ func newTestRouter(t *testing.T, chatModel model.BaseModel[*schema.Message]) (ht
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
-	st, err := store.Open(filepath.Join(t.TempDir(), "agent.db"))
+	st, err := store.Open(filepath.Join(t.TempDir(), "agent.db"), 5*time.Second)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -64,13 +65,19 @@ func newTestRouter(t *testing.T, chatModel model.BaseModel[*schema.Message]) (ht
 	if err != nil {
 		t.Fatalf("build agent: %v", err)
 	}
-	service := conversation.New(st, assistant, testLogger())
+	service, err := conversation.New(st, assistant, testLogger())
+	if err != nil {
+		t.Fatalf("build conversation service: %v", err)
+	}
 	return httpx.NewRouter(httpx.Deps{
-		Chat:    service,
-		Logger:  testLogger(),
-		Version: "test-version",
-		Commit:  "test-commit",
-		BuiltAt: "2026-12-07T00:00:00Z",
+		Chat:   service,
+		Logger: testLogger(),
+		Build: dto.BuildInfo{
+			Version: "test-version",
+			Commit:  "test-commit",
+			BuiltAt: "2026-12-07T00:00:00Z",
+		},
+		MaxBodyBytes: 1 << 20,
 	}), st
 }
 
@@ -135,10 +142,10 @@ func TestChatCreatesSessionAndPersistsMessages(t *testing.T) {
 	if len(messages) != 2 {
 		t.Fatalf("message count = %d, want 2", len(messages))
 	}
-	if messages[0].Role != "user" || messages[0].Content != "hello" {
+	if messages[0].Role != store.RoleUser || messages[0].Content != "hello" {
 		t.Fatalf("first message = %+v, want user hello", messages[0])
 	}
-	if messages[1].Role != "assistant" || messages[1].Content != "fake reply" {
+	if messages[1].Role != store.RoleAssistant || messages[1].Content != "fake reply" {
 		t.Fatalf("second message = %+v, want assistant fake reply", messages[1])
 	}
 	if envelope.Data.MessageID != messages[1].ID {
@@ -180,7 +187,7 @@ func TestChatModelFailureKeepsUserMessageAndOmitsAssistantMessage(t *testing.T) 
 		t.Fatal("response leaked the upstream error")
 	}
 
-	sessions, err := st.ListSessions(context.Background())
+	sessions, err := st.ListSessions(context.Background(), conversation.DemoUserID)
 	if err != nil {
 		t.Fatalf("list sessions: %v", err)
 	}
@@ -191,7 +198,7 @@ func TestChatModelFailureKeepsUserMessageAndOmitsAssistantMessage(t *testing.T) 
 	if err != nil {
 		t.Fatalf("list messages: %v", err)
 	}
-	if len(messages) != 1 || messages[0].Role != "user" {
+	if len(messages) != 1 || messages[0].Role != store.RoleUser {
 		t.Fatalf("messages = %+v, want exactly one user message", messages)
 	}
 }
@@ -205,7 +212,7 @@ func TestChatRejectsEmptyContentWithoutCreatingSession(t *testing.T) {
 	if envelope.Code != 400 {
 		t.Fatalf("code = %d, want 400", envelope.Code)
 	}
-	sessions, err := st.ListSessions(context.Background())
+	sessions, err := st.ListSessions(context.Background(), conversation.DemoUserID)
 	if err != nil {
 		t.Fatalf("list sessions: %v", err)
 	}
@@ -223,7 +230,25 @@ func TestChatRejectsTooLongContent(t *testing.T) {
 	if envelope.Code != 400 {
 		t.Fatalf("code = %d, want 400", envelope.Code)
 	}
-	sessions, err := st.ListSessions(context.Background())
+	sessions, err := st.ListSessions(context.Background(), conversation.DemoUserID)
+	if err != nil {
+		t.Fatalf("list sessions: %v", err)
+	}
+	if len(sessions) != 0 {
+		t.Fatalf("session count = %d, want 0", len(sessions))
+	}
+}
+
+func TestChatRejectsOversizedBody(t *testing.T) {
+	fake := &fakeModel{reply: "unused"}
+	handler, st := newTestRouter(t, fake)
+
+	body := fmt.Sprintf(`{"content":%q}`, strings.Repeat("a", (1<<20)+1))
+	envelope := decodeEnvelope(t, postChat(t, handler, body, nil))
+	if envelope.Code != 400 {
+		t.Fatalf("code = %d, want 400", envelope.Code)
+	}
+	sessions, err := st.ListSessions(context.Background(), conversation.DemoUserID)
 	if err != nil {
 		t.Fatalf("list sessions: %v", err)
 	}
@@ -257,7 +282,7 @@ func TestChatReusesSessionAndSendsOnlyCurrentTurn(t *testing.T) {
 	if len(messages) != 4 {
 		t.Fatalf("message count = %d, want 4", len(messages))
 	}
-	if messages[2].Role != "user" || messages[2].Content != "two" {
+	if messages[2].Role != store.RoleUser || messages[2].Content != "two" {
 		t.Fatalf("third message = %+v, want user two", messages[2])
 	}
 
@@ -276,7 +301,7 @@ func TestChatRejectsUnknownSession(t *testing.T) {
 	if envelope.Code != 400 {
 		t.Fatalf("code = %d, want 400", envelope.Code)
 	}
-	sessions, err := st.ListSessions(context.Background())
+	sessions, err := st.ListSessions(context.Background(), conversation.DemoUserID)
 	if err != nil {
 		t.Fatalf("list sessions: %v", err)
 	}
@@ -313,7 +338,7 @@ func TestChatRejectsInvalidJSON(t *testing.T) {
 	if envelope.Code != 400 {
 		t.Fatalf("code = %d, want 400", envelope.Code)
 	}
-	sessions, err := st.ListSessions(context.Background())
+	sessions, err := st.ListSessions(context.Background(), conversation.DemoUserID)
 	if err != nil {
 		t.Fatalf("list sessions: %v", err)
 	}
@@ -324,7 +349,7 @@ func TestChatRejectsInvalidJSON(t *testing.T) {
 
 func TestChatReturnsInternalErrorWhenServiceMissing(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	handler := httpx.NewRouter(httpx.Deps{Logger: testLogger(), Version: "test-version"})
+	handler := httpx.NewRouter(httpx.Deps{Logger: testLogger(), Build: dto.BuildInfo{Version: "test-version"}})
 
 	envelope := decodeEnvelope(t, postChat(t, handler, `{"content":"hello"}`, nil))
 	if envelope.Code != 500 {
@@ -339,7 +364,7 @@ func TestChatReturnsInternalErrorWhenModelReturnsEmptyResponse(t *testing.T) {
 	if envelope.Code != 500 {
 		t.Fatalf("code = %d, want 500", envelope.Code)
 	}
-	sessions, err := st.ListSessions(context.Background())
+	sessions, err := st.ListSessions(context.Background(), conversation.DemoUserID)
 	if err != nil {
 		t.Fatalf("list sessions: %v", err)
 	}
@@ -350,7 +375,7 @@ func TestChatReturnsInternalErrorWhenModelReturnsEmptyResponse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list messages: %v", err)
 	}
-	if len(messages) != 1 || messages[0].Role != "user" {
+	if len(messages) != 1 || messages[0].Role != store.RoleUser {
 		t.Fatalf("messages = %+v, want exactly one user message", messages)
 	}
 }
@@ -367,8 +392,8 @@ func TestHealthAndVersion(t *testing.T) {
 	version := httptest.NewRecorder()
 	handler.ServeHTTP(version, httptest.NewRequest(http.MethodGet, "/api/version", nil))
 	var envelope struct {
-		Code int                 `json:"code"`
-		Data dto.VersionResponse `json:"data"`
+		Code int           `json:"code"`
+		Data dto.BuildInfo `json:"data"`
 	}
 	if err := json.Unmarshal(version.Body.Bytes(), &envelope); err != nil {
 		t.Fatalf("decode version: %v", err)

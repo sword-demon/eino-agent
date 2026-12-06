@@ -26,7 +26,7 @@ var (
 type Store interface {
 	CreateSession(ctx context.Context, userID string) (*store.Session, error)
 	GetSession(ctx context.Context, id string) (*store.Session, error)
-	AppendMessage(ctx context.Context, sessionID, role, content string) (*store.Message, error)
+	AppendMessage(ctx context.Context, sessionID string, role store.Role, content string) (*store.Message, error)
 }
 
 // Chatter is the agent capability the conversation service needs.
@@ -40,11 +40,17 @@ type Service struct {
 	logger  *slog.Logger
 }
 
-func New(st Store, chatter Chatter, logger *slog.Logger) *Service {
+func New(st Store, chatter Chatter, logger *slog.Logger) (*Service, error) {
+	if st == nil {
+		return nil, errors.New("store is required")
+	}
+	if chatter == nil {
+		return nil, errors.New("chatter is required")
+	}
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Service{store: st, chatter: chatter, logger: logger}
+	return &Service{store: st, chatter: chatter, logger: logger}, nil
 }
 
 type ChatInput struct {
@@ -62,10 +68,6 @@ type ChatOutput struct {
 // Chat persists the user turn, asks the agent, then persists the assistant
 // turn. A model failure keeps the user message and creates no assistant message.
 func (s *Service) Chat(ctx context.Context, input ChatInput) (*ChatOutput, error) {
-	if s.store == nil || s.chatter == nil {
-		return nil, errors.New("conversation service is not configured")
-	}
-
 	content := input.Content
 	if strings.TrimSpace(content) == "" {
 		return nil, ErrEmptyContent
@@ -84,7 +86,7 @@ func (s *Service) Chat(ctx context.Context, input ChatInput) (*ChatOutput, error
 		return nil, err
 	}
 
-	if _, err := s.store.AppendMessage(ctx, session.ID, "user", content); err != nil {
+	if _, err := s.store.AppendMessage(ctx, session.ID, store.RoleUser, content); err != nil {
 		return nil, fmt.Errorf("save user message: %w", err)
 	}
 
@@ -93,7 +95,7 @@ func (s *Service) Chat(ctx context.Context, input ChatInput) (*ChatOutput, error
 		return nil, fmt.Errorf("chat: %w", err)
 	}
 
-	assistant, err := s.store.AppendMessage(ctx, session.ID, "assistant", reply)
+	assistant, err := s.store.AppendMessage(ctx, session.ID, store.RoleAssistant, reply)
 	if err != nil {
 		return nil, fmt.Errorf("save assistant message: %w", err)
 	}

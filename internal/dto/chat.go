@@ -11,7 +11,7 @@ type ChatResponse struct {
 	Content   string `json:"content"`
 }
 
-type VersionResponse struct {
+type BuildInfo struct {
 	Version   string `json:"version"`
 	Commit    string `json:"commit"`
 	GoVersion string `json:"go_version"`

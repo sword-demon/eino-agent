@@ -1,9 +1,15 @@
 server:
   addr: "127.0.0.1:8088"
   shutdown_timeout: 10s
+  read_header_timeout: 5s
+  read_timeout: 15s
+  write_timeout: 90s
+  idle_timeout: 60s
+  max_body_bytes: 1048576
 
 sqlite:
   path: "./data/agent.db"
+  busy_timeout: 5s
 
 deepseek:
   base_url: "https://api.deepseek.com/v1"
@@ -17,8 +23,8 @@ history:
   max_messages: 20
 
 agent:
-  max_iterations: 20
+  max_iterations: 30
 
 logging:
   level: "info"
-  format: "text"
+  format: "json"

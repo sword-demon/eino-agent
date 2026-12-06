@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -31,12 +32,18 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Addr            string        `mapstructure:"addr"`
-	ShutdownTimeout time.Duration `mapstructure:"shutdown_timeout"`
+	Addr              string        `mapstructure:"addr"`
+	ShutdownTimeout   time.Duration `mapstructure:"shutdown_timeout"`
+	ReadHeaderTimeout time.Duration `mapstructure:"read_header_timeout"`
+	ReadTimeout       time.Duration `mapstructure:"read_timeout"`
+	WriteTimeout      time.Duration `mapstructure:"write_timeout"`
+	IdleTimeout       time.Duration `mapstructure:"idle_timeout"`
+	MaxBodyBytes      int64         `mapstructure:"max_body_bytes"`
 }
 
 type SQLiteConfig struct {
-	Path string `mapstructure:"path"`
+	Path        string        `mapstructure:"path"`
+	BusyTimeout time.Duration `mapstructure:"busy_timeout"`
 }
 
 type DeepSeekConfig struct {
@@ -104,16 +111,22 @@ func Load() (*Config, error) {
 func setDefaults(v *viper.Viper) {
 	v.SetDefault("server.addr", "127.0.0.1:8088")
 	v.SetDefault("server.shutdown_timeout", 10*time.Second)
+	v.SetDefault("server.read_header_timeout", 5*time.Second)
+	v.SetDefault("server.read_timeout", 15*time.Second)
+	v.SetDefault("server.write_timeout", 90*time.Second)
+	v.SetDefault("server.idle_timeout", 60*time.Second)
+	v.SetDefault("server.max_body_bytes", int64(1<<20))
 	v.SetDefault("sqlite.path", "./data/agent.db")
+	v.SetDefault("sqlite.busy_timeout", 5*time.Second)
 	v.SetDefault("deepseek.base_url", "https://api.deepseek.com/v1")
 	v.SetDefault("deepseek.model", "deepseek-flash")
 	v.SetDefault("deepseek.timeout", 60*time.Second)
 	v.SetDefault("workspace.root", "./workspace")
 	v.SetDefault("history.max_messages", 20)
 	v.SetDefault("agent.system_prompt", defaultSystemPrompt)
-	v.SetDefault("agent.max_iterations", 20)
+	v.SetDefault("agent.max_iterations", 30)
 	v.SetDefault("logging.level", "info")
-	v.SetDefault("logging.format", "text")
+	v.SetDefault("logging.format", "json")
 }
 
 func applyEnv(cfg *Config) error {
@@ -149,6 +162,24 @@ func applyEnv(cfg *Config) error {
 	if cfg.Server.ShutdownTimeout, err = envDuration("SERVER_SHUTDOWN_TIMEOUT", cfg.Server.ShutdownTimeout); err != nil {
 		return err
 	}
+	if cfg.Server.ReadHeaderTimeout, err = envDuration("SERVER_READ_HEADER_TIMEOUT", cfg.Server.ReadHeaderTimeout); err != nil {
+		return err
+	}
+	if cfg.Server.ReadTimeout, err = envDuration("SERVER_READ_TIMEOUT", cfg.Server.ReadTimeout); err != nil {
+		return err
+	}
+	if cfg.Server.WriteTimeout, err = envDuration("SERVER_WRITE_TIMEOUT", cfg.Server.WriteTimeout); err != nil {
+		return err
+	}
+	if cfg.Server.IdleTimeout, err = envDuration("SERVER_IDLE_TIMEOUT", cfg.Server.IdleTimeout); err != nil {
+		return err
+	}
+	if cfg.Server.MaxBodyBytes, err = envInt64("SERVER_MAX_BODY_BYTES", cfg.Server.MaxBodyBytes); err != nil {
+		return err
+	}
+	if cfg.SQLite.BusyTimeout, err = envDuration("SQLITE_BUSY_TIMEOUT", cfg.SQLite.BusyTimeout); err != nil {
+		return err
+	}
 	if cfg.Agent.MaxIterations, err = envInt("AGENT_MAX_ITERATIONS", cfg.Agent.MaxIterations); err != nil {
 		return err
 	}
@@ -182,6 +213,18 @@ func envInt(key string, fallback int) (int, error) {
 	return value, nil
 }
 
+func envInt64(key string, fallback int64) (int64, error) {
+	raw, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return fallback, nil
+	}
+	value, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", key, err)
+	}
+	return value, nil
+}
+
 // Validate rejects unsafe or unusable configuration at startup.
 func (c *Config) Validate() error {
 	if strings.TrimSpace(c.DeepSeek.APIKey) == "" {
@@ -202,18 +245,46 @@ func (c *Config) Validate() error {
 	if c.Server.ShutdownTimeout <= 0 {
 		return errors.New("server shutdown timeout must be positive")
 	}
+	if c.Server.ReadHeaderTimeout <= 0 {
+		return errors.New("server read header timeout must be positive")
+	}
+	if c.Server.ReadTimeout <= 0 {
+		return errors.New("server read timeout must be positive")
+	}
+	if c.Server.WriteTimeout <= 0 {
+		return errors.New("server write timeout must be positive")
+	}
+	if c.Server.IdleTimeout <= 0 {
+		return errors.New("server idle timeout must be positive")
+	}
+	if c.Server.MaxBodyBytes <= 0 {
+		return errors.New("server max body bytes must be positive")
+	}
 	if strings.TrimSpace(c.SQLite.Path) == "" {
 		return errors.New("sqlite path is required")
 	}
-	if strings.TrimSpace(c.Workspace.Root) == "" {
+	if c.SQLite.BusyTimeout <= 0 {
+		return errors.New("sqlite busy timeout must be positive")
+	}
+	root := strings.TrimSpace(c.Workspace.Root)
+	if root == "" {
 		return errors.New("workspace root is required")
 	}
-	info, err := os.Stat(c.Workspace.Root)
+	if filepath.Clean(root) == string(filepath.Separator) {
+		return fmt.Errorf("workspace root %q must not be the filesystem root", root)
+	}
+	info, err := os.Stat(root)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			return fmt.Errorf("workspace root %q: create: %w", root, err)
+		}
+		info, err = os.Stat(root)
+	}
 	if err != nil {
-		return fmt.Errorf("workspace root %q: %w", c.Workspace.Root, err)
+		return fmt.Errorf("workspace root %q: %w", root, err)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("workspace root %q is not a directory", c.Workspace.Root)
+		return fmt.Errorf("workspace root %q is not a directory", root)
 	}
 	if c.Agent.MaxIterations <= 0 {
 		return errors.New("agent max_iterations must be positive")

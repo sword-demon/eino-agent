@@ -61,6 +61,8 @@ sqlite:
 	t.Setenv("DEEPSEEK_API_KEY", "env-key")
 	t.Setenv("DEEPSEEK_MODEL", "env-model")
 	t.Setenv("SERVER_ADDR", "127.0.0.1:9999")
+	t.Setenv("SERVER_MAX_BODY_BYTES", "2048")
+	t.Setenv("SQLITE_BUSY_TIMEOUT", "2s")
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -78,20 +80,42 @@ sqlite:
 	if cfg.Server.ShutdownTimeout != 10*time.Second {
 		t.Fatalf("shutdown timeout = %v, want 10s", cfg.Server.ShutdownTimeout)
 	}
+	if cfg.Server.ReadHeaderTimeout != 5*time.Second {
+		t.Fatalf("read header timeout = %v, want 5s", cfg.Server.ReadHeaderTimeout)
+	}
+	if cfg.Server.ReadTimeout != 15*time.Second {
+		t.Fatalf("read timeout = %v, want 15s", cfg.Server.ReadTimeout)
+	}
+	if cfg.Server.WriteTimeout != 90*time.Second {
+		t.Fatalf("write timeout = %v, want 90s", cfg.Server.WriteTimeout)
+	}
+	if cfg.Server.IdleTimeout != 60*time.Second {
+		t.Fatalf("idle timeout = %v, want 60s", cfg.Server.IdleTimeout)
+	}
+	if cfg.Server.MaxBodyBytes != 2048 {
+		t.Fatalf("max body bytes = %d, want 2048", cfg.Server.MaxBodyBytes)
+	}
+	if cfg.SQLite.BusyTimeout != 2*time.Second {
+		t.Fatalf("sqlite busy timeout = %v, want 2s", cfg.SQLite.BusyTimeout)
+	}
 	if cfg.DeepSeek.Timeout != 60*time.Second {
 		t.Fatalf("model timeout = %v, want 60s", cfg.DeepSeek.Timeout)
 	}
-	if cfg.Agent.MaxIterations != 20 {
-		t.Fatalf("max iterations = %d, want 20", cfg.Agent.MaxIterations)
+	if cfg.Agent.MaxIterations != 30 {
+		t.Fatalf("max iterations = %d, want 30", cfg.Agent.MaxIterations)
 	}
 	if cfg.History.MaxMessages != 20 {
 		t.Fatalf("history max messages = %d, want 20", cfg.History.MaxMessages)
 	}
+	if cfg.Logging.Format != "json" {
+		t.Fatalf("log format = %q, want json", cfg.Logging.Format)
+	}
 }
 
-func TestLoadRejectsMissingWorkspace(t *testing.T) {
+func TestLoadCreatesMissingWorkspace(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
+	workspace := filepath.Join(dir, "does-not-exist")
 	t.Setenv("CONFIG_PATH", writeConfig(t, dir, fmt.Sprintf(`
 deepseek:
   model: deepseek-flash
@@ -99,15 +123,34 @@ workspace:
   root: %s
 sqlite:
   path: %s
-`, filepath.Join(dir, "does-not-exist"), filepath.Join(dir, "data", "agent.db"))))
+`, workspace, filepath.Join(dir, "data", "agent.db"))))
 	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+
+	if _, err := config.Load(); err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	info, err := os.Stat(workspace)
+	if err != nil {
+		t.Fatalf("stat workspace: %v", err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("workspace %q is not a directory", workspace)
+	}
+}
+
+func TestLoadRejectsFilesystemRootWorkspace(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("CONFIG_PATH", writeValidConfig(t, dir))
+	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+	t.Setenv("WORKSPACE_ROOT", string(filepath.Separator))
 
 	_, err := config.Load()
 	if err == nil {
-		t.Fatal("expected an error for a missing workspace")
+		t.Fatal("expected an error for a filesystem-root workspace")
 	}
-	if !strings.Contains(strings.ToLower(err.Error()), "workspace") {
-		t.Fatalf("expected workspace error, got %v", err)
+	if !strings.Contains(strings.ToLower(err.Error()), "filesystem root") {
+		t.Fatalf("expected filesystem root error, got %v", err)
 	}
 }
 
@@ -168,6 +211,15 @@ func TestLoadUsesDefaultsWhenDefaultConfigFileIsMissing(t *testing.T) {
 	if cfg.Server.Addr != "127.0.0.1:8088" {
 		t.Fatalf("server addr = %q, want default 127.0.0.1:8088", cfg.Server.Addr)
 	}
+	if cfg.Agent.MaxIterations != 30 {
+		t.Fatalf("max iterations = %d, want default 30", cfg.Agent.MaxIterations)
+	}
+	if cfg.Logging.Format != "json" {
+		t.Fatalf("log format = %q, want default json", cfg.Logging.Format)
+	}
+	if cfg.Server.MaxBodyBytes != 1<<20 {
+		t.Fatalf("max body bytes = %d, want default 1MiB", cfg.Server.MaxBodyBytes)
+	}
 }
 
 func writeValidConfig(t *testing.T, dir string) string {
@@ -211,6 +263,9 @@ func TestLoadRejectsInvalidEnvironmentValues(t *testing.T) {
 	}{
 		{name: "invalid timeout", key: "DEEPSEEK_TIMEOUT", val: "soon", want: "DEEPSEEK_TIMEOUT"},
 		{name: "invalid max iterations", key: "AGENT_MAX_ITERATIONS", val: "many", want: "AGENT_MAX_ITERATIONS"},
+		{name: "invalid max body bytes", key: "SERVER_MAX_BODY_BYTES", val: "large", want: "SERVER_MAX_BODY_BYTES"},
+		{name: "invalid sqlite busy timeout", key: "SQLITE_BUSY_TIMEOUT", val: "soon", want: "SQLITE_BUSY_TIMEOUT"},
+		{name: "invalid read timeout", key: "SERVER_READ_TIMEOUT", val: "soon", want: "SERVER_READ_TIMEOUT"},
 		{name: "invalid log level", key: "LOG_LEVEL", val: "loud", want: "logging level"},
 		{name: "invalid log format", key: "LOG_FORMAT", val: "xml", want: "logging format"},
 	}

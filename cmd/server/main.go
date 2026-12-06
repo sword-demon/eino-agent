@@ -10,7 +10,6 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/gin-gonic/gin"
@@ -18,6 +17,7 @@ import (
 	"eino-agent/internal/agent"
 	"eino-agent/internal/config"
 	"eino-agent/internal/conversation"
+	"eino-agent/internal/dto"
 	"eino-agent/internal/httpx"
 	"eino-agent/internal/store"
 )
@@ -49,7 +49,7 @@ func run() error {
 	}
 	slog.SetDefault(logger)
 
-	st, err := store.Open(cfg.SQLite.Path)
+	st, err := store.Open(cfg.SQLite.Path, cfg.SQLite.BusyTimeout)
 	if err != nil {
 		return err
 	}
@@ -73,20 +73,28 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	service := conversation.New(st, mainAgent, logger)
+	service, err := conversation.New(st, mainAgent, logger)
+	if err != nil {
+		return err
+	}
 	router := httpx.NewRouter(httpx.Deps{
-		Chat:    service,
-		Logger:  logger,
-		Version: version,
-		Commit:  commit,
-		BuiltAt: builtAt,
+		Chat:   service,
+		Logger: logger,
+		Build: dto.BuildInfo{
+			Version: version,
+			Commit:  commit,
+			BuiltAt: builtAt,
+		},
+		MaxBodyBytes: cfg.Server.MaxBodyBytes,
 	})
 
 	server := &http.Server{
 		Addr:              cfg.Server.Addr,
 		Handler:           router,
-		ReadHeaderTimeout: 5 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout,
+		ReadTimeout:       cfg.Server.ReadTimeout,
+		WriteTimeout:      cfg.Server.WriteTimeout,
+		IdleTimeout:       cfg.Server.IdleTimeout,
 	}
 
 	serverErr := make(chan error, 1)
