@@ -86,6 +86,7 @@ func run() error {
 			BuiltAt: builtAt,
 		},
 		MaxBodyBytes: cfg.Server.MaxBodyBytes,
+		SSEHeartbeat: cfg.Server.SSEHeartbeat,
 	})
 
 	server := &http.Server{

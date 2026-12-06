@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -13,18 +14,23 @@ import (
 	"eino-agent/internal/dto"
 )
 
-// ChatService is the application capability behind POST /api/chat.
+// ChatService is the application capability behind the chat endpoints.
 type ChatService interface {
 	Chat(ctx context.Context, input conversation.ChatInput) (*conversation.ChatOutput, error)
+	ChatStream(ctx context.Context, input conversation.ChatInput, emit conversation.StreamSink) error
 }
 
-const defaultMaxBodyBytes int64 = 1 << 20
+const (
+	defaultMaxBodyBytes int64 = 1 << 20
+	defaultSSEHeartbeat       = 15 * time.Second
+)
 
 type Deps struct {
 	Chat         ChatService
 	Logger       *slog.Logger
 	Build        dto.BuildInfo
 	MaxBodyBytes int64
+	SSEHeartbeat time.Duration
 }
 
 type handler struct {
@@ -32,6 +38,7 @@ type handler struct {
 	logger       *slog.Logger
 	build        dto.BuildInfo
 	maxBodyBytes int64
+	sseHeartbeat time.Duration
 }
 
 func NewRouter(deps Deps) http.Handler {
@@ -42,6 +49,10 @@ func NewRouter(deps Deps) http.Handler {
 	maxBodyBytes := deps.MaxBodyBytes
 	if maxBodyBytes <= 0 {
 		maxBodyBytes = defaultMaxBodyBytes
+	}
+	sseHeartbeat := deps.SSEHeartbeat
+	if sseHeartbeat <= 0 {
+		sseHeartbeat = defaultSSEHeartbeat
 	}
 
 	router := gin.New()
@@ -56,10 +67,12 @@ func NewRouter(deps Deps) http.Handler {
 			BuiltAt: strings.TrimSpace(deps.Build.BuiltAt),
 		},
 		maxBodyBytes: maxBodyBytes,
+		sseHeartbeat: sseHeartbeat,
 	}
 	router.GET("/healthz", h.health)
 	router.GET("/api/version", h.versionHandler)
 	router.POST("/api/chat", h.chatHandler)
+	router.POST("/api/chat/stream", h.chatStreamHandler)
 	return router
 }
 

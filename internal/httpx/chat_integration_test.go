@@ -1,6 +1,7 @@
 package httpx_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,9 +27,11 @@ import (
 )
 
 type fakeModel struct {
-	reply string
-	err   error
-	got   []*schema.Message
+	reply      string
+	err        error
+	streamErr  error
+	streamGate <-chan struct{}
+	got        []*schema.Message
 }
 
 func (f *fakeModel) Generate(_ context.Context, input []*schema.Message, _ ...model.Option) (*schema.Message, error) {
@@ -39,8 +42,44 @@ func (f *fakeModel) Generate(_ context.Context, input []*schema.Message, _ ...mo
 	return schema.AssistantMessage(f.reply, nil), nil
 }
 
-func (f *fakeModel) Stream(context.Context, []*schema.Message, ...model.Option) (*schema.StreamReader[*schema.Message], error) {
-	return nil, errors.New("stream not implemented in fake")
+func (f *fakeModel) Stream(ctx context.Context, input []*schema.Message, _ ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	f.got = append([]*schema.Message(nil), input...)
+	if f.streamErr != nil {
+		return nil, f.streamErr
+	}
+
+	reader, writer := schema.Pipe[*schema.Message](4)
+	go func() {
+		defer writer.Close()
+		for _, part := range streamChunks(f.reply, 4) {
+			if writer.Send(schema.AssistantMessage(part, nil), nil) {
+				return
+			}
+		}
+		if f.streamGate != nil {
+			select {
+			case <-f.streamGate:
+			case <-ctx.Done():
+			}
+		}
+	}()
+	return reader, nil
+}
+
+func streamChunks(reply string, size int) []string {
+	if reply == "" {
+		return nil
+	}
+	runes := []rune(reply)
+	chunks := make([]string, 0, (len(runes)+size-1)/size)
+	for start := 0; start < len(runes); start += size {
+		end := start + size
+		if end > len(runes) {
+			end = len(runes)
+		}
+		chunks = append(chunks, string(runes[start:end]))
+	}
+	return chunks
 }
 
 func testLogger() *slog.Logger {
@@ -48,6 +87,11 @@ func testLogger() *slog.Logger {
 }
 
 func newTestRouter(t *testing.T, chatModel model.BaseModel[*schema.Message]) (http.Handler, *store.Store) {
+	t.Helper()
+	return newTestRouterWithHeartbeat(t, chatModel, 0)
+}
+
+func newTestRouterWithHeartbeat(t *testing.T, chatModel model.BaseModel[*schema.Message], heartbeat time.Duration) (http.Handler, *store.Store) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
@@ -78,6 +122,7 @@ func newTestRouter(t *testing.T, chatModel model.BaseModel[*schema.Message]) (ht
 			BuiltAt: "2026-12-07T00:00:00Z",
 		},
 		MaxBodyBytes: 1 << 20,
+		SSEHeartbeat: heartbeat,
 	}), st
 }
 
@@ -419,5 +464,357 @@ func TestRequestIDIsEchoedAsTraceID(t *testing.T) {
 	}
 	if envelope.TraceID != "req-123" {
 		t.Fatalf("trace_id = %q, want req-123", envelope.TraceID)
+	}
+}
+
+type sseEvent struct {
+	Type      string `json:"type"`
+	Status    string `json:"status"`
+	SessionID string `json:"session_id"`
+	Title     string `json:"title"`
+	Content   string `json:"content"`
+	MessageID string `json:"message_id"`
+	Code      int    `json:"code"`
+	Message   string `json:"message"`
+}
+
+func parseSSE(t *testing.T, body string) []sseEvent {
+	t.Helper()
+	var events []sseEvent
+	var eventType string
+	var dataLines []string
+	flush := func() {
+		if len(dataLines) == 0 {
+			return
+		}
+		var event sseEvent
+		if err := json.Unmarshal([]byte(strings.Join(dataLines, "\n")), &event); err != nil {
+			t.Fatalf("decode SSE data %q: %v", strings.Join(dataLines, "\n"), err)
+		}
+		if eventType != "" && event.Type != eventType {
+			t.Fatalf("event line %q does not match data type %q", eventType, event.Type)
+		}
+		if event.Type == "" {
+			t.Fatalf("SSE event missing type: %s", strings.Join(dataLines, "\n"))
+		}
+		events = append(events, event)
+		eventType = ""
+		dataLines = nil
+	}
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimRight(line, "\r")
+		switch {
+		case strings.HasPrefix(line, "event:"):
+			eventType = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		case strings.HasPrefix(line, "data:"):
+			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		case line == "":
+			flush()
+		}
+	}
+	flush()
+	return events
+}
+
+func readSSEEvent(reader *bufio.Reader) (sseEvent, error) {
+	var eventType string
+	var dataLines []string
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return sseEvent{}, err
+		}
+		line = strings.TrimRight(line, "\r\n")
+		switch {
+		case strings.HasPrefix(line, "event:"):
+			eventType = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		case strings.HasPrefix(line, "data:"):
+			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		case line == "":
+			if len(dataLines) == 0 {
+				continue
+			}
+			var event sseEvent
+			if err := json.Unmarshal([]byte(strings.Join(dataLines, "\n")), &event); err != nil {
+				return sseEvent{}, fmt.Errorf("decode SSE data %q: %w", strings.Join(dataLines, "\n"), err)
+			}
+			if eventType != "" && event.Type != eventType {
+				return sseEvent{}, fmt.Errorf("event line %q does not match data type %q", eventType, event.Type)
+			}
+			return event, nil
+		}
+	}
+}
+
+func postStream(t *testing.T, handler http.Handler, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/chat/stream", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestChatStreamSuccessEmitsOrderedEventsAndReplay(t *testing.T) {
+	fake := &fakeModel{reply: "streamed reply"}
+	handler, st := newTestRouter(t, fake)
+
+	rec := postStream(t, handler, `{"content":"hello"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("http status = %d, want 200", rec.Code)
+	}
+	if contentType := rec.Header().Get("Content-Type"); !strings.Contains(contentType, "text/event-stream") {
+		t.Fatalf("content type = %q, want text/event-stream", contentType)
+	}
+	if rec.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatalf("cache control = %q, want no-cache", rec.Header().Get("Cache-Control"))
+	}
+	if rec.Header().Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("x-accel-buffering = %q, want no", rec.Header().Get("X-Accel-Buffering"))
+	}
+
+	events := parseSSE(t, rec.Body.String())
+	if len(events) < 4 {
+		t.Fatalf("event count = %d, want at least ready, session, delta, done: %+v", len(events), events)
+	}
+	if events[0].Type != "ready" || events[0].Status != "connected" {
+		t.Fatalf("first event = %+v, want ready/connected", events[0])
+	}
+	if events[1].Type != "session" || events[1].SessionID == "" || events[1].Title == "" {
+		t.Fatalf("second event = %+v, want populated session", events[1])
+	}
+
+	var deltas []string
+	var done sseEvent
+	for index, event := range events[2:] {
+		switch event.Type {
+		case "delta":
+			deltas = append(deltas, event.Content)
+		case "done":
+			done = event
+			if index != len(events[2:])-1 {
+				t.Fatalf("done must be the final event, got %+v after it", events[2:][index+1:])
+			}
+		default:
+			t.Fatalf("unexpected event type %q in %+v", event.Type, event)
+		}
+	}
+	if len(deltas) < 2 {
+		t.Fatalf("delta count = %d, want at least 2", len(deltas))
+	}
+	if got := strings.Join(deltas, ""); got != "streamed reply" {
+		t.Fatalf("delta text = %q, want streamed reply", got)
+	}
+	if done.Type != "done" || done.SessionID != events[1].SessionID || done.MessageID == "" {
+		t.Fatalf("done event = %+v, want session %q and message id", done, events[1].SessionID)
+	}
+
+	messages, err := st.ListMessages(context.Background(), events[1].SessionID)
+	if err != nil {
+		t.Fatalf("list messages: %v", err)
+	}
+	if len(messages) != 2 {
+		t.Fatalf("message count = %d, want 2", len(messages))
+	}
+	if messages[0].Role != store.RoleUser || messages[0].Content != "hello" {
+		t.Fatalf("first message = %+v, want user hello", messages[0])
+	}
+	assistant := messages[1]
+	if assistant.Role != store.RoleAssistant || assistant.Content != "streamed reply" {
+		t.Fatalf("assistant message = %+v, want full streamed reply", assistant)
+	}
+	if assistant.ID != done.MessageID {
+		t.Fatalf("done message id = %q, want %q", done.MessageID, assistant.ID)
+	}
+
+	var replay []struct {
+		Type      string `json:"type"`
+		Status    string `json:"status"`
+		SessionID string `json:"session_id"`
+		MessageID string `json:"message_id"`
+	}
+	if err := json.Unmarshal([]byte(assistant.RenderEvents), &replay); err != nil {
+		t.Fatalf("decode render_events %q: %v", assistant.RenderEvents, err)
+	}
+	replayTypes := make(map[string]bool, len(replay))
+	for _, event := range replay {
+		replayTypes[event.Type] = true
+	}
+	if !replayTypes["session"] || !replayTypes["done"] {
+		t.Fatalf("render_events missing session/done: %+v", replay)
+	}
+	if replayTypes["delta"] || replayTypes["heartbeat"] {
+		t.Fatalf("render_events must exclude delta and heartbeat: %+v", replay)
+	}
+
+	var sawSystem, sawUser bool
+	for _, message := range fake.got {
+		if message.Role == schema.System && strings.Contains(message.Content, "test assistant") {
+			sawSystem = true
+		}
+		if message.Role == schema.User && message.Content == "hello" {
+			sawUser = true
+		}
+	}
+	if !sawSystem || !sawUser {
+		t.Fatalf("model input missing system prompt or user message: %+v", fake.got)
+	}
+}
+
+func TestChatStreamModelErrorKeepsUserMessageAndOmitsAssistant(t *testing.T) {
+	fake := &fakeModel{streamErr: errors.New("stream upstream unavailable")}
+	handler, st := newTestRouter(t, fake)
+
+	rec := postStream(t, handler, `{"content":"hello"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("http status = %d, want 200", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "stream upstream unavailable") {
+		t.Fatal("stream response leaked the upstream error")
+	}
+	events := parseSSE(t, rec.Body.String())
+	if len(events) < 3 {
+		t.Fatalf("event count = %d, want ready, session, error: %+v", len(events), events)
+	}
+	if events[0].Type != "ready" || events[1].Type != "session" {
+		t.Fatalf("unexpected leading events: %+v", events)
+	}
+	last := events[len(events)-1]
+	if last.Type != "error" || last.Code != 500 || last.Message != "internal server error" {
+		t.Fatalf("last event = %+v, want error 500 internal server error", last)
+	}
+	for _, event := range events {
+		if event.Type == "done" {
+			t.Fatalf("error stream must not send done: %+v", events)
+		}
+	}
+
+	messages, err := st.ListMessages(context.Background(), events[1].SessionID)
+	if err != nil {
+		t.Fatalf("list messages: %v", err)
+	}
+	if len(messages) != 1 || messages[0].Role != store.RoleUser || messages[0].Content != "hello" {
+		t.Fatalf("messages = %+v, want exactly one user message", messages)
+	}
+}
+
+func TestChatStreamRejectsEmptyContent(t *testing.T) {
+	handler, st := newTestRouter(t, &fakeModel{reply: "unused"})
+
+	events := parseSSE(t, postStream(t, handler, `{"content":"   "}`).Body.String())
+	if len(events) != 2 || events[0].Type != "ready" || events[1].Type != "error" {
+		t.Fatalf("events = %+v, want ready then error", events)
+	}
+	if events[1].Code != 400 || !strings.Contains(events[1].Message, "content") {
+		t.Fatalf("error event = %+v, want 400 content error", events[1])
+	}
+	sessions, err := st.ListSessions(context.Background(), conversation.DemoUserID)
+	if err != nil {
+		t.Fatalf("list sessions: %v", err)
+	}
+	if len(sessions) != 0 {
+		t.Fatalf("session count = %d, want 0", len(sessions))
+	}
+}
+
+func TestChatStreamRejectsInvalidJSON(t *testing.T) {
+	handler, st := newTestRouter(t, &fakeModel{reply: "unused"})
+
+	events := parseSSE(t, postStream(t, handler, `not json`).Body.String())
+	if len(events) != 1 || events[0].Type != "error" || events[0].Code != 400 {
+		t.Fatalf("events = %+v, want a single 400 error event", events)
+	}
+	sessions, err := st.ListSessions(context.Background(), conversation.DemoUserID)
+	if err != nil {
+		t.Fatalf("list sessions: %v", err)
+	}
+	if len(sessions) != 0 {
+		t.Fatalf("session count = %d, want 0", len(sessions))
+	}
+}
+
+func TestChatStreamHeartbeatAndDisconnectCancelsRun(t *testing.T) {
+	gate := make(chan struct{})
+	fake := &fakeModel{reply: "first chunk", streamGate: gate}
+	handler, st := newTestRouterWithHeartbeat(t, fake, 20*time.Millisecond)
+
+	server := httptest.NewServer(handler)
+	defer func() {
+		close(gate)
+		server.Close()
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/api/chat/stream", strings.NewReader(`{"content":"hello"}`))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	response, err := server.Client().Do(request)
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("http status = %d, want 200", response.StatusCode)
+	}
+
+	reader := bufio.NewReader(response.Body)
+	var sessionID string
+	sawDelta := false
+	heartbeats := 0
+	deadline := time.After(5 * time.Second)
+	for heartbeats < 2 {
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for heartbeats; saw delta=%v session=%q", sawDelta, sessionID)
+		default:
+		}
+		event, err := readSSEEvent(reader)
+		if err != nil {
+			t.Fatalf("read SSE event: %v", err)
+		}
+		switch event.Type {
+		case "session":
+			sessionID = event.SessionID
+		case "delta":
+			sawDelta = true
+		case "ready":
+			if event.Status != "heartbeat" || !sawDelta || sessionID == "" {
+				continue
+			}
+			if event.SessionID != sessionID {
+				t.Fatalf("heartbeat session = %q, want %q", event.SessionID, sessionID)
+			}
+			heartbeats++
+		}
+	}
+
+	cancel()
+	_ = response.Body.Close()
+
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		sessions, err := st.ListSessions(context.Background(), conversation.DemoUserID)
+		if err != nil {
+			t.Fatalf("list sessions: %v", err)
+		}
+		if len(sessions) > 0 {
+			messages, err := st.ListMessages(context.Background(), sessions[0].ID)
+			if err != nil {
+				t.Fatalf("list messages: %v", err)
+			}
+			if len(messages) > 1 {
+				t.Fatalf("assistant was persisted after disconnect: %+v", messages)
+			}
+			if len(messages) == 1 && messages[0].Role == store.RoleUser {
+				break
+			}
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for the user message; sessions=%+v", sessions)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

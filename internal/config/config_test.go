@@ -62,6 +62,7 @@ sqlite:
 	t.Setenv("DEEPSEEK_MODEL", "env-model")
 	t.Setenv("SERVER_ADDR", "127.0.0.1:9999")
 	t.Setenv("SERVER_MAX_BODY_BYTES", "2048")
+	t.Setenv("SERVER_SSE_HEARTBEAT", "20s")
 	t.Setenv("SQLITE_BUSY_TIMEOUT", "2s")
 
 	cfg, err := config.Load()
@@ -94,6 +95,9 @@ sqlite:
 	}
 	if cfg.Server.MaxBodyBytes != 2048 {
 		t.Fatalf("max body bytes = %d, want 2048", cfg.Server.MaxBodyBytes)
+	}
+	if cfg.Server.SSEHeartbeat != 20*time.Second {
+		t.Fatalf("sse heartbeat = %v, want 20s", cfg.Server.SSEHeartbeat)
 	}
 	if cfg.SQLite.BusyTimeout != 2*time.Second {
 		t.Fatalf("sqlite busy timeout = %v, want 2s", cfg.SQLite.BusyTimeout)
@@ -220,6 +224,9 @@ func TestLoadUsesDefaultsWhenDefaultConfigFileIsMissing(t *testing.T) {
 	if cfg.Server.MaxBodyBytes != 1<<20 {
 		t.Fatalf("max body bytes = %d, want default 1MiB", cfg.Server.MaxBodyBytes)
 	}
+	if cfg.Server.SSEHeartbeat != 15*time.Second {
+		t.Fatalf("sse heartbeat = %v, want default 15s", cfg.Server.SSEHeartbeat)
+	}
 }
 
 func writeValidConfig(t *testing.T, dir string) string {
@@ -266,6 +273,7 @@ func TestLoadRejectsInvalidEnvironmentValues(t *testing.T) {
 		{name: "invalid max body bytes", key: "SERVER_MAX_BODY_BYTES", val: "large", want: "SERVER_MAX_BODY_BYTES"},
 		{name: "invalid sqlite busy timeout", key: "SQLITE_BUSY_TIMEOUT", val: "soon", want: "SQLITE_BUSY_TIMEOUT"},
 		{name: "invalid read timeout", key: "SERVER_READ_TIMEOUT", val: "soon", want: "SERVER_READ_TIMEOUT"},
+		{name: "invalid sse heartbeat", key: "SERVER_SSE_HEARTBEAT", val: "soon", want: "SERVER_SSE_HEARTBEAT"},
 		{name: "invalid log level", key: "LOG_LEVEL", val: "loud", want: "logging level"},
 		{name: "invalid log format", key: "LOG_FORMAT", val: "xml", want: "logging format"},
 	}

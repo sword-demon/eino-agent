@@ -1,0 +1,171 @@
+package httpx
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"eino-agent/internal/conversation"
+	"eino-agent/internal/dto"
+)
+
+func (h *handler) chatStreamHandler(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, h.maxBodyBytes)
+
+	var request dto.ChatRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
+		h.writeStreamError(c, dto.CodeBadRequest, "invalid request body")
+		return
+	}
+	if h.chat == nil {
+		h.logger.Error("chat service is not configured", "request_id", traceID(c))
+		h.writeStreamError(c, dto.CodeInternal, "internal server error")
+		return
+	}
+
+	sse, err := newSSEWriter(c)
+	if err != nil {
+		h.logger.Error("initialize SSE stream", "error", err, "request_id", traceID(c))
+		c.JSON(http.StatusOK, dto.Error(dto.CodeInternal, "internal server error", traceID(c)))
+		return
+	}
+
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
+
+	stream := &streamWriter{sse: sse}
+	heartbeatDone := make(chan struct{})
+	go func() {
+		defer close(heartbeatDone)
+		h.heartbeatLoop(ctx, cancel, stream, traceID(c))
+	}()
+
+	if err := h.chat.ChatStream(ctx, conversation.ChatInput{
+		SessionID: request.SessionID,
+		Content:   request.Content,
+	}, stream.emit); err != nil && ctx.Err() == nil {
+		h.logger.Error("chat stream failed", "error", err, "request_id", traceID(c))
+	}
+	cancel()
+	<-heartbeatDone
+}
+
+func (h *handler) writeStreamError(c *gin.Context, code int, message string) {
+	sse, err := newSSEWriter(c)
+	if err != nil {
+		c.JSON(http.StatusOK, dto.Error(code, message, traceID(c)))
+		return
+	}
+	if err := sse.write(dto.SSEEvent{Type: string(conversation.EventError), Code: code, Message: message}); err != nil {
+		h.logger.Error("write stream error event", "error", err, "request_id", traceID(c))
+	}
+}
+
+func (h *handler) heartbeatLoop(ctx context.Context, cancel context.CancelFunc, stream *streamWriter, requestID string) {
+	ticker := time.NewTicker(h.sseHeartbeat)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := stream.heartbeat(); err != nil {
+				h.logger.Debug("stream heartbeat failed", "error", err, "request_id", requestID)
+				cancel()
+				return
+			}
+		}
+	}
+}
+
+type sseWriter struct {
+	writer  http.ResponseWriter
+	flusher http.Flusher
+}
+
+func newSSEWriter(c *gin.Context) (*sseWriter, error) {
+	flusher, ok := c.Writer.(http.Flusher)
+	if !ok {
+		return nil, errors.New("response writer does not support flushing")
+	}
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("Cache-Control", "no-cache")
+	c.Header("Connection", "keep-alive")
+	c.Header("X-Accel-Buffering", "no")
+	c.Status(http.StatusOK)
+	flusher.Flush()
+	return &sseWriter{writer: c.Writer, flusher: flusher}, nil
+}
+
+func (w *sseWriter) write(event dto.SSEEvent) error {
+	if event.Type == "" {
+		return errors.New("SSE event type is required")
+	}
+	data, err := json.Marshal(event)
+	if err != nil {
+		return fmt.Errorf("encode SSE event: %w", err)
+	}
+	if _, err := fmt.Fprintf(w.writer, "event: %s\ndata: %s\n\n", event.Type, data); err != nil {
+		return fmt.Errorf("write SSE event: %w", err)
+	}
+	w.flusher.Flush()
+	return nil
+}
+
+type streamWriter struct {
+	mu        sync.Mutex
+	sse       *sseWriter
+	sessionID string
+	finished  bool
+}
+
+func (w *streamWriter) emit(event conversation.StreamEvent) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.finished {
+		return errors.New("SSE stream is already finished")
+	}
+	if event.Type == conversation.EventDone || event.Type == conversation.EventError {
+		w.finished = true
+	}
+	if event.SessionID != "" {
+		w.sessionID = event.SessionID
+	}
+	payload := dto.SSEEvent{
+		Type:      string(event.Type),
+		Status:    event.Status,
+		SessionID: event.SessionID,
+		Title:     event.Title,
+		Content:   event.Content,
+		MessageID: event.MessageID,
+	}
+	if event.Type == conversation.EventError {
+		code, message, ok := clientError(event.Err)
+		if !ok {
+			code, message = dto.CodeInternal, "internal server error"
+		}
+		payload.Code = code
+		payload.Message = message
+	}
+	return w.sse.write(payload)
+}
+
+func (w *streamWriter) heartbeat() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.finished {
+		return nil
+	}
+	return w.sse.write(dto.SSEEvent{
+		Type:      string(conversation.EventReady),
+		Status:    "heartbeat",
+		SessionID: w.sessionID,
+	})
+}

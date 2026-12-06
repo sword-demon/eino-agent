@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -168,6 +169,17 @@ func (s *Store) ListSessions(ctx context.Context, userID string) ([]Session, err
 }
 
 func (s *Store) AppendMessage(ctx context.Context, sessionID string, role Role, content string) (*Message, error) {
+	return s.AppendMessageWithID(ctx, uuid.NewString(), sessionID, role, content, "")
+}
+
+// AppendMessageWithID persists a message with a caller-supplied ID. Streaming
+// replies need the assistant ID before the message is written so the done
+// event and the caller's rendered timeline agree.
+func (s *Store) AppendMessageWithID(ctx context.Context, id, sessionID string, role Role, content, renderEvents string) (*Message, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, errors.New("message id is required")
+	}
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
 		return nil, errors.New("session id is required")
@@ -175,13 +187,17 @@ func (s *Store) AppendMessage(ctx context.Context, sessionID string, role Role, 
 	if !role.Valid() {
 		return nil, fmt.Errorf("unsupported message role %q", role)
 	}
+	if renderEvents != "" && !json.Valid([]byte(renderEvents)) {
+		return nil, errors.New("render events must be valid JSON")
+	}
 
 	message := &Message{
-		ID:        uuid.NewString(),
-		SessionID: sessionID,
-		Role:      role,
-		Content:   content,
-		CreatedAt: time.Now().UTC(),
+		ID:           id,
+		SessionID:    sessionID,
+		Role:         role,
+		Content:      content,
+		RenderEvents: renderEvents,
+		CreatedAt:    time.Now().UTC(),
 	}
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(message).Error; err != nil {

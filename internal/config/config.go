@@ -39,6 +39,7 @@ type ServerConfig struct {
 	WriteTimeout      time.Duration `mapstructure:"write_timeout"`
 	IdleTimeout       time.Duration `mapstructure:"idle_timeout"`
 	MaxBodyBytes      int64         `mapstructure:"max_body_bytes"`
+	SSEHeartbeat      time.Duration `mapstructure:"sse_heartbeat"`
 }
 
 type SQLiteConfig struct {
@@ -116,6 +117,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("server.write_timeout", 90*time.Second)
 	v.SetDefault("server.idle_timeout", 60*time.Second)
 	v.SetDefault("server.max_body_bytes", int64(1<<20))
+	v.SetDefault("server.sse_heartbeat", 15*time.Second)
 	v.SetDefault("sqlite.path", "./data/agent.db")
 	v.SetDefault("sqlite.busy_timeout", 5*time.Second)
 	v.SetDefault("deepseek.base_url", "https://api.deepseek.com/v1")
@@ -175,6 +177,9 @@ func applyEnv(cfg *Config) error {
 		return err
 	}
 	if cfg.Server.MaxBodyBytes, err = envInt64("SERVER_MAX_BODY_BYTES", cfg.Server.MaxBodyBytes); err != nil {
+		return err
+	}
+	if cfg.Server.SSEHeartbeat, err = envDuration("SERVER_SSE_HEARTBEAT", cfg.Server.SSEHeartbeat); err != nil {
 		return err
 	}
 	if cfg.SQLite.BusyTimeout, err = envDuration("SQLITE_BUSY_TIMEOUT", cfg.SQLite.BusyTimeout); err != nil {
@@ -259,6 +264,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Server.MaxBodyBytes <= 0 {
 		return errors.New("server max body bytes must be positive")
+	}
+	if c.Server.SSEHeartbeat <= 0 {
+		return errors.New("server sse heartbeat must be positive")
 	}
 	if strings.TrimSpace(c.SQLite.Path) == "" {
 		return errors.New("sqlite path is required")

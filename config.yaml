@@ -6,6 +6,7 @@ server:
   write_timeout: 90s
   idle_timeout: 60s
   max_body_bytes: 1048576
+  sse_heartbeat: 15s
 
 sqlite:
   path: "./data/agent.db"
