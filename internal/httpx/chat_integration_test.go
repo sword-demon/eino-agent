@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,11 +28,14 @@ import (
 )
 
 type fakeModel struct {
-	reply      string
-	err        error
-	streamErr  error
-	streamGate <-chan struct{}
-	got        []*schema.Message
+	reply        string
+	err          error
+	streamErr    error
+	streamMidErr error
+	streamGate   <-chan struct{}
+	ctxObserved  chan struct{}
+	ctxOnce      sync.Once
+	got          []*schema.Message
 }
 
 func (f *fakeModel) Generate(_ context.Context, input []*schema.Message, _ ...model.Option) (*schema.Message, error) {
@@ -51,8 +55,12 @@ func (f *fakeModel) Stream(ctx context.Context, input []*schema.Message, _ ...mo
 	reader, writer := schema.Pipe[*schema.Message](4)
 	go func() {
 		defer writer.Close()
-		for _, part := range streamChunks(f.reply, 4) {
+		for i, part := range streamChunks(f.reply, 4) {
 			if writer.Send(schema.AssistantMessage(part, nil), nil) {
+				return
+			}
+			if f.streamMidErr != nil && i == 1 {
+				writer.Send(nil, f.streamMidErr)
 				return
 			}
 		}
@@ -60,6 +68,9 @@ func (f *fakeModel) Stream(ctx context.Context, input []*schema.Message, _ ...mo
 			select {
 			case <-f.streamGate:
 			case <-ctx.Done():
+				if f.ctxObserved != nil {
+					f.ctxOnce.Do(func() { close(f.ctxObserved) })
+				}
 			}
 		}
 	}()
@@ -491,7 +502,10 @@ func parseSSE(t *testing.T, body string) []sseEvent {
 		if err := json.Unmarshal([]byte(strings.Join(dataLines, "\n")), &event); err != nil {
 			t.Fatalf("decode SSE data %q: %v", strings.Join(dataLines, "\n"), err)
 		}
-		if eventType != "" && event.Type != eventType {
+		if eventType == "" {
+			t.Fatalf("SSE event missing event: line: %s", strings.Join(dataLines, "\n"))
+		}
+		if event.Type != eventType {
 			t.Fatalf("event line %q does not match data type %q", eventType, event.Type)
 		}
 		if event.Type == "" {
@@ -538,7 +552,10 @@ func readSSEEvent(reader *bufio.Reader) (sseEvent, error) {
 			if err := json.Unmarshal([]byte(strings.Join(dataLines, "\n")), &event); err != nil {
 				return sseEvent{}, fmt.Errorf("decode SSE data %q: %w", strings.Join(dataLines, "\n"), err)
 			}
-			if eventType != "" && event.Type != eventType {
+			if eventType == "" {
+				return sseEvent{}, fmt.Errorf("SSE event missing event: line: %s", strings.Join(dataLines, "\n"))
+			}
+			if event.Type != eventType {
 				return sseEvent{}, fmt.Errorf("event line %q does not match data type %q", eventType, event.Type)
 			}
 			return event, nil
@@ -571,6 +588,9 @@ func TestChatStreamSuccessEmitsOrderedEventsAndReplay(t *testing.T) {
 	}
 	if rec.Header().Get("X-Accel-Buffering") != "no" {
 		t.Fatalf("x-accel-buffering = %q, want no", rec.Header().Get("X-Accel-Buffering"))
+	}
+	if rec.Header().Get("Connection") != "keep-alive" {
+		t.Fatalf("connection = %q, want keep-alive", rec.Header().Get("Connection"))
 	}
 
 	events := parseSSE(t, rec.Body.String())
@@ -735,7 +755,8 @@ func TestChatStreamRejectsInvalidJSON(t *testing.T) {
 
 func TestChatStreamHeartbeatAndDisconnectCancelsRun(t *testing.T) {
 	gate := make(chan struct{})
-	fake := &fakeModel{reply: "first chunk", streamGate: gate}
+	ctxObserved := make(chan struct{})
+	fake := &fakeModel{reply: "first chunk", streamGate: gate, ctxObserved: ctxObserved}
 	handler, st := newTestRouterWithHeartbeat(t, fake, 20*time.Millisecond)
 
 	server := httptest.NewServer(handler)
@@ -761,25 +782,50 @@ func TestChatStreamHeartbeatAndDisconnectCancelsRun(t *testing.T) {
 	}
 
 	reader := bufio.NewReader(response.Body)
+	type readResult struct {
+		event sseEvent
+		err   error
+	}
+	reads := make(chan readResult)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			event, err := readSSEEvent(reader)
+			select {
+			case reads <- readResult{event: event, err: err}:
+			case <-stop:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
 	var sessionID string
 	sawDelta := false
+	sawDone := false
 	heartbeats := 0
 	deadline := time.After(5 * time.Second)
 	for heartbeats < 2 {
+		var event sseEvent
 		select {
 		case <-deadline:
 			t.Fatalf("timed out waiting for heartbeats; saw delta=%v session=%q", sawDelta, sessionID)
-		default:
-		}
-		event, err := readSSEEvent(reader)
-		if err != nil {
-			t.Fatalf("read SSE event: %v", err)
+		case result := <-reads:
+			if result.err != nil {
+				t.Fatalf("read SSE event: %v", result.err)
+			}
+			event = result.event
 		}
 		switch event.Type {
 		case "session":
 			sessionID = event.SessionID
 		case "delta":
 			sawDelta = true
+		case "done":
+			sawDone = true
 		case "ready":
 			if event.Status != "heartbeat" || !sawDelta || sessionID == "" {
 				continue
@@ -790,31 +836,33 @@ func TestChatStreamHeartbeatAndDisconnectCancelsRun(t *testing.T) {
 			heartbeats++
 		}
 	}
+	if sawDone {
+		t.Fatal("received done before the client disconnected")
+	}
 
 	cancel()
 	_ = response.Body.Close()
 
-	waitDeadline := time.Now().Add(5 * time.Second)
-	for {
-		sessions, err := st.ListSessions(context.Background(), conversation.DemoUserID)
-		if err != nil {
-			t.Fatalf("list sessions: %v", err)
-		}
-		if len(sessions) > 0 {
-			messages, err := st.ListMessages(context.Background(), sessions[0].ID)
-			if err != nil {
-				t.Fatalf("list messages: %v", err)
-			}
-			if len(messages) > 1 {
-				t.Fatalf("assistant was persisted after disconnect: %+v", messages)
-			}
-			if len(messages) == 1 && messages[0].Role == store.RoleUser {
-				break
-			}
-		}
-		if time.Now().After(waitDeadline) {
-			t.Fatalf("timed out waiting for the user message; sessions=%+v", sessions)
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-ctxObserved:
+	case <-time.After(5 * time.Second):
+		t.Fatal("run context was not canceled after client disconnect")
+	}
+
+	// Give the handler a moment to observe the canceled context and return.
+	time.Sleep(50 * time.Millisecond)
+	sessions, err := st.ListSessions(context.Background(), conversation.DemoUserID)
+	if err != nil {
+		t.Fatalf("list sessions: %v", err)
+	}
+	if len(sessions) != 1 {
+		t.Fatalf("session count = %d, want 1: %+v", len(sessions), sessions)
+	}
+	messages, err := st.ListMessages(context.Background(), sessions[0].ID)
+	if err != nil {
+		t.Fatalf("list messages: %v", err)
+	}
+	if len(messages) != 1 || messages[0].Role != store.RoleUser {
+		t.Fatalf("messages = %+v, want exactly one user message", messages)
 	}
 }

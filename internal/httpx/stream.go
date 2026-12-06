@@ -39,7 +39,7 @@ func (h *handler) chatStreamHandler(c *gin.Context) {
 	ctx, cancel := context.WithCancel(c.Request.Context())
 	defer cancel()
 
-	stream := &streamWriter{sse: sse}
+	stream := &streamWriter{sse: sse, started: make(chan struct{})}
 	heartbeatDone := make(chan struct{})
 	go func() {
 		defer close(heartbeatDone)
@@ -50,7 +50,11 @@ func (h *handler) chatStreamHandler(c *gin.Context) {
 		SessionID: request.SessionID,
 		Content:   request.Content,
 	}, stream.emit); err != nil && ctx.Err() == nil {
-		h.logger.Error("chat stream failed", "error", err, "request_id", traceID(c))
+		if _, _, ok := clientError(err); ok {
+			h.logger.Info("chat stream rejected", "error", err, "request_id", traceID(c))
+		} else {
+			h.logger.Error("chat stream failed", "error", err, "request_id", traceID(c))
+		}
 	}
 	cancel()
 	<-heartbeatDone
@@ -68,6 +72,13 @@ func (h *handler) writeStreamError(c *gin.Context, code int, message string) {
 }
 
 func (h *handler) heartbeatLoop(ctx context.Context, cancel context.CancelFunc, stream *streamWriter, requestID string) {
+	if stream.started != nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-stream.started:
+		}
+	}
 	ticker := time.NewTicker(h.sseHeartbeat)
 	defer ticker.Stop()
 	for {
@@ -76,7 +87,7 @@ func (h *handler) heartbeatLoop(ctx context.Context, cancel context.CancelFunc, 
 			return
 		case <-ticker.C:
 			if err := stream.heartbeat(); err != nil {
-				h.logger.Debug("stream heartbeat failed", "error", err, "request_id", requestID)
+				h.logger.Warn("stream heartbeat failed", "error", err, "request_id", requestID)
 				cancel()
 				return
 			}
@@ -94,6 +105,11 @@ func newSSEWriter(c *gin.Context) (*sseWriter, error) {
 	if !ok {
 		return nil, errors.New("response writer does not support flushing")
 	}
+	// http.Server.WriteTimeout is an absolute deadline measured from the request
+	// header read, not an idle timeout. SSE responses are long-lived, so clear it
+	// here; the heartbeat keeps the connection alive. Writers that do not expose
+	// a ResponseController (for example httptest.ResponseRecorder) are left as-is.
+	_ = http.NewResponseController(c.Writer).SetWriteDeadline(time.Time{})
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Header("Connection", "keep-alive")
@@ -119,10 +135,12 @@ func (w *sseWriter) write(event dto.SSEEvent) error {
 }
 
 type streamWriter struct {
-	mu        sync.Mutex
-	sse       *sseWriter
-	sessionID string
-	finished  bool
+	mu          sync.Mutex
+	sse         *sseWriter
+	sessionID   string
+	finished    bool
+	started     chan struct{}
+	startedOnce sync.Once
 }
 
 func (w *streamWriter) emit(event conversation.StreamEvent) error {
@@ -154,7 +172,13 @@ func (w *streamWriter) emit(event conversation.StreamEvent) error {
 		payload.Code = code
 		payload.Message = message
 	}
-	return w.sse.write(payload)
+	if err := w.sse.write(payload); err != nil {
+		return err
+	}
+	if w.started != nil {
+		w.startedOnce.Do(func() { close(w.started) })
+	}
+	return nil
 }
 
 func (w *streamWriter) heartbeat() error {
