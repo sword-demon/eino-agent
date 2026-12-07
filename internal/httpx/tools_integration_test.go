@@ -20,6 +20,7 @@ import (
 type scriptedModel struct {
 	mu     sync.Mutex
 	steps  []*schema.Message
+	reply  func(call int, tools []string) *schema.Message
 	inputs [][]*schema.Message
 	tools  [][]string
 }
@@ -50,6 +51,9 @@ func (m *scriptedModel) next(input []*schema.Message, opts ...model.Option) *sch
 		names = append(names, toolInfo.Name)
 	}
 	m.tools = append(m.tools, names)
+	if m.reply != nil {
+		return m.reply(len(m.tools), names)
+	}
 	if len(m.steps) == 0 {
 		return schema.AssistantMessage("完成", nil)
 	}

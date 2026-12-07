@@ -43,6 +43,12 @@ type SubAgent struct {
 
 const mainAgentName = "compose"
 
+// adkIterationCeiling keeps ADK's own counter out of the way: ADK persists
+// RemainingIterations in the checkpoint, so a resumed run would inherit a
+// shrunken budget. ForceAnswer enforces the configured per-run hard limit, so
+// every run and resume gets its own full window.
+const adkIterationCeiling = 1 << 30
+
 const readToolInstruction = "\n\n你可以使用 project_scan、project_search、read_files 查看工作区代码。" +
 	"路径必须位于工作区内；先扫描再读取，引用代码时给出相对路径和行号。"
 
@@ -95,7 +101,7 @@ func NewWithSubAgentsAndOptions(ctx context.Context, chatModel model.BaseModel[*
 			Description:   sub.Description,
 			Instruction:   childInstruction,
 			Model:         chatModel,
-			MaxIterations: sub.MaxIterations + 1,
+			MaxIterations: adkIterationCeiling,
 			Handlers:      []adk.ChatModelAgentMiddleware{newForceAnswerMiddleware(sub.MaxIterations)},
 		}
 		if len(sub.Tools) > 0 {
@@ -127,7 +133,7 @@ func NewWithSubAgentsAndOptions(ctx context.Context, chatModel model.BaseModel[*
 		Description:   "代码学习与项目分析助手",
 		Instruction:   instruction,
 		Model:         chatModel,
-		MaxIterations: maxIterations + 1,
+		MaxIterations: adkIterationCeiling,
 		Handlers:      []adk.ChatModelAgentMiddleware{newForceAnswerMiddleware(maxIterations)},
 	}
 	if len(allTools) > 0 {

@@ -67,7 +67,7 @@ _Avoid_: Snapshot, savepoint
 _Avoid_: Continue, retry
 
 **ForceAnswer（强制回答）**:
-达到迭代上限后禁止再调用**工具**、强制模型产出最终回答的机制。
+当**工具**调用轮次达到迭代上限减一时，下一轮不再向模型暴露**工具**、强制其基于已有信息产出最终回答的机制。
 _Avoid_: Fallback, cutoff
 
 **Return Directly（直达返回）**:

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/schema"
@@ -19,8 +20,8 @@ type forceAnswerState struct {
 type forceAnswerStateKey struct{}
 
 // forceAnswerMiddleware reserves the last allowed model call for a direct
-// answer. The ADK MaxIterations is configured one higher, so the reserved call
-// happens instead of failing with ErrExceedMaxIterations.
+// answer and enforces the per-run hard limit itself. ADK's own iteration
+// counter stays out of the way because it persists across resume.
 type forceAnswerMiddleware struct {
 	*adk.BaseChatModelAgentMiddleware
 	maxIterations int
@@ -38,14 +39,25 @@ func (m *forceAnswerMiddleware) BeforeAgent(ctx context.Context, runCtx *adk.Cha
 }
 
 func (m *forceAnswerMiddleware) AfterModelRewriteState(ctx context.Context, state *adk.ChatModelAgentState, _ *adk.TypedModelContext[*schema.Message]) (context.Context, *adk.ChatModelAgentState, error) {
-	if len(state.Messages) > 0 && len(state.Messages[len(state.Messages)-1].ToolCalls) > 0 {
-		forceAnswerStateFrom(ctx).toolCallRounds++
+	current, err := forceAnswerStateFrom(ctx)
+	if err != nil {
+		return ctx, state, err
+	}
+	if len(state.Messages) == 0 || len(state.Messages[len(state.Messages)-1].ToolCalls) == 0 {
+		return ctx, state, nil
+	}
+	current.toolCallRounds++
+	if current.toolCallRounds > m.maxIterations {
+		return ctx, state, adk.ErrExceedMaxIterations
 	}
 	return ctx, state, nil
 }
 
 func (m *forceAnswerMiddleware) BeforeModelRewriteState(ctx context.Context, state *adk.ChatModelAgentState, _ *adk.TypedModelContext[*schema.Message]) (context.Context, *adk.ChatModelAgentState, error) {
-	current := forceAnswerStateFrom(ctx)
+	current, err := forceAnswerStateFrom(ctx)
+	if err != nil {
+		return ctx, state, err
+	}
 	if current.toolCallRounds < m.maxIterations-1 {
 		return ctx, state, nil
 	}
@@ -59,10 +71,10 @@ func (m *forceAnswerMiddleware) BeforeModelRewriteState(ctx context.Context, sta
 	return ctx, state, nil
 }
 
-func forceAnswerStateFrom(ctx context.Context) *forceAnswerState {
+func forceAnswerStateFrom(ctx context.Context) (*forceAnswerState, error) {
 	state, ok := ctx.Value(forceAnswerStateKey{}).(*forceAnswerState)
 	if !ok {
-		return &forceAnswerState{}
+		return nil, errors.New("force answer middleware state is missing")
 	}
-	return state
+	return state, nil
 }
