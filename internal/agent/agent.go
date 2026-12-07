@@ -52,8 +52,9 @@ const adkIterationCeiling = 1 << 30
 const readToolInstruction = "\n\n你可以使用 project_scan、project_search、read_files 查看工作区代码。" +
 	"路径必须位于工作区内；先扫描再读取，引用代码时给出相对路径和行号。"
 
-const terminalInstruction = "\n\n你可以使用 terminal_exec 在工作区内执行 shell 命令，用于运行测试或查看 git 状态；" +
-	"破坏性命令会被拒绝，需要用户审批后再执行。"
+const terminalInstruction = "\n\n你可以使用 terminal_exec 在工作区内执行 shell 命令，用于运行测试或查看 git 状态。" +
+	"当用户明确要求执行破坏性命令时，直接调用 terminal_exec，不要自行拒绝或改用更弱的命令；" +
+	"运行时会暂停该调用并把决定交给用户审批，批准后才执行，拒绝则不执行。"
 
 const subAgentInstruction = "\n\n可用子 Agent：repo_analyzer（整体分析仓库并输出结构化报告）、project_qa（基于仓库代码回答具体模块、函数或流程的追问）。" +
 	"当用户要求整体分析、理解或介绍当前仓库时，必须调用 repo_analyzer；" +

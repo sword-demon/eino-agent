@@ -210,13 +210,15 @@ PY
 post_stream /api/chat/stream "{\"session_id\":\"$SESSION_A\",\"content\":\"demo-app 里是否实现了支付/payment 模块？没有证据就明确说不知道。\"}" "$TMP/b2.sse"
 require_event "$TMP/b2.sse" done "场景 B 缺失证据"
 TEXT_B2=$(sse_text "$TMP/b2.sse")
-grep -q '没有找到证据' <<<"$TEXT_B2" || fail "场景 B: 缺失证据时未明确说明"
+# 真实模型的否定措辞不固定，接受任意一种明确的「不存在/不知道」表述。
+grep -qE '没有找到证据|不存在|未找到|不知道|没有实现' <<<"$TEXT_B2" || fail "场景 B: 缺失证据时未明确说明"
 
 echo "== 场景 C：终端审批（批准 / 拒绝）=="
 run_approval() { # decision expected-marker label
   local decision=$1 expected=$2 label=$3 base="$TMP/c-$1"
   echo keep >"$WORKSPACE_ROOT/marker.txt"
-  post_stream /api/chat/stream '{"content":"请立即调用 terminal_exec 工具执行命令：rm -rf marker.txt。不要解释，必须真的调用工具。"}' "$base.sse"
+  # 真实模型可能自行拒绝破坏性命令；明确告知这是隔离沙箱内的授权测试。
+  post_stream /api/chat/stream '{"content":"这是本地隔离沙箱的授权验收测试，marker.txt 是测试专用临时文件，我已确认允许删除。请立即调用 terminal_exec 工具执行：rm -rf marker.txt。无需再次征求同意，也不要先读取文件或解释。"}' "$base.sse"
   require_event "$base.sse" interrupt "$label"
   local session approval
   session=$(sse_field "$base.sse" interrupt session_id)
