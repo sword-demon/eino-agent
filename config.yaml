@@ -36,6 +36,7 @@ tools:
   search_max_file_bytes: 524288
   read_max_files: 10
   read_max_chars: 5000
+  terminal_timeout_seconds: 10
 
 logging:
   level: "info"

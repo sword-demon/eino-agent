@@ -73,13 +73,14 @@ type AgentConfig struct {
 // ToolsConfig holds the read-only tool limits. Zero values use the built-in
 // defaults; values above hard ceilings are rejected when tools are built.
 type ToolsConfig struct {
-	ScanMaxDepth       int   `mapstructure:"scan_max_depth"`
-	ScanMaxEntries     int   `mapstructure:"scan_max_entries"`
-	SearchMaxResults   int   `mapstructure:"search_max_results"`
-	SearchMaxLineChars int   `mapstructure:"search_max_line_chars"`
-	SearchMaxFileBytes int64 `mapstructure:"search_max_file_bytes"`
-	ReadMaxFiles       int   `mapstructure:"read_max_files"`
-	ReadMaxChars       int   `mapstructure:"read_max_chars"`
+	ScanMaxDepth           int   `mapstructure:"scan_max_depth"`
+	ScanMaxEntries         int   `mapstructure:"scan_max_entries"`
+	SearchMaxResults       int   `mapstructure:"search_max_results"`
+	SearchMaxLineChars     int   `mapstructure:"search_max_line_chars"`
+	SearchMaxFileBytes     int64 `mapstructure:"search_max_file_bytes"`
+	ReadMaxFiles           int   `mapstructure:"read_max_files"`
+	ReadMaxChars           int   `mapstructure:"read_max_chars"`
+	TerminalTimeoutSeconds int   `mapstructure:"terminal_timeout_seconds"`
 }
 
 type LoggingConfig struct {
@@ -151,6 +152,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("tools.search_max_file_bytes", int64(512<<10))
 	v.SetDefault("tools.read_max_files", 10)
 	v.SetDefault("tools.read_max_chars", 5000)
+	v.SetDefault("tools.terminal_timeout_seconds", 10)
 	v.SetDefault("logging.level", "info")
 	v.SetDefault("logging.format", "json")
 }
@@ -353,6 +355,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Tools.ReadMaxChars <= 0 {
 		return errors.New("tools read_max_chars must be positive")
+	}
+	if c.Tools.TerminalTimeoutSeconds <= 0 || c.Tools.TerminalTimeoutSeconds > 60 {
+		return errors.New("tools terminal_timeout_seconds must be between 1 and 60")
 	}
 	if c.History.MaxMessages < 0 {
 		return errors.New("history max_messages must not be negative")

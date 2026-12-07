@@ -24,25 +24,27 @@ const (
 // Limits are the per-tool size ceilings. Zero values fall back to defaults;
 // values above the hard ceilings are rejected at startup.
 type Limits struct {
-	ScanMaxDepth       int
-	ScanMaxEntries     int
-	SearchMaxResults   int
-	SearchMaxLineRunes int
-	SearchMaxFileBytes int64
-	ReadMaxFiles       int
-	ReadMaxRunes       int
+	ScanMaxDepth           int
+	ScanMaxEntries         int
+	SearchMaxResults       int
+	SearchMaxLineRunes     int
+	SearchMaxFileBytes     int64
+	ReadMaxFiles           int
+	ReadMaxRunes           int
+	TerminalTimeoutSeconds int
 }
 
 // DefaultLimits returns the documented P1 defaults.
 func DefaultLimits() Limits {
 	return Limits{
-		ScanMaxDepth:       8,
-		ScanMaxEntries:     350,
-		SearchMaxResults:   80,
-		SearchMaxLineRunes: 260,
-		SearchMaxFileBytes: 512 << 10,
-		ReadMaxFiles:       10,
-		ReadMaxRunes:       5000,
+		ScanMaxDepth:           8,
+		ScanMaxEntries:         350,
+		SearchMaxResults:       80,
+		SearchMaxLineRunes:     260,
+		SearchMaxFileBytes:     512 << 10,
+		ReadMaxFiles:           10,
+		ReadMaxRunes:           5000,
+		TerminalTimeoutSeconds: defaultTerminalTimeoutSeconds,
 	}
 }
 
@@ -69,6 +71,9 @@ func (l Limits) normalized() (Limits, error) {
 	if l.ReadMaxRunes == 0 {
 		l.ReadMaxRunes = defaults.ReadMaxRunes
 	}
+	if l.TerminalTimeoutSeconds == 0 {
+		l.TerminalTimeoutSeconds = defaults.TerminalTimeoutSeconds
+	}
 
 	switch {
 	case l.ScanMaxDepth < 0 || l.ScanMaxDepth > maxScanDepth:
@@ -85,6 +90,8 @@ func (l Limits) normalized() (Limits, error) {
 		return Limits{}, fmt.Errorf("read max files must be between 1 and %d", maxReadFiles)
 	case l.ReadMaxRunes < 0 || l.ReadMaxRunes > maxReadRunes:
 		return Limits{}, fmt.Errorf("read max chars must be between 1 and %d", maxReadRunes)
+	case l.TerminalTimeoutSeconds < 0 || l.TerminalTimeoutSeconds > maxTerminalTimeoutSeconds:
+		return Limits{}, fmt.Errorf("terminal timeout must be between 1 and %d seconds", maxTerminalTimeoutSeconds)
 	}
 	return l, nil
 }

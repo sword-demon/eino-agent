@@ -114,6 +114,9 @@ sqlite:
 	if cfg.Agent.ProjectQAMaxIterations != 10 {
 		t.Fatalf("project qa max iterations = %d, want 10", cfg.Agent.ProjectQAMaxIterations)
 	}
+	if cfg.Tools.TerminalTimeoutSeconds != 10 {
+		t.Fatalf("terminal timeout = %d, want 10", cfg.Tools.TerminalTimeoutSeconds)
+	}
 	if cfg.History.MaxMessages != 20 {
 		t.Fatalf("history max messages = %d, want 20", cfg.History.MaxMessages)
 	}
@@ -229,6 +232,9 @@ func TestLoadUsesDefaultsWhenDefaultConfigFileIsMissing(t *testing.T) {
 	}
 	if cfg.Agent.ProjectQAMaxIterations != 10 {
 		t.Fatalf("project qa max iterations = %d, want default 10", cfg.Agent.ProjectQAMaxIterations)
+	}
+	if cfg.Tools.TerminalTimeoutSeconds != 10 {
+		t.Fatalf("terminal timeout = %d, want default 10", cfg.Tools.TerminalTimeoutSeconds)
 	}
 	if cfg.Logging.Format != "json" {
 		t.Fatalf("log format = %q, want default json", cfg.Logging.Format)
@@ -378,5 +384,30 @@ func TestParseLogLevel(t *testing.T) {
 	}
 	if _, err := config.ParseLogLevel("loud"); err == nil {
 		t.Fatal("expected an error for an unknown log level")
+	}
+}
+
+func TestLoadRejectsTerminalTimeoutAboveMax(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	workspace := filepath.Join(dir, "workspace")
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatalf("create workspace: %v", err)
+	}
+	t.Setenv("CONFIG_PATH", writeConfig(t, dir, fmt.Sprintf(`
+deepseek:
+  model: deepseek-flash
+workspace:
+  root: %s
+sqlite:
+  path: %s
+tools:
+  terminal_timeout_seconds: 61
+`, workspace, filepath.Join(dir, "data", "agent.db"))))
+	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+
+	_, err := config.Load()
+	if err == nil || !strings.Contains(err.Error(), "terminal_timeout_seconds") {
+		t.Fatalf("expected terminal_timeout_seconds error, got %v", err)
 	}
 }

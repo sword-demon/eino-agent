@@ -33,8 +33,11 @@ type SubAgent struct {
 
 const mainAgentName = "compose"
 
-const toolInstruction = "\n\n你可以使用 project_scan、project_search、read_files 查看工作区代码。" +
+const readToolInstruction = "\n\n你可以使用 project_scan、project_search、read_files 查看工作区代码。" +
 	"路径必须位于工作区内；先扫描再读取，引用代码时给出相对路径和行号。"
+
+const terminalInstruction = "\n\n你可以使用 terminal_exec 在工作区内执行 shell 命令，用于运行测试或查看 git 状态；" +
+	"破坏性命令会被拒绝，需要用户审批后再执行。"
 
 const subAgentInstruction = "\n\n可用子 Agent：repo_analyzer（整体分析仓库并输出结构化报告）、project_qa（基于仓库代码回答具体模块、函数或流程的追问）。" +
 	"当用户要求整体分析、理解或介绍当前仓库时，必须调用 repo_analyzer；" +
@@ -66,7 +69,7 @@ func NewWithSubAgents(ctx context.Context, chatModel model.BaseModel[*schema.Mes
 		}
 		childInstruction := strings.TrimSpace(sub.Instruction)
 		if len(sub.Tools) > 0 {
-			childInstruction += toolInstruction
+			childInstruction += readToolInstruction
 		}
 		childConfig := &adk.ChatModelAgentConfig{
 			Name:          sub.Name,
@@ -90,7 +93,10 @@ func NewWithSubAgents(ctx context.Context, chatModel model.BaseModel[*schema.Mes
 	}
 
 	if len(tools) > 0 {
-		instruction = strings.TrimSpace(instruction) + toolInstruction
+		instruction = strings.TrimSpace(instruction) + readToolInstruction
+	}
+	if hasToolNamed(ctx, tools, "terminal_exec") {
+		instruction = strings.TrimSpace(instruction) + terminalInstruction
 	}
 	if len(subAgents) > 0 {
 		instruction = strings.TrimSpace(instruction) + subAgentInstruction
@@ -121,6 +127,16 @@ func NewWithSubAgents(ctx context.Context, chatModel model.BaseModel[*schema.Mes
 		runner:       adk.NewRunner(ctx, adk.RunnerConfig{Agent: mainAgent}),
 		streamRunner: adk.NewRunner(ctx, adk.RunnerConfig{Agent: mainAgent, EnableStreaming: true}),
 	}, nil
+}
+
+func hasToolNamed(ctx context.Context, tools []einoTool.BaseTool, name string) bool {
+	for _, base := range tools {
+		info, err := base.Info(ctx)
+		if err == nil && info != nil && info.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func validateSubAgent(sub SubAgent) error {

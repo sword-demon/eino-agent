@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/cloudwego/eino-ext/components/model/openai"
+	einoTool "github.com/cloudwego/eino/components/tool"
 	"github.com/gin-gonic/gin"
 
 	"eino-agent/internal/agent"
@@ -70,20 +71,29 @@ func run() error {
 		return fmt.Errorf("build deepseek chat model: %w", err)
 	}
 
-	workspaceTools, err := tool.NewWorkspaceTools(cfg.Workspace.Root, tool.Limits{
-		ScanMaxDepth:       cfg.Tools.ScanMaxDepth,
-		ScanMaxEntries:     cfg.Tools.ScanMaxEntries,
-		SearchMaxResults:   cfg.Tools.SearchMaxResults,
-		SearchMaxLineRunes: cfg.Tools.SearchMaxLineChars,
-		SearchMaxFileBytes: cfg.Tools.SearchMaxFileBytes,
-		ReadMaxFiles:       cfg.Tools.ReadMaxFiles,
-		ReadMaxRunes:       cfg.Tools.ReadMaxChars,
-	})
+	toolLimits := tool.Limits{
+		ScanMaxDepth:           cfg.Tools.ScanMaxDepth,
+		ScanMaxEntries:         cfg.Tools.ScanMaxEntries,
+		SearchMaxResults:       cfg.Tools.SearchMaxResults,
+		SearchMaxLineRunes:     cfg.Tools.SearchMaxLineChars,
+		SearchMaxFileBytes:     cfg.Tools.SearchMaxFileBytes,
+		ReadMaxFiles:           cfg.Tools.ReadMaxFiles,
+		ReadMaxRunes:           cfg.Tools.ReadMaxChars,
+		TerminalTimeoutSeconds: cfg.Tools.TerminalTimeoutSeconds,
+	}
+	workspaceTools, err := tool.NewWorkspaceTools(cfg.Workspace.Root, toolLimits)
 	if err != nil {
 		return fmt.Errorf("build workspace tools: %w", err)
 	}
+	terminalTool, err := tool.NewTerminalTool(cfg.Workspace.Root, toolLimits)
+	if err != nil {
+		return fmt.Errorf("build terminal tool: %w", err)
+	}
+	mainTools := make([]einoTool.BaseTool, 0, len(workspaceTools)+1)
+	mainTools = append(mainTools, workspaceTools...)
+	mainTools = append(mainTools, terminalTool)
 
-	mainAgent, err := agent.NewWithSubAgents(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations, workspaceTools,
+	mainAgent, err := agent.NewWithSubAgents(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations, mainTools,
 		agent.SubAgent{
 			Name:          "repo_analyzer",
 			Description:   "分析工作区仓库并输出结构化 Markdown 报告",
