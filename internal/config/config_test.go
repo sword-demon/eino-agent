@@ -120,6 +120,18 @@ sqlite:
 	if cfg.Tools.HTTPTimeoutSeconds != 15 {
 		t.Fatalf("http timeout = %d, want 15", cfg.Tools.HTTPTimeoutSeconds)
 	}
+	if cfg.Tools.TerminalMaxOutputChars != 8000 {
+		t.Fatalf("terminal max output chars = %d, want 8000", cfg.Tools.TerminalMaxOutputChars)
+	}
+	if cfg.Tools.HTTPMaxRequestBodyBytes != 64<<10 {
+		t.Fatalf("http max request body bytes = %d, want %d", cfg.Tools.HTTPMaxRequestBodyBytes, 64<<10)
+	}
+	if cfg.Tools.HTTPMaxResponseBytes != 1<<20 {
+		t.Fatalf("http max response bytes = %d, want %d", cfg.Tools.HTTPMaxResponseBytes, 1<<20)
+	}
+	if cfg.Tools.HTTPMaxRedirects != 10 {
+		t.Fatalf("http max redirects = %d, want 10", cfg.Tools.HTTPMaxRedirects)
+	}
 	if cfg.History.MaxMessages != 20 {
 		t.Fatalf("history max messages = %d, want 20", cfg.History.MaxMessages)
 	}
@@ -489,6 +501,41 @@ tools:
 	_, err := config.Load()
 	if err == nil || !strings.Contains(err.Error(), "terminal_timeout_seconds") {
 		t.Fatalf("expected terminal_timeout_seconds error, got %v", err)
+	}
+}
+
+func TestLoadRejectsOutOfRangeToolLimits(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	workspace := filepath.Join(dir, "workspace")
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatalf("create workspace: %v", err)
+	}
+	cases := []struct{ key, value string }{
+		{"terminal_max_output_chars", "32001"},
+		{"http_max_request_body_bytes", "1048577"},
+		{"http_max_response_bytes", "8388609"},
+		{"http_max_redirects", "31"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.key, func(t *testing.T) {
+			t.Setenv("CONFIG_PATH", writeConfig(t, dir, fmt.Sprintf(`
+deepseek:
+  model: deepseek-flash
+workspace:
+  root: %s
+sqlite:
+  path: %s
+tools:
+  %s: %s
+`, workspace, filepath.Join(dir, "data", "agent.db"), tc.key, tc.value)))
+			t.Setenv("DEEPSEEK_API_KEY", "test-key")
+
+			_, err := config.Load()
+			if err == nil || !strings.Contains(err.Error(), tc.key) {
+				t.Fatalf("expected %s error, got %v", tc.key, err)
+			}
+		})
 	}
 }
 

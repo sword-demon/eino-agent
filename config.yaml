@@ -37,7 +37,11 @@ tools:
   read_max_files: 10
   read_max_chars: 5000
   terminal_timeout_seconds: 10
+  terminal_max_output_chars: 8000
   http_timeout_seconds: 15
+  http_max_request_body_bytes: 65536
+  http_max_response_bytes: 1048576
+  http_max_redirects: 10
 
 logging:
   level: "info"

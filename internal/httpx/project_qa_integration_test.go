@@ -17,7 +17,7 @@ const (
 )
 
 func TestProjectQAFollowupAnswersWithEvidence(t *testing.T) {
-	root := t.TempDir()
+	root := canonicalPath(t, t.TempDir())
 	writeWorkspaceFile(t, root, "internal/app/main.go", "package app\n\nfunc Hello() string {\n\treturn \"hello\"\n}\n")
 	report := repoReport()
 	fake := &scriptedModel{steps: []*schema.Message{
@@ -121,7 +121,7 @@ func TestProjectQAFollowupAnswersWithEvidence(t *testing.T) {
 }
 
 func TestProjectQASaysWhenEvidenceMissing(t *testing.T) {
-	root := t.TempDir()
+	root := canonicalPath(t, t.TempDir())
 	writeWorkspaceFile(t, root, "internal/app/main.go", "package app\n\nfunc Hello() string {\n\treturn \"hello\"\n}\n")
 	fake := &scriptedModel{steps: []*schema.Message{
 		toolCallMessage("call-qa", "project_qa", `{"request":"这个仓库有数据库迁移吗？"}`),

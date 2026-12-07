@@ -21,9 +21,8 @@ import (
 const (
 	defaultTerminalTimeoutSeconds = 10
 	maxTerminalTimeoutSeconds     = 60
-	terminalMaxOutputRunes        = 8000
-	// Four bytes per rune keeps UTF-8 output intact before rune truncation.
-	terminalCaptureBytes = terminalMaxOutputRunes * 4
+	// terminalMaxOutputRunes is the shipped default for limits.TerminalMaxOutputRunes.
+	terminalMaxOutputRunes = 8000
 )
 
 type terminalArgs struct {
@@ -126,7 +125,9 @@ func (t *terminal) exec(ctx context.Context, args terminalArgs) (terminalResult,
 		}
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
-	output := &limitedBuffer{limit: terminalCaptureBytes}
+	// Four bytes per rune keeps UTF-8 output intact before rune truncation.
+	maxOutputRunes := t.limits.TerminalMaxOutputRunes
+	output := &limitedBuffer{limit: maxOutputRunes * 4}
 	cmd.Stdout = output
 	cmd.Stderr = output
 
@@ -138,10 +139,10 @@ func (t *terminal) exec(ctx context.Context, args terminalArgs) (terminalResult,
 	redacted := Redact(raw)
 	result := terminalResult{
 		Command:    Redact(command),
-		Content:    truncateRunes(redacted, terminalMaxOutputRunes),
+		Content:    truncateRunes(redacted, maxOutputRunes),
 		ExitCode:   0,
 		DurationMS: elapsed.Milliseconds(),
-		Truncated:  output.Truncated() || len([]rune(raw)) > terminalMaxOutputRunes || len([]rune(redacted)) > terminalMaxOutputRunes,
+		Truncated:  output.Truncated() || len([]rune(raw)) > maxOutputRunes || len([]rune(redacted)) > maxOutputRunes,
 		WorkDir:    relative(t.workspace.root, workdir),
 	}
 	if runErr == nil {

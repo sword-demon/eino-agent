@@ -327,7 +327,7 @@ P1 不包含（详见 Out of Scope）：前端、RAG/Milvus、MCP、Skills、MyS
 - deepseek：Base URL、模型名、调用超时。
 - workspace：工作区根目录。
 - history：最大历史消息数，默认 20。
-- agents：各 Agent 最大迭代次数。
+- agent：各 Agent 最大迭代次数。
 - tools：各工具限额。
 - logging：级别、格式。
 

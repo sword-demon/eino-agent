@@ -284,7 +284,7 @@ func TestApprovalFromAnotherSessionIsForbidden(t *testing.T) {
 
 	events := parseSSE(t, postStream(t, handler, `{"content":"删除"}`).Body.String())
 	sessionID := sessionIDFromEvents(t, events)
-	other, err := st.CreateSession(context.Background(), conversation.DemoUserID)
+	other, err := st.CreateSession(context.Background(), conversation.DemoUserID, "")
 	if err != nil {
 		t.Fatalf("create other session: %v", err)
 	}

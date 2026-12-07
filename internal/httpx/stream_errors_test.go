@@ -18,7 +18,7 @@ import (
 
 func createSession(t *testing.T, st *store.Store, userID string) *store.Session {
 	t.Helper()
-	session, err := st.CreateSession(context.Background(), userID)
+	session, err := st.CreateSession(context.Background(), userID, "")
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
@@ -102,8 +102,10 @@ func TestChatStreamEmptyModelResponse(t *testing.T) {
 	handler, st := newTestRouter(t, fake)
 
 	events := parseSSE(t, postStream(t, handler, `{"content":"hello"}`).Body.String())
-	if len(events) != 3 || events[0].Type != "ready" || events[1].Type != "session" || events[2].Type != "error" || events[2].Code != 500 {
-		t.Fatalf("events = %+v, want ready, session, error 500", events)
+	if len(events) != 5 || events[0].Type != "ready" || events[1].Type != "session" ||
+		events[2].Type != "progress" || events[3].Type != "progress" ||
+		events[4].Type != "error" || events[4].Code != 500 {
+		t.Fatalf("events = %+v, want ready, session, two progress, error 500", events)
 	}
 
 	sessions, err := st.ListSessions(context.Background(), conversation.DemoUserID)

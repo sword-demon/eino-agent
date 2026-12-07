@@ -140,9 +140,10 @@ func parsePage(c *gin.Context, defaultLimit, maxLimit int) (int, int, bool) {
 
 func sessionItem(session store.Session) dto.SessionItem {
 	return dto.SessionItem{
-		ID:        session.ID,
-		Title:     session.Title,
-		CreatedAt: session.CreatedAt,
-		UpdatedAt: session.UpdatedAt,
+		ID:          session.ID,
+		Title:       session.Title,
+		ProjectPath: session.ProjectPath,
+		CreatedAt:   session.CreatedAt,
+		UpdatedAt:   session.UpdatedAt,
 	}
 }

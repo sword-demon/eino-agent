@@ -13,6 +13,7 @@ import (
 	"eino-agent/internal/conversation"
 	"eino-agent/internal/dto"
 	"eino-agent/internal/store"
+	"eino-agent/internal/tool"
 )
 
 // ChatService is the application capability behind the chat endpoints.
@@ -39,16 +40,20 @@ type Deps struct {
 	Chat          ChatService
 	Sessions      SessionService
 	WorkspaceRoot string
-	Logger        *slog.Logger
-	Build         dto.BuildInfo
-	MaxBodyBytes  int64
-	SSEHeartbeat  time.Duration
+	// Workspace validates per-request project paths. When nil the router builds
+	// one from WorkspaceRoot with the default limits.
+	Workspace    *tool.Workspace
+	Logger       *slog.Logger
+	Build        dto.BuildInfo
+	MaxBodyBytes int64
+	SSEHeartbeat time.Duration
 }
 
 type handler struct {
 	chat          ChatService
 	sessions      SessionService
 	workspaceRoot string
+	workspace     *tool.Workspace
 	logger        *slog.Logger
 	build         dto.BuildInfo
 	maxBodyBytes  int64
@@ -72,10 +77,24 @@ func NewRouter(deps Deps) http.Handler {
 	router := gin.New()
 	router.Use(requestIDMiddleware(), recoveryMiddleware(logger), accessLogMiddleware(logger))
 
+	workspaceRoot := strings.TrimSpace(deps.WorkspaceRoot)
+	workspace := deps.Workspace
+	if workspace == nil && workspaceRoot != "" {
+		built, err := tool.NewWorkspace(workspaceRoot, tool.DefaultLimits())
+		if err != nil {
+			// Without a workspace no project_path override can be validated; the
+			// chat handlers reject one rather than trusting it.
+			logger.Warn("workspace unavailable; project_path overrides are rejected", "error", err)
+		} else {
+			workspace = built
+		}
+	}
+
 	h := &handler{
 		chat:          deps.Chat,
 		sessions:      deps.Sessions,
-		workspaceRoot: strings.TrimSpace(deps.WorkspaceRoot),
+		workspaceRoot: workspaceRoot,
+		workspace:     workspace,
 		logger:        logger,
 		build: dto.BuildInfo{
 			Version: strings.TrimSpace(deps.Build.Version),

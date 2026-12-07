@@ -34,10 +34,10 @@ func TestSessionLifecycle(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 
-	if _, err := st.CreateSession(ctx, "  "); err == nil {
+	if _, err := st.CreateSession(ctx, "  ", ""); err == nil {
 		t.Fatal("CreateSession accepted an empty user")
 	}
-	session, err := st.CreateSession(ctx, " user-1 ")
+	session, err := st.CreateSession(ctx, " user-1 ", "")
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
@@ -57,7 +57,7 @@ func TestSessionLifecycle(t *testing.T) {
 	}
 
 	for i := 0; i < 2; i++ {
-		if _, err := st.CreateSession(ctx, "user-1"); err != nil {
+		if _, err := st.CreateSession(ctx, "user-1", ""); err != nil {
 			t.Fatalf("CreateSession %d: %v", i, err)
 		}
 	}
@@ -120,11 +120,64 @@ func TestSessionLifecycle(t *testing.T) {
 	}
 }
 
+func TestSessionProjectPathAndOrdering(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	session, err := st.CreateSession(ctx, "user-1", "  /workspace/demo  ")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if session.ProjectPath != "/workspace/demo" {
+		t.Fatalf("project path = %q, want /workspace/demo", session.ProjectPath)
+	}
+
+	if err := st.UpdateSessionProjectPath(ctx, session.ID, " /workspace/other "); err != nil {
+		t.Fatalf("UpdateSessionProjectPath: %v", err)
+	}
+	got, err := st.GetSession(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if got.ProjectPath != "/workspace/other" {
+		t.Fatalf("project path after update = %q, want /workspace/other", got.ProjectPath)
+	}
+	if err := st.UpdateSessionProjectPath(ctx, "", "/workspace/x"); err == nil {
+		t.Fatal("UpdateSessionProjectPath accepted an empty id")
+	}
+	if err := st.UpdateSessionProjectPath(ctx, "missing", "/workspace/x"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpdateSessionProjectPath missing error = %v, want ErrNotFound", err)
+	}
+
+	// Sessions list newest activity first, so a touched older session leads.
+	older, err := st.CreateSession(ctx, "user-1", "/workspace/older")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	page, _, err := st.ListSessionsPage(ctx, "user-1", 10, 0)
+	if err != nil {
+		t.Fatalf("ListSessionsPage: %v", err)
+	}
+	if len(page) != 2 || page[0].ID != older.ID {
+		t.Fatalf("page order = %+v, want %q first", page, older.ID)
+	}
+	if err := st.UpdateSessionProjectPath(ctx, session.ID, "/workspace/other"); err != nil {
+		t.Fatalf("UpdateSessionProjectPath: %v", err)
+	}
+	page, _, err = st.ListSessionsPage(ctx, "user-1", 10, 0)
+	if err != nil {
+		t.Fatalf("ListSessionsPage: %v", err)
+	}
+	if len(page) != 2 || page[0].ID != session.ID {
+		t.Fatalf("page order = %+v, want the touched session first", page)
+	}
+}
+
 func TestMessageLifecycle(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 
-	session, err := st.CreateSession(ctx, "user-1")
+	session, err := st.CreateSession(ctx, "user-1", "")
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}

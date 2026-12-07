@@ -287,10 +287,10 @@ var redirectSafeHeaders = map[string]struct{}{
 }
 
 func (f *httpFetcher) checkRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= maxHTTPRedirects {
+	if len(via) >= f.limits.HTTPMaxRedirects {
 		return &httpToolError{
 			Code:    http.StatusBadRequest,
-			Message: fmt.Sprintf("stopped after %d redirects", maxHTTPRedirects),
+			Message: fmt.Sprintf("stopped after %d redirects", f.limits.HTTPMaxRedirects),
 		}
 	}
 	if err := validateHTTPURL(req.URL); err != nil {
@@ -389,11 +389,11 @@ func (f *httpFetcher) request(ctx context.Context, args httpArgs) (httpResult, e
 		// Do not echo the raw URL: it may carry credentials in userinfo.
 		return httpResult{Method: method, Error: Redact(err.Error()), Code: httpErrorCode(err)}, nil
 	}
-	if len(args.Body) > httpMaxRequestBodyBytes {
+	if int64(len(args.Body)) > f.limits.HTTPMaxRequestBodyBytes {
 		return httpResult{
 			Method: method,
 			URL:    Redact(parsed.String()),
-			Error:  fmt.Sprintf("request body exceeds %d bytes", httpMaxRequestBodyBytes),
+			Error:  fmt.Sprintf("request body exceeds %d bytes", f.limits.HTTPMaxRequestBodyBytes),
 			Code:   http.StatusBadRequest,
 		}, nil
 	}
@@ -438,13 +438,14 @@ func (f *httpFetcher) request(ctx context.Context, args httpArgs) (httpResult, e
 		_ = response.Body.Close()
 	}()
 
-	raw, readErr := io.ReadAll(io.LimitReader(response.Body, httpMaxResponseBytes+1))
+	maxResponseBytes := f.limits.HTTPMaxResponseBytes
+	raw, readErr := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
 	if readErr != nil {
 		return failureResult(ctx, reqCtx, method, parsed, duration, timeout, readErr)
 	}
-	truncated := len(raw) > httpMaxResponseBytes
+	truncated := int64(len(raw)) > maxResponseBytes
 	if truncated {
-		raw = raw[:httpMaxResponseBytes]
+		raw = raw[:maxResponseBytes]
 	}
 
 	contentType := response.Header.Get("Content-Type")

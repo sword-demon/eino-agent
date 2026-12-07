@@ -72,15 +72,25 @@ func run() error {
 	}
 
 	toolLimits := tool.Limits{
-		ScanMaxDepth:           cfg.Tools.ScanMaxDepth,
-		ScanMaxEntries:         cfg.Tools.ScanMaxEntries,
-		SearchMaxResults:       cfg.Tools.SearchMaxResults,
-		SearchMaxLineRunes:     cfg.Tools.SearchMaxLineChars,
-		SearchMaxFileBytes:     cfg.Tools.SearchMaxFileBytes,
-		ReadMaxFiles:           cfg.Tools.ReadMaxFiles,
-		ReadMaxRunes:           cfg.Tools.ReadMaxChars,
-		TerminalTimeoutSeconds: cfg.Tools.TerminalTimeoutSeconds,
-		HTTPTimeoutSeconds:     cfg.Tools.HTTPTimeoutSeconds,
+		ScanMaxDepth:            cfg.Tools.ScanMaxDepth,
+		ScanMaxEntries:          cfg.Tools.ScanMaxEntries,
+		SearchMaxResults:        cfg.Tools.SearchMaxResults,
+		SearchMaxLineRunes:      cfg.Tools.SearchMaxLineChars,
+		SearchMaxFileBytes:      cfg.Tools.SearchMaxFileBytes,
+		ReadMaxFiles:            cfg.Tools.ReadMaxFiles,
+		ReadMaxRunes:            cfg.Tools.ReadMaxChars,
+		TerminalTimeoutSeconds:  cfg.Tools.TerminalTimeoutSeconds,
+		TerminalMaxOutputRunes:  cfg.Tools.TerminalMaxOutputChars,
+		HTTPTimeoutSeconds:      cfg.Tools.HTTPTimeoutSeconds,
+		HTTPMaxRequestBodyBytes: cfg.Tools.HTTPMaxRequestBodyBytes,
+		HTTPMaxResponseBytes:    cfg.Tools.HTTPMaxResponseBytes,
+		HTTPMaxRedirects:        cfg.Tools.HTTPMaxRedirects,
+	}
+	// The HTTP router validates project_path overrides against the same
+	// workspace the tools use.
+	workspace, err := tool.NewWorkspace(cfg.Workspace.Root, toolLimits)
+	if err != nil {
+		return fmt.Errorf("build workspace: %w", err)
 	}
 	workspaceTools, err := tool.NewWorkspaceTools(cfg.Workspace.Root, toolLimits)
 	if err != nil {
@@ -128,6 +138,7 @@ func run() error {
 		Chat:          service,
 		Sessions:      service,
 		WorkspaceRoot: cfg.Workspace.Root,
+		Workspace:     workspace,
 		Logger:        logger,
 		Build: dto.BuildInfo{
 			Version: version,

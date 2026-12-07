@@ -29,12 +29,23 @@ func (h *handler) chatStreamHandler(c *gin.Context) {
 		return
 	}
 
+	projectPath, err := h.projectPathFor(request)
+	if err != nil {
+		code, message, ok := clientError(err)
+		if !ok {
+			h.logger.Error("resolve project path", "error", err, "request_id", traceID(c))
+			code, message = dto.CodeInternal, "internal server error"
+		}
+		h.writeStreamError(c, code, message)
+		return
+	}
+
 	h.serveChatStream(c, func(ctx context.Context, emit conversation.StreamSink) error {
 		return h.chat.ChatStream(ctx, conversation.ChatInput{
 			SessionID:   request.SessionID,
 			Content:     request.Content,
 			Profile:     profileInput(request.Profile),
-			ProjectPath: h.workspaceRoot,
+			ProjectPath: projectPath,
 		}, emit)
 	}, "chat stream failed")
 }
@@ -197,6 +208,7 @@ func (w *streamWriter) emit(event conversation.StreamEvent) error {
 		Type:         string(event.Type),
 		AgentName:    event.AgentName,
 		Status:       event.Status,
+		Stage:        event.Stage,
 		SessionID:    event.SessionID,
 		Title:        event.Title,
 		Content:      event.Content,
@@ -215,7 +227,7 @@ func (w *streamWriter) emit(event conversation.StreamEvent) error {
 		ToolName:     event.ToolName,
 		Reason:       event.Reason,
 	}
-	if event.Type == conversation.EventObserve {
+	if event.Type == conversation.EventObserve || event.Type == conversation.EventProgress {
 		payload.Message = event.Content
 	}
 	if event.Type == conversation.EventError {

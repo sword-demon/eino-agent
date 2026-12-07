@@ -17,6 +17,13 @@ import (
 const (
 	defaultConfigPath   = "config.yaml"
 	defaultSystemPrompt = "你是一个代码学习与项目分析助手。回答要准确、简洁，优先解释代码结构、关键设计和潜在风险；不确定时明确说明。"
+
+	// Hard ceilings for the tool limits. Configuration may lower a limit but
+	// never raise it past these; internal/tool enforces the same values.
+	maxTerminalOutputChars  = 32000
+	maxHTTPRequestBodyBytes = 1 << 20
+	maxHTTPResponseBytes    = 8 << 20
+	maxHTTPRedirects        = 30
 )
 
 // Config is the complete runtime configuration. Secrets are supplied through
@@ -73,15 +80,19 @@ type AgentConfig struct {
 // ToolsConfig holds the read-only tool limits. Zero values use the built-in
 // defaults; values above hard ceilings are rejected when tools are built.
 type ToolsConfig struct {
-	ScanMaxDepth           int   `mapstructure:"scan_max_depth"`
-	ScanMaxEntries         int   `mapstructure:"scan_max_entries"`
-	SearchMaxResults       int   `mapstructure:"search_max_results"`
-	SearchMaxLineChars     int   `mapstructure:"search_max_line_chars"`
-	SearchMaxFileBytes     int64 `mapstructure:"search_max_file_bytes"`
-	ReadMaxFiles           int   `mapstructure:"read_max_files"`
-	ReadMaxChars           int   `mapstructure:"read_max_chars"`
-	TerminalTimeoutSeconds int   `mapstructure:"terminal_timeout_seconds"`
-	HTTPTimeoutSeconds     int   `mapstructure:"http_timeout_seconds"`
+	ScanMaxDepth            int   `mapstructure:"scan_max_depth"`
+	ScanMaxEntries          int   `mapstructure:"scan_max_entries"`
+	SearchMaxResults        int   `mapstructure:"search_max_results"`
+	SearchMaxLineChars      int   `mapstructure:"search_max_line_chars"`
+	SearchMaxFileBytes      int64 `mapstructure:"search_max_file_bytes"`
+	ReadMaxFiles            int   `mapstructure:"read_max_files"`
+	ReadMaxChars            int   `mapstructure:"read_max_chars"`
+	TerminalTimeoutSeconds  int   `mapstructure:"terminal_timeout_seconds"`
+	TerminalMaxOutputChars  int   `mapstructure:"terminal_max_output_chars"`
+	HTTPTimeoutSeconds      int   `mapstructure:"http_timeout_seconds"`
+	HTTPMaxRequestBodyBytes int64 `mapstructure:"http_max_request_body_bytes"`
+	HTTPMaxResponseBytes    int64 `mapstructure:"http_max_response_bytes"`
+	HTTPMaxRedirects        int   `mapstructure:"http_max_redirects"`
 }
 
 type LoggingConfig struct {
@@ -154,7 +165,11 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("tools.read_max_files", 10)
 	v.SetDefault("tools.read_max_chars", 5000)
 	v.SetDefault("tools.terminal_timeout_seconds", 10)
+	v.SetDefault("tools.terminal_max_output_chars", 8000)
 	v.SetDefault("tools.http_timeout_seconds", 15)
+	v.SetDefault("tools.http_max_request_body_bytes", int64(64<<10))
+	v.SetDefault("tools.http_max_response_bytes", int64(1<<20))
+	v.SetDefault("tools.http_max_redirects", 10)
 	v.SetDefault("logging.level", "info")
 	v.SetDefault("logging.format", "json")
 }
@@ -363,6 +378,18 @@ func (c *Config) Validate() error {
 	}
 	if c.Tools.HTTPTimeoutSeconds <= 0 || c.Tools.HTTPTimeoutSeconds > 60 {
 		return errors.New("tools http_timeout_seconds must be between 1 and 60")
+	}
+	if c.Tools.TerminalMaxOutputChars <= 0 || c.Tools.TerminalMaxOutputChars > maxTerminalOutputChars {
+		return fmt.Errorf("tools terminal_max_output_chars must be between 1 and %d", maxTerminalOutputChars)
+	}
+	if c.Tools.HTTPMaxRequestBodyBytes <= 0 || c.Tools.HTTPMaxRequestBodyBytes > maxHTTPRequestBodyBytes {
+		return fmt.Errorf("tools http_max_request_body_bytes must be between 1 and %d", maxHTTPRequestBodyBytes)
+	}
+	if c.Tools.HTTPMaxResponseBytes <= 0 || c.Tools.HTTPMaxResponseBytes > maxHTTPResponseBytes {
+		return fmt.Errorf("tools http_max_response_bytes must be between 1 and %d", maxHTTPResponseBytes)
+	}
+	if c.Tools.HTTPMaxRedirects <= 0 || c.Tools.HTTPMaxRedirects > maxHTTPRedirects {
+		return fmt.Errorf("tools http_max_redirects must be between 1 and %d", maxHTTPRedirects)
 	}
 	if c.History.MaxMessages < 0 {
 		return errors.New("history max_messages must not be negative")

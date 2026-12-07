@@ -1,14 +1,18 @@
 package httpx
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
 	"eino-agent/internal/conversation"
 	"eino-agent/internal/dto"
 	"eino-agent/internal/store"
+	"eino-agent/internal/tool"
 )
 
 func (h *handler) chatHandler(c *gin.Context) {
@@ -24,12 +28,22 @@ func (h *handler) chatHandler(c *gin.Context) {
 		c.JSON(http.StatusOK, dto.Error(dto.CodeInternal, "internal server error", traceID(c)))
 		return
 	}
+	projectPath, err := h.projectPathFor(request)
+	if err != nil {
+		if code, message, ok := clientError(err); ok {
+			c.JSON(http.StatusOK, dto.Error(code, message, traceID(c)))
+			return
+		}
+		h.logger.Error("resolve project path", "error", err, "request_id", traceID(c))
+		c.JSON(http.StatusOK, dto.Error(dto.CodeInternal, "internal server error", traceID(c)))
+		return
+	}
 
 	output, err := h.chat.Chat(c.Request.Context(), conversation.ChatInput{
 		SessionID:   request.SessionID,
 		Content:     request.Content,
 		Profile:     profileInput(request.Profile),
-		ProjectPath: h.workspaceRoot,
+		ProjectPath: projectPath,
 	})
 	if err != nil {
 		if code, message, ok := clientError(err); ok {
@@ -48,10 +62,58 @@ func (h *handler) chatHandler(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, dto.OK(dto.ChatResponse{
-		SessionID: output.SessionID,
-		MessageID: output.MessageID,
-		Content:   output.Content,
+		SessionID:    output.SessionID,
+		MessageID:    output.MessageID,
+		Content:      output.Content,
+		RenderEvents: renderEventsJSON(output.RenderEvents),
+		Interrupted:  output.Interrupted,
+		ApprovalID:   output.ApprovalID,
+		CheckpointID: output.CheckpointID,
+		InterruptID:  output.InterruptID,
+		ToolName:     output.ToolName,
+		Arguments:    output.Arguments,
+		Reason:       output.Reason,
 	}, traceID(c)))
+}
+
+// projectPathFor validates the optional project_path override. A brand-new
+// session with no override starts at the workspace root; an existing session
+// keeps the path already stored on it.
+func (h *handler) projectPathFor(request dto.ChatRequest) (string, error) {
+	raw := strings.TrimSpace(request.ProjectPath)
+	if raw == "" {
+		if strings.TrimSpace(request.SessionID) != "" || h.workspace == nil {
+			return "", nil
+		}
+		return h.workspace.Root(), nil
+	}
+	if h.workspace == nil {
+		return "", conversation.ErrProjectPathInvalid
+	}
+	resolved, err := h.workspace.Resolve("", raw)
+	if err != nil {
+		if errors.Is(err, tool.ErrOutsideWorkspace) {
+			return "", conversation.ErrProjectPathOutside
+		}
+		return "", conversation.ErrProjectPathInvalid
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", conversation.ErrProjectPathInvalid
+	}
+	if !info.IsDir() {
+		return "", conversation.ErrProjectPathInvalid
+	}
+	return resolved, nil
+}
+
+// renderEventsJSON keeps render_events a JSON array even for a turn that was
+// interrupted before any event was recorded.
+func renderEventsJSON(raw string) json.RawMessage {
+	if trimmed := strings.TrimSpace(raw); trimmed != "" && json.Valid([]byte(trimmed)) {
+		return json.RawMessage(trimmed)
+	}
+	return json.RawMessage("[]")
 }
 
 func clientError(err error) (code int, message string, ok bool) {
@@ -78,6 +140,10 @@ func clientError(err error) (code int, message string, ok bool) {
 		return dto.CodeBadRequest, "decision must be approve or reject", true
 	case errors.Is(err, conversation.ErrCommentTooLong):
 		return dto.CodeBadRequest, "comment is too long", true
+	case errors.Is(err, conversation.ErrProjectPathInvalid):
+		return dto.CodeBadRequest, "project_path is invalid", true
+	case errors.Is(err, conversation.ErrProjectPathOutside):
+		return dto.CodeForbidden, "project_path must stay inside the workspace", true
 	default:
 		return 0, "", false
 	}

@@ -17,10 +17,11 @@ type ProfileRequest struct {
 
 // SessionItem is the list/detail view of a session.
 type SessionItem struct {
-	ID        string    `json:"id"`
-	Title     string    `json:"title"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID          string    `json:"id"`
+	Title       string    `json:"title"`
+	ProjectPath string    `json:"project_path"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 type SessionListData struct {

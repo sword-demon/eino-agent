@@ -78,10 +78,11 @@ type apiResponse struct {
 }
 
 type sessionItem struct {
-	ID        string    `json:"id"`
-	Title     string    `json:"title"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID          string    `json:"id"`
+	Title       string    `json:"title"`
+	ProjectPath string    `json:"project_path"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 type sessionPage struct {
@@ -332,7 +333,7 @@ func TestChatTrimsHistoryToTwentyMessages(t *testing.T) {
 func TestSessionPaginationDefaultsAndCaps(t *testing.T) {
 	handler, st := newTestRouter(t, &fakeModel{reply: "unused"})
 	for i := 0; i < 21; i++ {
-		if _, err := st.CreateSession(context.Background(), conversation.DemoUserID); err != nil {
+		if _, err := st.CreateSession(context.Background(), conversation.DemoUserID, ""); err != nil {
 			t.Fatalf("create session %d: %v", i, err)
 		}
 	}
@@ -346,7 +347,7 @@ func TestSessionPaginationDefaultsAndCaps(t *testing.T) {
 		t.Fatalf("max session page = %+v, want all 21 items", page)
 	}
 
-	session, err := st.CreateSession(context.Background(), conversation.DemoUserID)
+	session, err := st.CreateSession(context.Background(), conversation.DemoUserID, "")
 	if err != nil {
 		t.Fatalf("create message session: %v", err)
 	}
@@ -367,7 +368,7 @@ func TestSessionPaginationDefaultsAndCaps(t *testing.T) {
 
 func TestSessionRoutesRejectForeignSessionsAndBadPagination(t *testing.T) {
 	handler, st := newTestRouter(t, &fakeModel{reply: "unused"})
-	foreign, err := st.CreateSession(context.Background(), "other-user")
+	foreign, err := st.CreateSession(context.Background(), "other-user", "")
 	if err != nil {
 		t.Fatalf("create foreign session: %v", err)
 	}

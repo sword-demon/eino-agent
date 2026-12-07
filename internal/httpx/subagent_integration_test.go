@@ -181,6 +181,18 @@ func TestSubAgentChatReturnsReportDirectly(t *testing.T) {
 	}
 }
 
+// canonicalPath resolves symlinks (t.TempDir sits under /var on macOS, which
+// resolves to /private/var) so assertions match the workspace root the router
+// reports, which is the resolved one the tools operate on.
+func canonicalPath(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatalf("resolve %s: %v", path, err)
+	}
+	return resolved
+}
+
 func newSubAgentRouter(t *testing.T, chatModel model.BaseModel[*schema.Message], root string) (http.Handler, *store.Store) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)

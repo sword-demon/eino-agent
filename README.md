@@ -72,6 +72,24 @@ curl -s http://127.0.0.1:8088/api/version
 | `AGENT_PROJECT_QA_MAX_ITERATIONS` | `10` | project_qa 的迭代上限 |
 | `LOG_LEVEL` / `LOG_FORMAT` | `info` / `json` | 日志 |
 
+工具限制只能在 `config.yaml` 的 `tools` 块里调整（无环境变量）。每个限额都有硬上限，配置只能调低、不能突破：
+
+| YAML 键 | 默认值 | 硬上限 | 说明 |
+| --- | --- | --- | --- |
+| `scan_max_depth` | `8` | `32` | `project_scan` 最大深度 |
+| `scan_max_entries` | `350` | `5000` | 扫描条目数 |
+| `search_max_results` | `80` | `1000` | 搜索结果条数 |
+| `search_max_line_chars` | `260` | `2000` | 命中行截断长度 |
+| `search_max_file_bytes` | `524288` | `16777216` | 单文件搜索上限 |
+| `read_max_files` | `10` | `20` | 一次读取文件数 |
+| `read_max_chars` | `5000` | `50000` | 读取内容长度 |
+| `terminal_timeout_seconds` | `10` | `60` | `terminal_exec` 超时 |
+| `terminal_max_output_chars` | `8000` | `32000` | 终端输出截断长度 |
+| `http_timeout_seconds` | `15` | `60` | `http_request` 超时 |
+| `http_max_request_body_bytes` | `65536` | `1048576` | 请求体上限 |
+| `http_max_response_bytes` | `1048576` | `8388608` | 响应体上限 |
+| `http_max_redirects` | `10` | `30` | 跟随重定向次数 |
+
 Agent 迭代达到上限减一时，下一轮不再暴露工具并追加一条系统消息要求直接回答；硬上限为配置值加一。恢复运行会重新开始计数（见「已知限制」）。
 
 ## HTTP API
@@ -81,6 +99,8 @@ Agent 迭代达到上限减一时，下一轮不再暴露工具并追加一条�
 ```json
 {"code":0,"message":"ok","data":{},"trace_id":"..."}
 ```
+
+错误码：`0` 成功、`400` 请求非法、`401` 未认证、`403` 越权、`429` 限流（保留）、`500` 内部错误、`10000` 未知错误（保留，用于无法归类到上述错误码的失败）。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -102,6 +122,10 @@ curl -sS http://127.0.0.1:8088/api/chat \
   -d '{"content":"用一句话介绍这个服务"}'
 ```
 
+请求体字段：`content` 必填；`session_id` 可选（续聊）；`profile` 可选（用户画像）；`project_path` 可选（相对路径按工作区根解析，绝对路径必须落在工作区内，越界返回 403、不存在或不是目录返回 400）。新会话不带 `project_path` 时默认使用工作区根，已有会话沿用保存在会话上的路径。
+
+非流式响应同样带完整可回放时间线：`session_id`、`message_id`、`content`、`render_events`（与消息落库内容一致）、`interrupted`；被审批拦下时还会带 `approval_id`、`checkpoint_id`、`interrupt_id`、`tool_name`、`arguments`、`reason`，此时 `message_id` 为空，可继续走 `/api/chat/resume`。
+
 流式对话（`curl -N` 保持连接）：
 
 ```bash
@@ -110,7 +134,7 @@ curl -sS -N http://127.0.0.1:8088/api/chat/stream \
   -d '{"content":"分析工作区里的 Go 项目"}'
 ```
 
-SSE 每帧格式为 `event: <type>` + `data: <json>`。事件类型：`ready`、`session`、`observe`、`tool_call`、`tool_result`、`interrupt`、`delta`、`done`、`error`。正文由多个 `delta` 拼接；`done` 带 `message_id`。
+SSE 每帧格式为 `event: <type>` + `data: <json>`。事件类型：`ready`、`session`、`progress`、`observe`、`tool_call`、`tool_result`、`interrupt`、`delta`、`done`、`error`。正文由多个 `delta` 拼接；`done` 带 `message_id`。`progress` 表示阶段推进，`stage` 取值 `prepare`（已加载会话上下文）、`run`（正在生成回复）、`resume`（已恢复审批前的执行），`message` 为可直接展示的中文提示；`progress` 与 `observe`、工具事件一起写入 `render_events`，回放时顺序与实时流一致。
 
 审批恢复：
 
@@ -129,6 +153,8 @@ curl -sS 'http://127.0.0.1:8088/api/sessions?limit=20&offset=0'
 curl -sS 'http://127.0.0.1:8088/api/sessions/<id>/messages?limit=50&offset=0'
 curl -sS -X DELETE 'http://127.0.0.1:8088/api/sessions/<id>'
 ```
+
+会话条目带 `project_path`（该会话当前使用的项目路径）；列表按 `updated_at` 倒序，最近有动静的会话在前。
 
 ## 三个验收场景
 

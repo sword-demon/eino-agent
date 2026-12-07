@@ -381,7 +381,7 @@ func TestChatRejectsForeignSession(t *testing.T) {
 	fake := &fakeModel{reply: "unused"}
 	handler, st := newTestRouter(t, fake)
 
-	foreign, err := st.CreateSession(context.Background(), "other-user")
+	foreign, err := st.CreateSession(context.Background(), "other-user", "")
 	if err != nil {
 		t.Fatalf("create foreign session: %v", err)
 	}
@@ -490,22 +490,23 @@ func TestRequestIDIsEchoedAsTraceID(t *testing.T) {
 }
 
 type sseEvent struct {
-	Type       string `json:"type"`
-	Status     string `json:"status"`
-	SessionID  string `json:"session_id"`
-	Title      string `json:"title"`
-	Content    string `json:"content"`
-	MessageID  string `json:"message_id"`
-	CallID     string `json:"call_id"`
-	Name       string `json:"name"`
-	Arguments  string `json:"arguments"`
-	Result     string `json:"result"`
-	Error      string `json:"error"`
-	DurationMS *int64 `json:"duration_ms"`
-	Truncated  bool   `json:"truncated"`
-	Code       int    `json:"code"`
-	Message    string `json:"message"`
-	AgentName  string `json:"agent_name"`
+	Type         string `json:"type"`
+	Status       string `json:"status"`
+	Stage        string `json:"stage"`
+	SessionID    string `json:"session_id"`
+	Title        string `json:"title"`
+	Content      string `json:"content"`
+	MessageID    string `json:"message_id"`
+	CallID       string `json:"call_id"`
+	Name         string `json:"name"`
+	Arguments    string `json:"arguments"`
+	Result       string `json:"result"`
+	Error        string `json:"error"`
+	DurationMS   *int64 `json:"duration_ms"`
+	Truncated    bool   `json:"truncated"`
+	Code         int    `json:"code"`
+	Message      string `json:"message"`
+	AgentName    string `json:"agent_name"`
 	ApprovalID   string `json:"approval_id"`
 	CheckpointID string `json:"checkpoint_id"`
 	InterruptID  string `json:"interrupt_id"`
@@ -629,11 +630,17 @@ func TestChatStreamSuccessEmitsOrderedEventsAndReplay(t *testing.T) {
 	}
 
 	var deltas []string
+	var progress []sseEvent
 	var done sseEvent
 	for index, event := range events[2:] {
 		switch event.Type {
 		case "delta":
 			deltas = append(deltas, event.Content)
+		case "progress":
+			if event.Stage == "" || event.Message == "" {
+				t.Fatalf("progress event missing stage or message: %+v", event)
+			}
+			progress = append(progress, event)
 		case "done":
 			done = event
 			if index != len(events[2:])-1 {
@@ -642,6 +649,9 @@ func TestChatStreamSuccessEmitsOrderedEventsAndReplay(t *testing.T) {
 		default:
 			t.Fatalf("unexpected event type %q in %+v", event.Type, event)
 		}
+	}
+	if len(progress) != 2 || progress[0].Stage != "prepare" || progress[1].Stage != "run" {
+		t.Fatalf("progress events = %+v, want prepare then run", progress)
 	}
 	if len(deltas) < 2 {
 		t.Fatalf("delta count = %d, want at least 2", len(deltas))

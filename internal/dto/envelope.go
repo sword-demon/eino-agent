@@ -16,6 +16,10 @@ const (
 	CodeForbidden       = 403
 	CodeTooManyRequests = 429
 	CodeInternal        = 500
+	// CodeUnknown is the reserved catch-all for failures with no classified
+	// status, kept distinct from CodeInternal so clients can tell an unexpected
+	// server fault from an unhandled one.
+	CodeUnknown = 10000
 )
 
 func OK(data any, traceID string) Envelope {

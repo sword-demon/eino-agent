@@ -22,26 +22,29 @@ const DemoUserID = "demo-user"
 const maxContentRunes = 32768
 
 var (
-	ErrEmptyContent      = errors.New("content is required")
-	ErrContentTooLong    = errors.New("content is too long")
-	ErrSessionNotFound   = errors.New("session not found")
-	ErrSessionForbidden  = errors.New("session does not belong to user")
-	ErrApprovalNotFound  = errors.New("approval not found")
-	ErrApprovalForbidden = errors.New("approval does not belong to session")
-	ErrApprovalResolved  = errors.New("approval is no longer pending")
-	ErrApprovalNotReady  = errors.New("approval interrupt is not ready")
-	ErrCheckpointMissing = errors.New("approval checkpoint is missing")
-	ErrInvalidDecision   = errors.New("decision must be approve or reject")
-	ErrCommentTooLong    = errors.New("comment is too long")
+	ErrEmptyContent       = errors.New("content is required")
+	ErrContentTooLong     = errors.New("content is too long")
+	ErrSessionNotFound    = errors.New("session not found")
+	ErrSessionForbidden   = errors.New("session does not belong to user")
+	ErrApprovalNotFound   = errors.New("approval not found")
+	ErrApprovalForbidden  = errors.New("approval does not belong to session")
+	ErrApprovalResolved   = errors.New("approval is no longer pending")
+	ErrApprovalNotReady   = errors.New("approval interrupt is not ready")
+	ErrCheckpointMissing  = errors.New("approval checkpoint is missing")
+	ErrInvalidDecision    = errors.New("decision must be approve or reject")
+	ErrCommentTooLong     = errors.New("comment is too long")
+	ErrProjectPathInvalid = errors.New("project path is invalid")
+	ErrProjectPathOutside = errors.New("project path is outside the workspace")
 )
 
 // Store is the persistence capability the conversation service needs.
 type Store interface {
-	CreateSession(ctx context.Context, userID string) (*store.Session, error)
+	CreateSession(ctx context.Context, userID, projectPath string) (*store.Session, error)
 	GetSession(ctx context.Context, id string) (*store.Session, error)
 	ListSessionsPage(ctx context.Context, userID string, limit, offset int) ([]store.Session, bool, error)
 	DeleteSession(ctx context.Context, userID, id string) error
 	UpdateSessionTitle(ctx context.Context, id, title string) error
+	UpdateSessionProjectPath(ctx context.Context, id, projectPath string) error
 	AppendMessage(ctx context.Context, sessionID string, role store.Role, content string) (*store.Message, error)
 	AppendMessageWithID(ctx context.Context, id, sessionID string, role store.Role, content, renderEvents string) (*store.Message, error)
 	ListMessagesPage(ctx context.Context, sessionID string, limit, offset int) ([]store.Message, bool, error)
@@ -89,6 +92,8 @@ func New(st Store, chatter Chatter, logger *slog.Logger, historyLimit ...int) (*
 	return &Service{store: st, chatter: chatter, logger: logger, historyLimit: limit}, nil
 }
 
+// ChatInput is one user turn. ProjectPath is a workspace-validated absolute
+// path that overrides the path stored on the session.
 type ChatInput struct {
 	UserID      string
 	SessionID   string
@@ -97,10 +102,20 @@ type ChatInput struct {
 	ProjectPath string
 }
 
+// ChatOutput is one completed non-streaming turn. An interrupted turn has no
+// assistant message and carries the approval the client must resume.
 type ChatOutput struct {
-	SessionID string
-	MessageID string
-	Content   string
+	SessionID    string
+	MessageID    string
+	Content      string
+	RenderEvents string
+	Interrupted  bool
+	ApprovalID   string
+	CheckpointID string
+	InterruptID  string
+	ToolName     string
+	Arguments    string
+	Reason       string
 }
 
 // StreamEventType identifies one event in a streamed chat turn.
@@ -109,6 +124,7 @@ type StreamEventType string
 const (
 	EventReady      StreamEventType = "ready"
 	EventSession    StreamEventType = "session"
+	EventProgress   StreamEventType = "progress"
 	EventObserve    StreamEventType = "observe"
 	EventToolCall   StreamEventType = "tool_call"
 	EventToolResult StreamEventType = "tool_result"
@@ -124,6 +140,7 @@ type StreamEvent struct {
 	Type         StreamEventType
 	AgentName    string
 	Status       string
+	Stage        string
 	SessionID    string
 	Title        string
 	Content      string
@@ -147,53 +164,45 @@ type StreamEvent struct {
 // StreamSink writes one event to the client. Returning an error aborts the run.
 type StreamSink func(StreamEvent) error
 
-// Chat persists the user turn, asks the agent, then persists the assistant
-// turn. A model failure keeps the user message and creates no assistant message.
+// Chat runs one non-streaming turn and returns the reply together with the
+// replayable event timeline. It uses the streaming runner so the turn records
+// tool events and can stop for approval like a streamed turn does.
 func (s *Service) Chat(ctx context.Context, input ChatInput) (*ChatOutput, error) {
-	content := input.Content
-	if strings.TrimSpace(content) == "" {
-		return nil, ErrEmptyContent
-	}
-	if len([]rune(content)) > maxContentRunes {
-		return nil, ErrContentTooLong
-	}
-
-	userID := strings.TrimSpace(input.UserID)
-	if userID == "" {
-		userID = DemoUserID
-	}
-
-	session, err := s.resolveSession(ctx, userID, strings.TrimSpace(input.SessionID))
+	session, history, err := s.prepareTurn(ctx, input)
 	if err != nil {
 		return nil, err
 	}
 
-	profile, err := s.profileFor(ctx, userID, input.Profile)
-	if err != nil {
-		return nil, err
+	runCtx := worktool.WithRunMetadata(ctx, worktool.RunMetadata{
+		SessionID:    session.ID,
+		CheckpointID: uuid.NewString(),
+	})
+	collector := &streamCollector{}
+	collector.record(StreamEvent{Type: EventProgress, SessionID: session.ID, Stage: "prepare", Content: "已加载会话上下文"})
+	collector.record(StreamEvent{Type: EventProgress, SessionID: session.ID, Stage: "run", Content: "正在生成回复"})
+	// Deltas are dropped: the reply is returned in one response, but every tool
+	// and interrupt event is still collected for the replay timeline.
+	err = s.chatter.StreamWithHistory(runCtx, history, input.Content, collector.emit(func(StreamEvent) error { return nil }))
+	if collector.interrupted && ctx.Err() == nil {
+		return collector.interruptedOutput(session.ID), nil
 	}
-	history, err := s.store.ListRecentMessages(ctx, session.ID, s.historyLimit)
-	if err != nil {
-		return nil, fmt.Errorf("load history: %w", err)
-	}
-
-	if _, err := s.store.AppendMessage(ctx, session.ID, store.RoleUser, content); err != nil {
-		return nil, fmt.Errorf("save user message: %w", err)
-	}
-	if session.HasDefaultTitle() {
-		title := titleFromContent(content)
-		if err := s.store.UpdateSessionTitle(ctx, session.ID, title); err != nil {
-			return nil, fmt.Errorf("update session title: %w", err)
-		}
-		session.Title = title
-	}
-
-	reply, err := s.chatter.ChatWithHistory(ctx, historyMessages(history, profile, input.ProjectPath), content)
 	if err != nil {
 		return nil, fmt.Errorf("chat: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	assistant, err := s.store.AppendMessage(ctx, session.ID, store.RoleAssistant, reply)
+	reply := collector.reply.String()
+	if strings.TrimSpace(reply) == "" {
+		return nil, errors.New("agent returned an empty response")
+	}
+	messageID := uuid.NewString()
+	renderEvents, err := renderEventsFor(strings.TrimSpace(input.SessionID), session, messageID, collector.events)
+	if err != nil {
+		return nil, err
+	}
+	assistant, err := s.store.AppendMessageWithID(ctx, messageID, session.ID, store.RoleAssistant, reply, renderEvents)
 	if err != nil {
 		return nil, fmt.Errorf("save assistant message: %w", err)
 	}
@@ -203,7 +212,73 @@ func (s *Service) Chat(ctx context.Context, input ChatInput) (*ChatOutput, error
 		"assistant_message_id", assistant.ID,
 		"reply_runes", len([]rune(reply)),
 	)
-	return &ChatOutput{SessionID: session.ID, MessageID: assistant.ID, Content: reply}, nil
+	return &ChatOutput{
+		SessionID:    session.ID,
+		MessageID:    assistant.ID,
+		Content:      reply,
+		RenderEvents: renderEvents,
+	}, nil
+}
+
+// prepareTurn validates one turn, resolves the session, records the requested
+// project path, persists the user message, and builds the model history. A
+// failure here leaves no assistant message behind.
+func (s *Service) prepareTurn(ctx context.Context, input ChatInput) (*store.Session, []*schema.Message, error) {
+	content := input.Content
+	if strings.TrimSpace(content) == "" {
+		return nil, nil, ErrEmptyContent
+	}
+	if len([]rune(content)) > maxContentRunes {
+		return nil, nil, ErrContentTooLong
+	}
+
+	userID := defaultUserID(input.UserID)
+	session, err := s.resolveSession(ctx, userID, strings.TrimSpace(input.SessionID), strings.TrimSpace(input.ProjectPath))
+	if err != nil {
+		return nil, nil, err
+	}
+	projectPath, err := s.applyProjectPath(ctx, session, input.ProjectPath)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	profile, err := s.profileFor(ctx, userID, input.Profile)
+	if err != nil {
+		return nil, nil, err
+	}
+	history, err := s.store.ListRecentMessages(ctx, session.ID, s.historyLimit)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load history: %w", err)
+	}
+
+	if _, err := s.store.AppendMessage(ctx, session.ID, store.RoleUser, content); err != nil {
+		return nil, nil, fmt.Errorf("save user message: %w", err)
+	}
+	if session.HasDefaultTitle() {
+		title := titleFromContent(content)
+		if err := s.store.UpdateSessionTitle(ctx, session.ID, title); err != nil {
+			return nil, nil, fmt.Errorf("update session title: %w", err)
+		}
+		session.Title = title
+	}
+	return session, historyMessages(history, profile, projectPath), nil
+}
+
+// applyProjectPath stores an overriding project path on the session and returns
+// the path the turn should use, falling back to the one already stored.
+func (s *Service) applyProjectPath(ctx context.Context, session *store.Session, requested string) (string, error) {
+	requested = strings.TrimSpace(requested)
+	if requested == "" {
+		return strings.TrimSpace(session.ProjectPath), nil
+	}
+	if requested == strings.TrimSpace(session.ProjectPath) {
+		return requested, nil
+	}
+	if err := s.store.UpdateSessionProjectPath(ctx, session.ID, requested); err != nil {
+		return "", fmt.Errorf("update session project path: %w", err)
+	}
+	session.ProjectPath = requested
+	return requested, nil
 }
 
 // ChatStream persists the user turn, forwards model deltas, then persists the
@@ -221,47 +296,12 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 		return fmt.Errorf("emit ready event: %w", err)
 	}
 
-	content := input.Content
-	if strings.TrimSpace(content) == "" {
-		return s.streamFailure(emit, ErrEmptyContent)
-	}
-	if len([]rune(content)) > maxContentRunes {
-		return s.streamFailure(emit, ErrContentTooLong)
-	}
-
-	userID := strings.TrimSpace(input.UserID)
-	if userID == "" {
-		userID = DemoUserID
-	}
-	session, err := s.resolveSession(ctx, userID, strings.TrimSpace(input.SessionID))
+	session, history, err := s.prepareTurn(ctx, input)
 	if err != nil {
-		return s.streamFailure(emit, err)
-	}
-
-	profile, err := s.profileFor(ctx, userID, input.Profile)
-	if err != nil {
-		return s.streamFailure(emit, err)
-	}
-	history, err := s.store.ListRecentMessages(ctx, session.ID, s.historyLimit)
-	if err != nil {
-		wrapped := fmt.Errorf("load history: %w", err)
-		s.logger.Error("stream chat failed", "error", wrapped, "session_id", session.ID)
-		return s.streamFailure(emit, wrapped)
-	}
-
-	if _, err := s.store.AppendMessage(ctx, session.ID, store.RoleUser, content); err != nil {
-		wrapped := fmt.Errorf("save user message: %w", err)
-		s.logger.Error("stream chat failed", "error", wrapped, "session_id", session.ID)
-		return s.streamFailure(emit, wrapped)
-	}
-	if session.HasDefaultTitle() {
-		title := titleFromContent(content)
-		if err := s.store.UpdateSessionTitle(ctx, session.ID, title); err != nil {
-			wrapped := fmt.Errorf("update session title: %w", err)
-			s.logger.Error("stream chat failed", "error", wrapped, "session_id", session.ID)
-			return s.streamFailure(emit, wrapped)
+		if !clientFacing(err) {
+			s.logger.Error("stream chat failed", "error", err, "session_id", strings.TrimSpace(input.SessionID))
 		}
-		session.Title = title
+		return s.streamFailure(emit, err)
 	}
 
 	if err := emit(StreamEvent{
@@ -272,15 +312,21 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 		return fmt.Errorf("emit session event: %w", err)
 	}
 
+	collector := &streamCollector{}
+	if err := s.progress(emit, collector, session.ID, "prepare", "已加载会话上下文"); err != nil {
+		return err
+	}
+
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	runCtx = worktool.WithRunMetadata(runCtx, worktool.RunMetadata{
 		SessionID:    session.ID,
 		CheckpointID: uuid.NewString(),
 	})
-
-	collector := &streamCollector{}
-	err = s.chatter.StreamWithHistory(runCtx, historyMessages(history, profile, input.ProjectPath), content, collector.emit(func(event StreamEvent) error {
+	if err := s.progress(emit, collector, session.ID, "run", "正在生成回复"); err != nil {
+		return err
+	}
+	err = s.chatter.StreamWithHistory(runCtx, history, input.Content, collector.emit(func(event StreamEvent) error {
 		if event.SessionID == "" {
 			event.SessionID = session.ID
 		}
@@ -339,6 +385,34 @@ type streamCollector struct {
 	reply       strings.Builder
 	events      []StreamEvent
 	interrupted bool
+	interrupt   *StreamEvent
+}
+
+// record adds one service-authored event to the replay timeline without
+// forwarding it to the model event stream.
+func (c *streamCollector) record(event StreamEvent) StreamEvent {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.events = append(c.events, event)
+	return event
+}
+
+// interruptedOutput is the non-streaming response for a turn stopped by the
+// approval gate.
+func (c *streamCollector) interruptedOutput(sessionID string) *ChatOutput {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := &ChatOutput{SessionID: sessionID, Interrupted: true}
+	if c.interrupt == nil {
+		return out
+	}
+	out.ApprovalID = c.interrupt.ApprovalID
+	out.CheckpointID = c.interrupt.CheckpointID
+	out.InterruptID = c.interrupt.InterruptID
+	out.ToolName = c.interrupt.ToolName
+	out.Arguments = c.interrupt.Arguments
+	out.Reason = c.interrupt.Reason
+	return out
 }
 
 func (c *streamCollector) emit(emit StreamSink) func(worktool.Event) error {
@@ -396,6 +470,7 @@ func (c *streamCollector) emit(emit StreamSink) func(worktool.Event) error {
 				return err
 			}
 			c.events = append(c.events, mapped)
+			c.interrupt = &mapped
 			c.interrupted = true
 			return nil
 		default:
@@ -495,13 +570,17 @@ func (s *Service) Resume(ctx context.Context, input ResumeInput, emit StreamSink
 		return fmt.Errorf("emit session event: %w", err)
 	}
 
+	collector := &streamCollector{}
+	if err := s.progress(emit, collector, session.ID, "resume", "已恢复审批前的执行"); err != nil {
+		return err
+	}
+
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	runCtx = worktool.WithRunMetadata(runCtx, worktool.RunMetadata{
 		SessionID:    session.ID,
 		CheckpointID: approval.CheckpointID,
 	})
-	collector := &streamCollector{}
 	err = s.chatter.ResumeStream(runCtx, approval.CheckpointID, approval.InterruptID, worktool.ApprovalDecision{
 		Decision: decision,
 		Comment:  comment,
@@ -721,11 +800,43 @@ func (s *Service) streamFailure(emit StreamSink, err error) error {
 	return err
 }
 
+// progress records one stage marker and forwards it to the client so the UI can
+// tell "thinking" apart from "waiting on the model".
+func (s *Service) progress(emit StreamSink, collector *streamCollector, sessionID, stage, message string) error {
+	event := collector.record(StreamEvent{
+		Type:      EventProgress,
+		SessionID: sessionID,
+		Stage:     stage,
+		Content:   message,
+	})
+	if err := emit(event); err != nil {
+		return fmt.Errorf("emit progress event: %w", err)
+	}
+	return nil
+}
+
+// clientFacing reports whether err is a request-shape problem the HTTP layer
+// renders as a specific status instead of a server error.
+func clientFacing(err error) bool {
+	switch {
+	case errors.Is(err, ErrEmptyContent),
+		errors.Is(err, ErrContentTooLong),
+		errors.Is(err, ErrSessionNotFound),
+		errors.Is(err, ErrSessionForbidden),
+		errors.Is(err, ErrProjectPathInvalid),
+		errors.Is(err, ErrProjectPathOutside):
+		return true
+	default:
+		return false
+	}
+}
+
 type replayEvent struct {
 	Type         string `json:"type"`
 	AgentName    string `json:"agent_name,omitempty"`
 	Message      string `json:"message,omitempty"`
 	Status       string `json:"status,omitempty"`
+	Stage        string `json:"stage,omitempty"`
 	SessionID    string `json:"session_id,omitempty"`
 	Title        string `json:"title,omitempty"`
 	MessageID    string `json:"message_id,omitempty"`
@@ -756,13 +867,14 @@ func renderEventsFor(requestedSessionID string, session *store.Session, messageI
 			duration = &ms
 		}
 		var message string
-		if event.Type == EventObserve {
+		if event.Type == EventObserve || event.Type == EventProgress {
 			message = event.Content
 		}
 		events = append(events, replayEvent{
 			Type:         string(event.Type),
 			AgentName:    event.AgentName,
 			Message:      message,
+			Stage:        event.Stage,
 			CallID:       event.CallID,
 			Name:         event.Name,
 			Arguments:    event.Arguments,
@@ -786,9 +898,9 @@ func renderEventsFor(requestedSessionID string, session *store.Session, messageI
 	return string(data), nil
 }
 
-func (s *Service) resolveSession(ctx context.Context, userID, sessionID string) (*store.Session, error) {
+func (s *Service) resolveSession(ctx context.Context, userID, sessionID, projectPath string) (*store.Session, error) {
 	if sessionID == "" {
-		session, err := s.store.CreateSession(ctx, userID)
+		session, err := s.store.CreateSession(ctx, userID, projectPath)
 		if err != nil {
 			return nil, fmt.Errorf("create session: %w", err)
 		}

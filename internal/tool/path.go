@@ -19,34 +19,48 @@ const (
 	maxSearchFileBytes = 16 << 20
 	maxReadFiles       = 20
 	maxReadRunes       = 50000
+	// Hard ceilings for the terminal output and HTTP limits. Configuration may
+	// lower them but never raise them past these values.
+	hardMaxTerminalOutputRunes  = 32000
+	hardMaxHTTPRequestBodyBytes = 1 << 20
+	hardMaxHTTPResponseBytes    = 8 << 20
+	hardMaxHTTPRedirects        = 30
 )
 
 // Limits are the per-tool size ceilings. Zero values fall back to defaults;
 // values above the hard ceilings are rejected at startup.
 type Limits struct {
-	ScanMaxDepth           int
-	ScanMaxEntries         int
-	SearchMaxResults       int
-	SearchMaxLineRunes     int
-	SearchMaxFileBytes     int64
-	ReadMaxFiles           int
-	ReadMaxRunes           int
-	TerminalTimeoutSeconds int
-	HTTPTimeoutSeconds     int
+	ScanMaxDepth            int
+	ScanMaxEntries          int
+	SearchMaxResults        int
+	SearchMaxLineRunes      int
+	SearchMaxFileBytes      int64
+	ReadMaxFiles            int
+	ReadMaxRunes            int
+	TerminalTimeoutSeconds  int
+	TerminalMaxOutputRunes  int
+	HTTPTimeoutSeconds      int
+	HTTPMaxRequestBodyBytes int64
+	HTTPMaxResponseBytes    int64
+	HTTPMaxRedirects        int
 }
 
 // DefaultLimits returns the documented P1 defaults.
 func DefaultLimits() Limits {
 	return Limits{
-		ScanMaxDepth:           8,
-		ScanMaxEntries:         350,
-		SearchMaxResults:       80,
-		SearchMaxLineRunes:     260,
-		SearchMaxFileBytes:     512 << 10,
-		ReadMaxFiles:           10,
-		ReadMaxRunes:           5000,
-		TerminalTimeoutSeconds: defaultTerminalTimeoutSeconds,
-		HTTPTimeoutSeconds:     defaultHTTPTimeoutSeconds,
+		ScanMaxDepth:            8,
+		ScanMaxEntries:          350,
+		SearchMaxResults:        80,
+		SearchMaxLineRunes:      260,
+		SearchMaxFileBytes:      512 << 10,
+		ReadMaxFiles:            10,
+		ReadMaxRunes:            5000,
+		TerminalTimeoutSeconds:  defaultTerminalTimeoutSeconds,
+		TerminalMaxOutputRunes:  terminalMaxOutputRunes,
+		HTTPTimeoutSeconds:      defaultHTTPTimeoutSeconds,
+		HTTPMaxRequestBodyBytes: httpMaxRequestBodyBytes,
+		HTTPMaxResponseBytes:    httpMaxResponseBytes,
+		HTTPMaxRedirects:        maxHTTPRedirects,
 	}
 }
 
@@ -79,6 +93,18 @@ func (l Limits) normalized() (Limits, error) {
 	if l.HTTPTimeoutSeconds == 0 {
 		l.HTTPTimeoutSeconds = defaults.HTTPTimeoutSeconds
 	}
+	if l.TerminalMaxOutputRunes == 0 {
+		l.TerminalMaxOutputRunes = defaults.TerminalMaxOutputRunes
+	}
+	if l.HTTPMaxRequestBodyBytes == 0 {
+		l.HTTPMaxRequestBodyBytes = defaults.HTTPMaxRequestBodyBytes
+	}
+	if l.HTTPMaxResponseBytes == 0 {
+		l.HTTPMaxResponseBytes = defaults.HTTPMaxResponseBytes
+	}
+	if l.HTTPMaxRedirects == 0 {
+		l.HTTPMaxRedirects = defaults.HTTPMaxRedirects
+	}
 
 	switch {
 	case l.ScanMaxDepth < 0 || l.ScanMaxDepth > maxScanDepth:
@@ -99,6 +125,14 @@ func (l Limits) normalized() (Limits, error) {
 		return Limits{}, fmt.Errorf("terminal timeout must be between 1 and %d seconds", maxTerminalTimeoutSeconds)
 	case l.HTTPTimeoutSeconds < 0 || l.HTTPTimeoutSeconds > maxHTTPTimeoutSeconds:
 		return Limits{}, fmt.Errorf("http timeout must be between 1 and %d seconds", maxHTTPTimeoutSeconds)
+	case l.TerminalMaxOutputRunes < 0 || l.TerminalMaxOutputRunes > hardMaxTerminalOutputRunes:
+		return Limits{}, fmt.Errorf("terminal max output chars must be between 1 and %d", hardMaxTerminalOutputRunes)
+	case l.HTTPMaxRequestBodyBytes < 0 || l.HTTPMaxRequestBodyBytes > hardMaxHTTPRequestBodyBytes:
+		return Limits{}, fmt.Errorf("http max request body bytes must be between 1 and %d", hardMaxHTTPRequestBodyBytes)
+	case l.HTTPMaxResponseBytes < 0 || l.HTTPMaxResponseBytes > hardMaxHTTPResponseBytes:
+		return Limits{}, fmt.Errorf("http max response bytes must be between 1 and %d", hardMaxHTTPResponseBytes)
+	case l.HTTPMaxRedirects < 0 || l.HTTPMaxRedirects > hardMaxHTTPRedirects:
+		return Limits{}, fmt.Errorf("http max redirects must be between 1 and %d", hardMaxHTTPRedirects)
 	}
 	return l, nil
 }

@@ -40,12 +40,13 @@ type Store struct {
 }
 
 type Session struct {
-	ID        string         `gorm:"primaryKey;type:text"`
-	UserID    string         `gorm:"index;not null"`
-	Title     string         `gorm:"not null"`
-	CreatedAt time.Time      `gorm:"not null"`
-	UpdatedAt time.Time      `gorm:"not null"`
-	DeletedAt gorm.DeletedAt `gorm:"index"`
+	ID          string         `gorm:"primaryKey;type:text"`
+	UserID      string         `gorm:"index:idx_sessions_user_updated,priority:1;not null"`
+	Title       string         `gorm:"not null"`
+	ProjectPath string         `gorm:"not null;default:''"`
+	CreatedAt   time.Time      `gorm:"not null"`
+	UpdatedAt   time.Time      `gorm:"index:idx_sessions_user_updated,priority:2;not null"`
+	DeletedAt   gorm.DeletedAt `gorm:"index"`
 }
 
 // HasDefaultTitle reports whether the session still needs a title generated
@@ -153,18 +154,19 @@ func (s *Store) Close() error {
 	return sqlDB.Close()
 }
 
-func (s *Store) CreateSession(ctx context.Context, userID string) (*Session, error) {
+func (s *Store) CreateSession(ctx context.Context, userID, projectPath string) (*Session, error) {
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
 		return nil, errors.New("user id is required")
 	}
 	now := time.Now().UTC()
 	session := &Session{
-		ID:        uuid.NewString(),
-		UserID:    userID,
-		Title:     defaultSessionTitle,
-		CreatedAt: now,
-		UpdatedAt: now,
+		ID:          uuid.NewString(),
+		UserID:      userID,
+		Title:       defaultSessionTitle,
+		ProjectPath: strings.TrimSpace(projectPath),
+		CreatedAt:   now,
+		UpdatedAt:   now,
 	}
 	if err := s.db.WithContext(ctx).Create(session).Error; err != nil {
 		return nil, fmt.Errorf("create session: %w", err)
@@ -210,7 +212,7 @@ func (s *Store) ListSessionsPage(ctx context.Context, userID string, limit, offs
 	var sessions []Session
 	if err := s.db.WithContext(ctx).
 		Where("user_id = ?", userID).
-		Order("created_at DESC, id DESC").
+		Order("updated_at DESC, id DESC").
 		Limit(limit + 1).
 		Offset(offset).
 		Find(&sessions).Error; err != nil {
@@ -247,12 +249,36 @@ func (s *Store) UpdateSessionTitle(ctx context.Context, id, title string) error 
 	if id == "" || title == "" {
 		return errors.New("session id and title are required")
 	}
+	// Updates pin updated_at to UTC explicitly: GORM's automatic timestamp uses
+	// the local zone, which would mix offsets and break ordering by updated_at.
+	now := time.Now().UTC()
 	result := s.db.WithContext(ctx).
 		Model(&Session{}).
 		Where("id = ?", id).
-		Update("title", title)
+		Updates(map[string]any{"title": title, "updated_at": now})
 	if result.Error != nil {
 		return fmt.Errorf("update session title: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateSessionProjectPath persists the caller-validated project path a
+// session should keep using when later requests omit project_path.
+func (s *Store) UpdateSessionProjectPath(ctx context.Context, id, projectPath string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return errors.New("session id is required")
+	}
+	now := time.Now().UTC()
+	result := s.db.WithContext(ctx).
+		Model(&Session{}).
+		Where("id = ?", id).
+		Updates(map[string]any{"project_path": strings.TrimSpace(projectPath), "updated_at": now})
+	if result.Error != nil {
+		return fmt.Errorf("update session project path: %w", result.Error)
 	}
 	if result.RowsAffected == 0 {
 		return ErrNotFound

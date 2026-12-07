@@ -46,10 +46,19 @@ func (f *fakeChatter) ChatWithHistory(ctx context.Context, history []*schema.Mes
 func (f *fakeChatter) StreamWithHistory(ctx context.Context, history []*schema.Message, input string, emit func(worktool.Event) error) error {
 	f.histories = append(f.histories, history)
 	f.inputs = append(f.inputs, input)
-	if f.streamFn == nil {
-		return emit(worktool.Event{Kind: worktool.EventDelta, Content: "回复"})
+	if f.streamFn != nil {
+		return f.streamFn(ctx, history, input, emit)
 	}
-	return f.streamFn(ctx, history, input, emit)
+	// Chat runs through the streaming runner, so a fake with only chatFn set
+	// still has to answer streamed turns.
+	if f.chatFn != nil {
+		reply, err := f.chatFn(ctx, history, input)
+		if err != nil {
+			return err
+		}
+		return emit(worktool.Event{Kind: worktool.EventDelta, Content: reply})
+	}
+	return emit(worktool.Event{Kind: worktool.EventDelta, Content: "回复"})
 }
 
 func (f *fakeChatter) ResumeStream(ctx context.Context, checkpointID, interruptID string, decision worktool.ApprovalDecision, emit func(worktool.Event) error) error {
@@ -192,7 +201,7 @@ func TestChatValidatesAndPersists(t *testing.T) {
 	if _, err := svc.Chat(ctx, ChatInput{SessionID: "missing", Content: "x"}); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("missing session error = %v, want ErrSessionNotFound", err)
 	}
-	foreign, err := st.CreateSession(ctx, "other-user")
+	foreign, err := st.CreateSession(ctx, "other-user", "")
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
@@ -217,6 +226,60 @@ func TestChatKeepsUserMessageWhenModelFails(t *testing.T) {
 		t.Fatalf("ListSessions = %v, %v", sessions, err)
 	}
 	messages, err := st.ListMessages(ctx, sessions[0].ID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	if len(messages) != 1 || messages[0].Role != store.RoleUser {
+		t.Fatalf("messages = %+v, want only the user turn", messages)
+	}
+}
+
+func TestChatStopsForApprovalWithoutSavingReply(t *testing.T) {
+	ctx := context.Background()
+	svc, st, chatter := newTestService(t)
+	chatter.streamFn = func(_ context.Context, _ []*schema.Message, _ string, emit func(worktool.Event) error) error {
+		if err := emit(worktool.Event{Kind: worktool.EventDelta, Content: "先执行"}); err != nil {
+			return err
+		}
+		if err := emit(worktool.Event{
+			Kind:         worktool.EventInterrupt,
+			ApprovalID:   "approval-1",
+			CheckpointID: "checkpoint-1",
+			InterruptID:  "interrupt-1",
+			Name:         "terminal_exec",
+			Arguments:    `{"command":"rm -rf marker.txt"}`,
+			Reason:       "命令会删除文件",
+		}); err != nil {
+			return err
+		}
+		return errors.New("agent run interrupted for approval")
+	}
+
+	out, err := svc.Chat(ctx, ChatInput{UserID: "user-1", Content: "删除 marker.txt"})
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if !out.Interrupted || out.MessageID != "" || out.Content != "" {
+		t.Fatalf("output = %+v, want an interrupted turn without a reply", out)
+	}
+	want := ChatOutput{
+		SessionID:    out.SessionID,
+		Interrupted:  true,
+		ApprovalID:   "approval-1",
+		CheckpointID: "checkpoint-1",
+		InterruptID:  "interrupt-1",
+		ToolName:     "terminal_exec",
+		Arguments:    `{"command":"rm -rf marker.txt"}`,
+		Reason:       "命令会删除文件",
+	}
+	if *out != want {
+		t.Fatalf("output = %+v, want %+v", *out, want)
+	}
+	if out.SessionID == "" {
+		t.Fatal("interrupted output has no session id")
+	}
+
+	messages, err := st.ListMessages(ctx, out.SessionID)
 	if err != nil {
 		t.Fatalf("ListMessages: %v", err)
 	}
@@ -256,7 +319,7 @@ func TestChatStreamEmitsEventsAndPersistsTimeline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ChatStream: %v", err)
 	}
-	wantTypes := []StreamEventType{EventReady, EventSession, EventDelta, EventObserve, EventToolCall, EventToolResult, EventDelta, EventDone}
+	wantTypes := []StreamEventType{EventReady, EventSession, EventProgress, EventProgress, EventDelta, EventObserve, EventToolCall, EventToolResult, EventDelta, EventDone}
 	if len(events) != len(wantTypes) {
 		t.Fatalf("events = %d, want %d: %+v", len(events), len(wantTypes), events)
 	}
@@ -265,8 +328,11 @@ func TestChatStreamEmitsEventsAndPersistsTimeline(t *testing.T) {
 			t.Fatalf("event %d type = %q, want %q", i, events[i].Type, want)
 		}
 	}
-	if events[2].Content != "你" || events[6].Content != "好" {
-		t.Fatalf("delta contents = %q, %q", events[2].Content, events[6].Content)
+	if events[2].Stage != "prepare" || events[3].Stage != "run" {
+		t.Fatalf("progress stages = %q, %q", events[2].Stage, events[3].Stage)
+	}
+	if events[4].Content != "你" || events[8].Content != "好" {
+		t.Fatalf("delta contents = %q, %q", events[4].Content, events[8].Content)
 	}
 	done := events[len(events)-1]
 	if done.MessageID == "" || done.SessionID == "" {
@@ -284,14 +350,17 @@ func TestChatStreamEmitsEventsAndPersistsTimeline(t *testing.T) {
 	if err := json.Unmarshal([]byte(messages[1].RenderEvents), &timeline); err != nil {
 		t.Fatalf("unmarshal render events: %v", err)
 	}
-	if len(timeline) != 6 {
-		t.Fatalf("timeline length = %d, want 6", len(timeline))
+	if len(timeline) != 8 {
+		t.Fatalf("timeline length = %d, want 8", len(timeline))
 	}
-	if timeline[0]["type"] != "ready" || timeline[1]["type"] != "session" || timeline[5]["type"] != "done" {
+	if timeline[0]["type"] != "ready" || timeline[1]["type"] != "session" || timeline[7]["type"] != "done" {
 		t.Fatalf("timeline = %+v", timeline)
 	}
-	if timeline[2]["type"] != "observe" || timeline[2]["message"] != "观察" {
-		t.Fatalf("observe event = %+v", timeline[2])
+	if timeline[2]["type"] != "progress" || timeline[2]["stage"] != "prepare" || timeline[2]["message"] != "已加载会话上下文" {
+		t.Fatalf("prepare progress event = %+v", timeline[2])
+	}
+	if timeline[4]["type"] != "observe" || timeline[4]["message"] != "观察" {
+		t.Fatalf("observe event = %+v", timeline[4])
 	}
 }
 
@@ -379,7 +448,7 @@ func TestChatStreamInterruptAndCancellation(t *testing.T) {
 	if err := svc.ChatStream(cancelCtx, ChatInput{Content: "x"}, events.sink); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancel error = %v, want context.Canceled", err)
 	}
-	if len(events.events) != 2 || events.events[1].Type != EventSession {
+	if len(events.events) != 4 || events.events[1].Type != EventSession || events.events[3].Stage != "run" {
 		t.Fatalf("cancel events = %+v", events.events)
 	}
 
@@ -391,7 +460,7 @@ func TestChatStreamInterruptAndCancellation(t *testing.T) {
 func TestResumeValidatesDecision(t *testing.T) {
 	ctx := context.Background()
 	svc, st, _ := newTestService(t)
-	session, err := st.CreateSession(ctx, DemoUserID)
+	session, err := st.CreateSession(ctx, DemoUserID, "")
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
@@ -428,11 +497,11 @@ func TestResumeApprovalGuards(t *testing.T) {
 	ctx := context.Background()
 	svc, st, _ := newTestService(t)
 
-	session, err := st.CreateSession(ctx, "user-1")
+	session, err := st.CreateSession(ctx, "user-1", "")
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	other, err := st.CreateSession(ctx, "other-user")
+	other, err := st.CreateSession(ctx, "other-user", "")
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
@@ -484,7 +553,7 @@ func TestResumeApprovalGuards(t *testing.T) {
 func preparedResume(t *testing.T, st *store.Store) (*store.Session, *store.Approval) {
 	t.Helper()
 	ctx := context.Background()
-	session, err := st.CreateSession(ctx, "user-1")
+	session, err := st.CreateSession(ctx, "user-1", "")
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
@@ -524,7 +593,7 @@ func TestResumeApprovePersistsReply(t *testing.T) {
 		t.Fatalf("Resume: %v", err)
 	}
 	events := recorder.events
-	wantTypes := []StreamEventType{EventReady, EventSession, EventDelta, EventToolResult, EventDone}
+	wantTypes := []StreamEventType{EventReady, EventSession, EventProgress, EventDelta, EventToolResult, EventDone}
 	if len(events) != len(wantTypes) {
 		t.Fatalf("events = %+v", events)
 	}
@@ -631,7 +700,7 @@ func TestSessionListingAndDeletion(t *testing.T) {
 	ctx := context.Background()
 	svc, st, _ := newTestService(t)
 
-	session, err := st.CreateSession(ctx, "user-1")
+	session, err := st.CreateSession(ctx, "user-1", "")
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
