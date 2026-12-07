@@ -130,7 +130,9 @@ curl -sS http://127.0.0.1:8088/api/chat \
   -d '{"content":"用一句话介绍这个服务"}'
 ```
 
-请求体字段：`content` 必填；`session_id` 可选（续聊）；`profile` 可选（用户画像）；`project_path` 可选（相对路径按工作区根解析，绝对路径必须落在工作区内，越界返回 403、不存在或不是目录返回 400）。新会话不带 `project_path` 时默认使用工作区根，已有会话沿用保存在会话上的路径。
+请求体字段：`content` 必填；`session_id` 可选（续聊）；`profile` 可选（用户画像）；`project_path` 可选（相对路径按工作区根解析，绝对路径必须落在工作区内，越界返回 403、不存在或不是目录返回 400）；`idempotency_key` 可选（也可用 `Idempotency-Key` 请求头，JSON 字段优先）。新会话不带 `project_path` 时默认使用工作区根，已有会话沿用保存在会话上的路径。
+
+`idempotency_key` 最长 128 个字符。同一个用户用同一个 key 重试同一请求时，服务直接返回第一次的结果，不会再次调用模型；key 复用但 `content`、`session_id`、`project_path` 或 `profile` 有变化时返回 400。只有成功完成或停在审批处的回合会写入幂等记录；模型调用失败等未完成回合重试时会重新执行，已落库的用户消息可能因此重复。流式请求重放时会重新发 `session`、`delta`、`done`（中断的回合发 `interrupt`），原始工具时间线仍可从消息的 `render_events` 读取。同一会话的 `/api/chat`、`/api/chat/stream`、`/api/chat/resume` 在进程内串行执行，后到的请求等前一轮结束后再读取历史，避免并发回合互相覆盖。
 
 非流式响应同样带完整可回放时间线：`session_id`、`message_id`、`content`、`render_events`（与消息落库内容一致）、`interrupted`；被审批拦下时还会带 `approval_id`、`checkpoint_id`、`interrupt_id`、`tool_name`、`arguments`、`reason`，此时 `message_id` 为空，可继续走 `/api/chat/resume`。
 
@@ -253,6 +255,9 @@ go vet ./...
 - 恢复运行后 ForceAnswer 的轮次计数重新开始；ADK 检查点里的迭代预算不再作为硬上限，上限由中间件按本轮执行。这接受了一轮额外模型调用的简化。
 - 仅支持 macOS/Linux 和 `/bin/sh` 风格的终端命令，不支持 Windows/PowerShell。
 - 限流是单实例内存态：重启后令牌桶归零，多副本之间不共享配额；跨副本限流需引入 Redis 等外部中间件（届时用 docker-compose 编排）。
+- 会话串行锁是单进程内存锁，多副本之间不共享；跨副本串行需要 Redis 或数据库锁。
+- 幂等记录保存在 SQLite 的 `idempotency_records`，P1 没有 TTL 或清理任务，key 会持续增长。
+- 幂等记录在 assistant 消息（或审批中断）落库后才写入；服务在这两步之间崩溃时，客户端重试仍可能重复执行该回合。
 - 无模型自动重试/故障转移。
 - 真实 E2E 依赖账号可用的模型；模型名或账号不可用时需调整 `.env`。
 

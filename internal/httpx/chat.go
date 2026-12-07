@@ -40,10 +40,11 @@ func (h *handler) chatHandler(c *gin.Context) {
 	}
 
 	output, err := h.chat.Chat(c.Request.Context(), conversation.ChatInput{
-		SessionID:   request.SessionID,
-		Content:     request.Content,
-		Profile:     profileInput(request.Profile),
-		ProjectPath: projectPath,
+		SessionID:      request.SessionID,
+		Content:        request.Content,
+		Profile:        profileInput(request.Profile),
+		ProjectPath:    projectPath,
+		IdempotencyKey: idempotencyKey(c, request),
 	})
 	if err != nil {
 		if code, message, ok := clientError(err); ok {
@@ -144,9 +145,21 @@ func clientError(err error) (code int, message string, ok bool) {
 		return dto.CodeBadRequest, "project_path is invalid", true
 	case errors.Is(err, conversation.ErrProjectPathOutside):
 		return dto.CodeForbidden, "project_path must stay inside the workspace", true
+	case errors.Is(err, conversation.ErrIdempotencyMismatch):
+		return dto.CodeBadRequest, "idempotency_key was reused with a different request", true
+	case errors.Is(err, conversation.ErrIdempotencyKeyTooLong):
+		return dto.CodeBadRequest, "idempotency_key is too long", true
 	default:
 		return 0, "", false
 	}
+}
+
+// idempotencyKey prefers the JSON field and falls back to the standard header.
+func idempotencyKey(c *gin.Context, request dto.ChatRequest) string {
+	if key := strings.TrimSpace(request.IdempotencyKey); key != "" {
+		return key
+	}
+	return strings.TrimSpace(c.GetHeader("Idempotency-Key"))
 }
 
 func profileInput(request *dto.ProfileRequest) *store.ProfileInput {

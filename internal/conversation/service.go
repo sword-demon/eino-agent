@@ -2,6 +2,8 @@ package conversation
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +23,9 @@ const DemoUserID = "demo-user"
 
 const maxContentRunes = 32768
 
+// maxIdempotencyKeyRunes bounds the key before it becomes a map and DB key.
+const maxIdempotencyKeyRunes = 128
+
 var (
 	ErrEmptyContent       = errors.New("content is required")
 	ErrContentTooLong     = errors.New("content is too long")
@@ -35,6 +40,10 @@ var (
 	ErrCommentTooLong     = errors.New("comment is too long")
 	ErrProjectPathInvalid = errors.New("project path is invalid")
 	ErrProjectPathOutside = errors.New("project path is outside the workspace")
+	// ErrIdempotencyMismatch rejects a reused key with a different payload.
+	ErrIdempotencyMismatch = errors.New("idempotency key was reused with a different request")
+	// ErrIdempotencyKeyTooLong rejects oversized keys before they hit storage.
+	ErrIdempotencyKeyTooLong = errors.New("idempotency key is too long")
 )
 
 // Store is the persistence capability the conversation service needs.
@@ -55,6 +64,8 @@ type Store interface {
 	ResolveApproval(ctx context.Context, id string, status store.ApprovalStatus, comment, result string) (bool, error)
 	LoadCheckpoint(ctx context.Context, id string) ([]byte, bool, error)
 	DeleteCheckpoint(ctx context.Context, id string) error
+	GetIdempotencyRecord(ctx context.Context, userID, key string) (*store.IdempotencyRecord, error)
+	SaveIdempotencyRecord(ctx context.Context, record *store.IdempotencyRecord) error
 }
 
 // Chatter is the agent capability the conversation service needs.
@@ -71,6 +82,7 @@ type Service struct {
 	chatter      Chatter
 	logger       *slog.Logger
 	historyLimit int
+	locks        *keyedLocker
 }
 
 const defaultHistoryLimit = 20
@@ -89,17 +101,18 @@ func New(st Store, chatter Chatter, logger *slog.Logger, historyLimit ...int) (*
 	if len(historyLimit) > 0 && historyLimit[0] > 0 {
 		limit = historyLimit[0]
 	}
-	return &Service{store: st, chatter: chatter, logger: logger, historyLimit: limit}, nil
+	return &Service{store: st, chatter: chatter, logger: logger, historyLimit: limit, locks: newKeyedLocker()}, nil
 }
 
 // ChatInput is one user turn. ProjectPath is a workspace-validated absolute
 // path that overrides the path stored on the session.
 type ChatInput struct {
-	UserID      string
-	SessionID   string
-	Content     string
-	Profile     *store.ProfileInput
-	ProjectPath string
+	UserID         string
+	SessionID      string
+	Content        string
+	Profile        *store.ProfileInput
+	ProjectPath    string
+	IdempotencyKey string
 }
 
 // ChatOutput is one completed non-streaming turn. An interrupted turn has no
@@ -168,6 +181,15 @@ type StreamSink func(StreamEvent) error
 // replayable event timeline. It uses the streaming runner so the turn records
 // tool events and can stop for approval like a streamed turn does.
 func (s *Service) Chat(ctx context.Context, input ChatInput) (*ChatOutput, error) {
+	release, replay, err := s.beginTurn(ctx, input)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if replay != nil {
+		return replay, nil
+	}
+
 	session, history, err := s.prepareTurn(ctx, input)
 	if err != nil {
 		return nil, err
@@ -184,7 +206,9 @@ func (s *Service) Chat(ctx context.Context, input ChatInput) (*ChatOutput, error
 	// and interrupt event is still collected for the replay timeline.
 	err = s.chatter.StreamWithHistory(runCtx, history, input.Content, collector.emit(func(StreamEvent) error { return nil }))
 	if collector.interrupted && ctx.Err() == nil {
-		return collector.interruptedOutput(session.ID), nil
+		output := collector.interruptedOutput(session.ID)
+		s.rememberTurn(ctx, input, output)
+		return output, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("chat: %w", err)
@@ -212,12 +236,121 @@ func (s *Service) Chat(ctx context.Context, input ChatInput) (*ChatOutput, error
 		"assistant_message_id", assistant.ID,
 		"reply_runes", len([]rune(reply)),
 	)
-	return &ChatOutput{
+	output := &ChatOutput{
 		SessionID:    session.ID,
 		MessageID:    assistant.ID,
 		Content:      reply,
 		RenderEvents: renderEvents,
-	}, nil
+	}
+	s.rememberTurn(ctx, input, output)
+	return output, nil
+}
+
+// beginTurn serializes one turn on its session and replays a stored result
+// when the same idempotency key is retried.
+func (s *Service) beginTurn(ctx context.Context, input ChatInput) (func(), *ChatOutput, error) {
+	release, err := s.lockTurn(ctx, input)
+	if err != nil {
+		return nil, nil, err
+	}
+	key := strings.TrimSpace(input.IdempotencyKey)
+	if key == "" {
+		return release, nil, nil
+	}
+	record, err := s.store.GetIdempotencyRecord(ctx, defaultUserID(input.UserID), key)
+	if errors.Is(err, store.ErrNotFound) {
+		return release, nil, nil
+	}
+	if err != nil {
+		release()
+		return nil, nil, fmt.Errorf("load idempotency record: %w", err)
+	}
+	if record.RequestHash != idempotencyHash(input) {
+		release()
+		return nil, nil, ErrIdempotencyMismatch
+	}
+	var output ChatOutput
+	if err := json.Unmarshal([]byte(record.Response), &output); err != nil {
+		release()
+		return nil, nil, fmt.Errorf("decode idempotency response: %w", err)
+	}
+	return release, &output, nil
+}
+
+// lockTurn takes the idempotency lock first, then the session lock, so two
+// retries of one key serialize and different sessions stay independent.
+func (s *Service) lockTurn(ctx context.Context, input ChatInput) (func(), error) {
+	key := strings.TrimSpace(input.IdempotencyKey)
+	if len([]rune(key)) > maxIdempotencyKeyRunes {
+		return nil, ErrIdempotencyKeyTooLong
+	}
+	releases := make([]func(), 0, 2)
+	releaseAll := func() {
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
+		}
+	}
+	if key != "" {
+		release, err := s.locks.acquire(ctx, "idem:"+defaultUserID(input.UserID)+"\x00"+key)
+		if err != nil {
+			return nil, err
+		}
+		releases = append(releases, release)
+	}
+	if sessionID := strings.TrimSpace(input.SessionID); sessionID != "" {
+		release, err := s.locks.acquire(ctx, "session:"+sessionID)
+		if err != nil {
+			releaseAll()
+			return nil, err
+		}
+		releases = append(releases, release)
+	}
+	return releaseAll, nil
+}
+
+// rememberTurn stores the result for a later retry. The turn is already durable,
+// so a failed record write is logged rather than turned into a client error.
+func (s *Service) rememberTurn(ctx context.Context, input ChatInput, output *ChatOutput) {
+	key := strings.TrimSpace(input.IdempotencyKey)
+	if key == "" || output == nil || strings.TrimSpace(output.SessionID) == "" {
+		return
+	}
+	payload, err := json.Marshal(output)
+	if err != nil {
+		s.logger.Error("encode idempotency response", "error", err, "session_id", output.SessionID)
+		return
+	}
+	record := &store.IdempotencyRecord{
+		UserID:      defaultUserID(input.UserID),
+		Key:         key,
+		RequestHash: idempotencyHash(input),
+		SessionID:   output.SessionID,
+		Response:    string(payload),
+	}
+	// A disconnected client still needs a retryable result, so the write must
+	// not inherit the request's cancellation.
+	if err := s.store.SaveIdempotencyRecord(context.WithoutCancel(ctx), record); err != nil {
+		s.logger.Warn("save idempotency record", "error", err, "session_id", output.SessionID)
+	}
+}
+
+type idempotencyRequest struct {
+	SessionID   string              `json:"session_id"`
+	Content     string              `json:"content"`
+	ProjectPath string              `json:"project_path"`
+	Profile     *store.ProfileInput `json:"profile,omitempty"`
+}
+
+func idempotencyHash(input ChatInput) string {
+	// These fields are plain strings and a slice, so Marshal cannot fail.
+	payload, _ := json.Marshal(idempotencyRequest{
+		SessionID:   strings.TrimSpace(input.SessionID),
+		Content:     input.Content,
+		ProjectPath: strings.TrimSpace(input.ProjectPath),
+		Profile:     input.Profile,
+	})
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
 }
 
 // prepareTurn validates one turn, resolves the session, records the requested
@@ -296,6 +429,15 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 		return fmt.Errorf("emit ready event: %w", err)
 	}
 
+	release, replay, err := s.beginTurn(ctx, input)
+	if err != nil {
+		return s.streamFailure(emit, err)
+	}
+	defer release()
+	if replay != nil {
+		return s.replayStream(ctx, replay, emit)
+	}
+
 	session, history, err := s.prepareTurn(ctx, input)
 	if err != nil {
 		if !clientFacing(err) {
@@ -333,6 +475,7 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 		return emit(event)
 	}))
 	if collector.interrupted && ctx.Err() == nil {
+		s.rememberTurn(ctx, input, collector.interruptedOutput(session.ID))
 		return nil
 	}
 	if err != nil {
@@ -363,6 +506,12 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 		return s.streamFailure(emit, wrapped)
 	}
 
+	s.rememberTurn(ctx, input, &ChatOutput{
+		SessionID:    session.ID,
+		MessageID:    assistant.ID,
+		Content:      collector.reply.String(),
+		RenderEvents: renderEvents,
+	})
 	if err := emit(StreamEvent{
 		Type:      EventDone,
 		SessionID: session.ID,
@@ -376,6 +525,52 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 		"reply_runes", len([]rune(collector.reply.String())),
 	)
 	return nil
+}
+
+// replayStream re-sends a stored turn over SSE. The caller has already emitted
+// the ready event; the original tool timeline is available in render_events if
+// the client reloads the session.
+func (s *Service) replayStream(ctx context.Context, output *ChatOutput, emit StreamSink) error {
+	if output == nil {
+		return errors.New("idempotent response is missing")
+	}
+	if output.SessionID != "" {
+		title := ""
+		session, err := s.store.GetSession(ctx, output.SessionID)
+		if err == nil {
+			title = session.Title
+		} else if !errors.Is(err, store.ErrNotFound) {
+			s.logger.Warn("load session for idempotent replay", "error", err, "session_id", output.SessionID)
+		}
+		if err := emit(StreamEvent{
+			Type:      EventSession,
+			SessionID: output.SessionID,
+			Title:     title,
+		}); err != nil {
+			return fmt.Errorf("emit replay session event: %w", err)
+		}
+	}
+	if output.Interrupted {
+		return emit(StreamEvent{
+			Type:         EventInterrupt,
+			ApprovalID:   output.ApprovalID,
+			CheckpointID: output.CheckpointID,
+			InterruptID:  output.InterruptID,
+			ToolName:     output.ToolName,
+			Arguments:    output.Arguments,
+			Reason:       output.Reason,
+		})
+	}
+	if output.Content != "" {
+		if err := emit(StreamEvent{Type: EventDelta, Content: output.Content}); err != nil {
+			return fmt.Errorf("emit replay delta: %w", err)
+		}
+	}
+	return emit(StreamEvent{
+		Type:      EventDone,
+		SessionID: output.SessionID,
+		MessageID: output.MessageID,
+	})
 }
 
 // streamCollector accumulates one assistant turn and forwards events under a
@@ -519,6 +714,12 @@ func (s *Service) Resume(ctx context.Context, input ResumeInput, emit StreamSink
 	case len([]rune(comment)) > maxCommentRunes:
 		return s.streamFailure(emit, ErrCommentTooLong)
 	}
+
+	release, err := s.lockTurn(ctx, ChatInput{SessionID: sessionID})
+	if err != nil {
+		return s.streamFailure(emit, err)
+	}
+	defer release()
 
 	session, err := s.ownedSession(ctx, userID, sessionID)
 	if err != nil {
@@ -824,7 +1025,9 @@ func clientFacing(err error) bool {
 		errors.Is(err, ErrSessionNotFound),
 		errors.Is(err, ErrSessionForbidden),
 		errors.Is(err, ErrProjectPathInvalid),
-		errors.Is(err, ErrProjectPathOutside):
+		errors.Is(err, ErrProjectPathOutside),
+		errors.Is(err, ErrIdempotencyMismatch),
+		errors.Is(err, ErrIdempotencyKeyTooLong):
 		return true
 	default:
 		return false

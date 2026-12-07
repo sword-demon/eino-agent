@@ -36,10 +36,12 @@ type fakeModel struct {
 	streamGate   <-chan struct{}
 	ctxObserved  chan struct{}
 	ctxOnce      sync.Once
+	calls        int
 	got          []*schema.Message
 }
 
 func (f *fakeModel) Generate(_ context.Context, input []*schema.Message, _ ...model.Option) (*schema.Message, error) {
+	f.calls++
 	f.got = append([]*schema.Message(nil), input...)
 	if f.err != nil {
 		return nil, f.err
@@ -48,6 +50,7 @@ func (f *fakeModel) Generate(_ context.Context, input []*schema.Message, _ ...mo
 }
 
 func (f *fakeModel) Stream(ctx context.Context, input []*schema.Message, _ ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	f.calls++
 	f.got = append([]*schema.Message(nil), input...)
 	if f.streamErr != nil {
 		return nil, f.streamErr
@@ -229,6 +232,60 @@ func TestChatCreatesSessionAndPersistsMessages(t *testing.T) {
 	}
 	if !sawSystem || !sawUser {
 		t.Fatalf("model input missing system prompt or user message: %+v", fake.got)
+	}
+}
+
+func TestChatIdempotencyKeyReplaysTurn(t *testing.T) {
+	fake := &fakeModel{reply: "fake reply"}
+	handler, st := newTestRouter(t, fake)
+
+	first := decodeEnvelope(t, postChat(t, handler, `{"content":"hello","idempotency_key":"key-1"}`, nil))
+	if first.Code != 0 {
+		t.Fatalf("first code = %d, message = %q", first.Code, first.Message)
+	}
+	second := decodeEnvelope(t, postChat(t, handler, `{"content":"hello","idempotency_key":"key-1"}`, nil))
+	if second.Code != 0 {
+		t.Fatalf("second code = %d, message = %q", second.Code, second.Message)
+	}
+	if second.Data.MessageID != first.Data.MessageID || second.Data.SessionID != first.Data.SessionID {
+		t.Fatalf("replay data = %+v, want %+v", second.Data, first.Data)
+	}
+	if fake.calls != 1 {
+		t.Fatalf("model calls = %d, want 1", fake.calls)
+	}
+
+	sessions, err := st.ListSessions(context.Background(), conversation.DemoUserID)
+	if err != nil {
+		t.Fatalf("list sessions: %v", err)
+	}
+	if len(sessions) != 1 {
+		t.Fatalf("sessions = %d, want 1", len(sessions))
+	}
+	messages, err := st.ListMessages(context.Background(), first.Data.SessionID)
+	if err != nil {
+		t.Fatalf("list messages: %v", err)
+	}
+	if len(messages) != 2 {
+		t.Fatalf("messages = %d, want 2", len(messages))
+	}
+
+	// The standard header is used when the JSON field is absent.
+	headerFirst := decodeEnvelope(t, postChat(t, handler, `{"content":"from header"}`, map[string]string{"Idempotency-Key": "header-1"}))
+	headerSecond := decodeEnvelope(t, postChat(t, handler, `{"content":"from header"}`, map[string]string{"Idempotency-Key": "header-1"}))
+	if headerSecond.Data.MessageID != headerFirst.Data.MessageID {
+		t.Fatalf("header replay message_id = %q, want %q", headerSecond.Data.MessageID, headerFirst.Data.MessageID)
+	}
+	if fake.calls != 2 {
+		t.Fatalf("model calls after header replay = %d, want 2", fake.calls)
+	}
+
+	// Reusing a key for different content is a client error, not a second run.
+	mismatch := decodeEnvelope(t, postChat(t, handler, `{"content":"different","idempotency_key":"key-1"}`, nil))
+	if mismatch.Code != dto.CodeBadRequest {
+		t.Fatalf("mismatch code = %d, want %d", mismatch.Code, dto.CodeBadRequest)
+	}
+	if fake.calls != 2 {
+		t.Fatalf("model calls after mismatch = %d, want 2", fake.calls)
 	}
 }
 

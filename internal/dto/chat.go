@@ -9,6 +9,9 @@ type ChatRequest struct {
 	// ProjectPath overrides the path stored on the session. Relative paths are
 	// resolved against the workspace root; absolute paths must stay inside it.
 	ProjectPath string `json:"project_path"`
+	// IdempotencyKey replays the first result when a request is retried. The
+	// Idempotency-Key header is used when this field is empty.
+	IdempotencyKey string `json:"idempotency_key"`
 }
 
 // ResumeRequest answers one pending destructive-command approval.

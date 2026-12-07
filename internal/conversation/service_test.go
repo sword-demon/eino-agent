@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 )
 
 type fakeChatter struct {
+	mu       sync.Mutex
 	chatFn   func(ctx context.Context, history []*schema.Message, input string) (string, error)
 	streamFn func(ctx context.Context, history []*schema.Message, input string, emit func(worktool.Event) error) error
 	resumeFn func(ctx context.Context, checkpointID, interruptID string, decision worktool.ApprovalDecision, emit func(worktool.Event) error) error
@@ -35,8 +37,10 @@ func (f *fakeChatter) Stream(ctx context.Context, input string, emit func(workto
 }
 
 func (f *fakeChatter) ChatWithHistory(ctx context.Context, history []*schema.Message, input string) (string, error) {
+	f.mu.Lock()
 	f.histories = append(f.histories, history)
 	f.inputs = append(f.inputs, input)
+	f.mu.Unlock()
 	if f.chatFn == nil {
 		return "回复", nil
 	}
@@ -44,8 +48,10 @@ func (f *fakeChatter) ChatWithHistory(ctx context.Context, history []*schema.Mes
 }
 
 func (f *fakeChatter) StreamWithHistory(ctx context.Context, history []*schema.Message, input string, emit func(worktool.Event) error) error {
+	f.mu.Lock()
 	f.histories = append(f.histories, history)
 	f.inputs = append(f.inputs, input)
+	f.mu.Unlock()
 	if f.streamFn != nil {
 		return f.streamFn(ctx, history, input, emit)
 	}
@@ -62,8 +68,10 @@ func (f *fakeChatter) StreamWithHistory(ctx context.Context, history []*schema.M
 }
 
 func (f *fakeChatter) ResumeStream(ctx context.Context, checkpointID, interruptID string, decision worktool.ApprovalDecision, emit func(worktool.Event) error) error {
+	f.mu.Lock()
 	f.resumes++
 	f.decisions = append(f.decisions, decision)
+	f.mu.Unlock()
 	if f.resumeFn == nil {
 		return emit(worktool.Event{Kind: worktool.EventDelta, Content: "已恢复"})
 	}
@@ -879,5 +887,255 @@ func TestDefaultUserIDAndSinkFailures(t *testing.T) {
 	err := svc.streamFailure(func(StreamEvent) error { return errors.New("sink") }, ErrEmptyContent)
 	if err == nil || !strings.Contains(err.Error(), "emit error event") {
 		t.Fatalf("streamFailure error = %v", err)
+	}
+}
+
+func TestChatSerializesTurnsOnSameSession(t *testing.T) {
+	ctx := context.Background()
+	svc, st, chatter := newTestService(t)
+	session, err := st.CreateSession(ctx, DemoUserID, "")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var callsMu sync.Mutex
+	calls := 0
+	chatter.streamFn = func(ctx context.Context, _ []*schema.Message, input string, emit func(worktool.Event) error) error {
+		callsMu.Lock()
+		calls++
+		call := calls
+		callsMu.Unlock()
+		if call == 1 {
+			close(firstStarted)
+			select {
+			case <-releaseFirst:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return emit(worktool.Event{Kind: worktool.EventDelta, Content: "reply-" + input})
+	}
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := svc.Chat(ctx, ChatInput{SessionID: session.ID, Content: "first"})
+		firstDone <- err
+	}()
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first turn did not start")
+	}
+
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := svc.Chat(ctx, ChatInput{SessionID: session.ID, Content: "second"})
+		secondDone <- err
+	}()
+	select {
+	case err := <-secondDone:
+		t.Fatalf("second turn completed before the first was released: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(releaseFirst)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first Chat: %v", err)
+	}
+	if err := <-secondDone; err != nil {
+		t.Fatalf("second Chat: %v", err)
+	}
+
+	chatter.mu.Lock()
+	histories := append([][]*schema.Message(nil), chatter.histories...)
+	chatter.mu.Unlock()
+	if len(histories) != 2 {
+		t.Fatalf("model calls = %d, want 2", len(histories))
+	}
+	// The second turn must see the first assistant reply; otherwise both turns
+	// read history before either wrote.
+	if len(histories[1]) != 2 || histories[1][1].Content != "reply-first" {
+		t.Fatalf("second history = %+v, want first exchange", histories[1])
+	}
+
+	messages, err := st.ListMessages(ctx, session.ID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	if len(messages) != 4 {
+		t.Fatalf("messages = %+v, want 4", messages)
+	}
+	if messages[1].Content != "reply-first" || messages[3].Content != "reply-second" {
+		t.Fatalf("assistant messages = %q, %q", messages[1].Content, messages[3].Content)
+	}
+}
+
+func TestChatReplaysIdempotentTurn(t *testing.T) {
+	ctx := context.Background()
+	svc, st, chatter := newTestService(t)
+	var callsMu sync.Mutex
+	calls := 0
+	chatter.chatFn = func(context.Context, []*schema.Message, string) (string, error) {
+		callsMu.Lock()
+		calls++
+		callsMu.Unlock()
+		return "reply", nil
+	}
+
+	input := ChatInput{UserID: "user-1", Content: "hello", IdempotencyKey: "key-1"}
+	first, err := svc.Chat(ctx, input)
+	if err != nil {
+		t.Fatalf("first Chat: %v", err)
+	}
+	second, err := svc.Chat(ctx, input)
+	if err != nil {
+		t.Fatalf("second Chat: %v", err)
+	}
+	if second.MessageID != first.MessageID || second.Content != first.Content || second.SessionID != first.SessionID {
+		t.Fatalf("replay = %+v, want %+v", second, first)
+	}
+
+	callsMu.Lock()
+	gotCalls := calls
+	callsMu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("model calls = %d, want 1", gotCalls)
+	}
+	messages, err := st.ListMessages(ctx, first.SessionID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	if len(messages) != 2 {
+		t.Fatalf("messages = %+v, want one turn", messages)
+	}
+
+	if _, err := svc.Chat(ctx, ChatInput{UserID: "user-1", Content: "different", IdempotencyKey: "key-1"}); !errors.Is(err, ErrIdempotencyMismatch) {
+		t.Fatalf("mismatch error = %v, want ErrIdempotencyMismatch", err)
+	}
+	if _, err := svc.Chat(ctx, ChatInput{UserID: "user-1", Content: "x", IdempotencyKey: strings.Repeat("k", maxIdempotencyKeyRunes+1)}); !errors.Is(err, ErrIdempotencyKeyTooLong) {
+		t.Fatalf("long key error = %v, want ErrIdempotencyKeyTooLong", err)
+	}
+
+	third, err := svc.Chat(ctx, ChatInput{UserID: "user-1", SessionID: first.SessionID, Content: "next", IdempotencyKey: "key-2"})
+	if err != nil {
+		t.Fatalf("third Chat: %v", err)
+	}
+	if third.MessageID == first.MessageID {
+		t.Fatal("different idempotency keys reused the same assistant message")
+	}
+	messages, err = st.ListMessages(ctx, first.SessionID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	if len(messages) != 4 {
+		t.Fatalf("messages after different key = %+v, want 4", messages)
+	}
+}
+
+func TestChatStreamReplaysIdempotentTurn(t *testing.T) {
+	ctx := context.Background()
+	svc, st, chatter := newTestService(t)
+	var callsMu sync.Mutex
+	calls := 0
+	chatter.streamFn = func(_ context.Context, _ []*schema.Message, _ string, emit func(worktool.Event) error) error {
+		callsMu.Lock()
+		calls++
+		callsMu.Unlock()
+		return emit(worktool.Event{Kind: worktool.EventDelta, Content: "streamed"})
+	}
+
+	input := ChatInput{UserID: "user-1", Content: "hello", IdempotencyKey: "stream-1"}
+	first := &eventRecorder{}
+	if err := svc.ChatStream(ctx, input, first.sink); err != nil {
+		t.Fatalf("first ChatStream: %v", err)
+	}
+	second := &eventRecorder{}
+	if err := svc.ChatStream(ctx, input, second.sink); err != nil {
+		t.Fatalf("second ChatStream: %v", err)
+	}
+
+	callsMu.Lock()
+	gotCalls := calls
+	callsMu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("model calls = %d, want 1", gotCalls)
+	}
+	if len(second.events) != 4 {
+		t.Fatalf("replay events = %+v, want ready/session/delta/done", second.events)
+	}
+	wantTypes := []StreamEventType{EventReady, EventSession, EventDelta, EventDone}
+	for i, want := range wantTypes {
+		if second.events[i].Type != want {
+			t.Fatalf("event %d type = %q, want %q", i, second.events[i].Type, want)
+		}
+	}
+	if second.events[2].Content != "streamed" || second.events[3].MessageID == "" {
+		t.Fatalf("replay payload = %+v", second.events)
+	}
+
+	messages, err := st.ListMessages(ctx, second.events[1].SessionID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	if len(messages) != 2 || second.events[3].MessageID != messages[1].ID {
+		t.Fatalf("messages = %+v, done = %+v", messages, second.events[3])
+	}
+}
+
+func TestChatStreamReplaysInterruptedTurn(t *testing.T) {
+	ctx := context.Background()
+	svc, st, chatter := newTestService(t)
+	var callsMu sync.Mutex
+	calls := 0
+	chatter.streamFn = func(_ context.Context, _ []*schema.Message, _ string, emit func(worktool.Event) error) error {
+		callsMu.Lock()
+		calls++
+		callsMu.Unlock()
+		if err := emit(worktool.Event{
+			Kind:         worktool.EventInterrupt,
+			ApprovalID:   "approval-1",
+			CheckpointID: "checkpoint-1",
+			InterruptID:  "interrupt-1",
+			Name:         "terminal_exec",
+			Arguments:    `{"command":"rm -rf marker.txt"}`,
+			Reason:       "命令会删除文件",
+		}); err != nil {
+			return err
+		}
+		return errors.New("agent run interrupted for approval")
+	}
+
+	input := ChatInput{UserID: "user-1", Content: "删除", IdempotencyKey: "interrupt-1"}
+	first := &eventRecorder{}
+	if err := svc.ChatStream(ctx, input, first.sink); err != nil {
+		t.Fatalf("first ChatStream: %v", err)
+	}
+	second := &eventRecorder{}
+	if err := svc.ChatStream(ctx, input, second.sink); err != nil {
+		t.Fatalf("second ChatStream: %v", err)
+	}
+
+	callsMu.Lock()
+	gotCalls := calls
+	callsMu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("model calls = %d, want 1", gotCalls)
+	}
+	if len(second.events) != 3 {
+		t.Fatalf("replay events = %+v, want ready/session/interrupt", second.events)
+	}
+	last := second.events[len(second.events)-1]
+	if last.Type != EventInterrupt || last.ApprovalID != "approval-1" ||
+		last.CheckpointID != "checkpoint-1" || last.InterruptID != "interrupt-1" {
+		t.Fatalf("replayed interrupt = %+v", last)
+	}
+	messages, err := st.ListMessages(ctx, second.events[1].SessionID)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	if len(messages) != 1 || messages[0].Role != store.RoleUser {
+		t.Fatalf("messages = %+v, want only the user turn", messages)
 	}
 }

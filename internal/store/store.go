@@ -91,6 +91,23 @@ func (Message) TableName() string {
 	return "chat_messages"
 }
 
+// IdempotencyRecord stores the result of one completed or interrupted chat
+// turn so a retry with the same key can replay it instead of running again.
+type IdempotencyRecord struct {
+	ID          uint      `gorm:"primaryKey"`
+	UserID      string    `gorm:"uniqueIndex:idx_idempotency_user_key,priority:1;not null"`
+	Key         string    `gorm:"column:idempotency_key;uniqueIndex:idx_idempotency_user_key,priority:2;not null"`
+	RequestHash string    `gorm:"not null"`
+	SessionID   string    `gorm:"not null"`
+	Response    string    `gorm:"type:text;not null"`
+	CreatedAt   time.Time `gorm:"not null"`
+	UpdatedAt   time.Time `gorm:"not null"`
+}
+
+func (IdempotencyRecord) TableName() string {
+	return "idempotency_records"
+}
+
 // Open creates the SQLite file and applies the P1 schema.
 func Open(path string, busyTimeout time.Duration) (*Store, error) {
 	path = strings.TrimSpace(path)
@@ -139,7 +156,7 @@ func Open(path string, busyTimeout time.Duration) (*Store, error) {
 			return nil, fmt.Errorf("sqlite path %q: apply %q: %w", path, pragma, err)
 		}
 	}
-	if err := db.AutoMigrate(&Session{}, &Message{}, &Profile{}, &Approval{}, &Checkpoint{}); err != nil {
+	if err := db.AutoMigrate(&Session{}, &Message{}, &Profile{}, &Approval{}, &Checkpoint{}, &IdempotencyRecord{}); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("sqlite path %q: migrate schema: %w", path, err)
 	}
@@ -445,4 +462,58 @@ func (s *Store) GetProfile(ctx context.Context, userID string) (*Profile, error)
 		return nil, fmt.Errorf("get profile: %w", err)
 	}
 	return &profile, nil
+}
+
+// GetIdempotencyRecord returns the stored result for a user's idempotency key.
+func (s *Store) GetIdempotencyRecord(ctx context.Context, userID, key string) (*IdempotencyRecord, error) {
+	userID = strings.TrimSpace(userID)
+	key = strings.TrimSpace(key)
+	if userID == "" || key == "" {
+		return nil, errors.New("user id and idempotency key are required")
+	}
+	var record IdempotencyRecord
+	err := s.db.WithContext(ctx).
+		First(&record, "user_id = ? AND idempotency_key = ?", userID, key).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get idempotency record: %w", err)
+	}
+	return &record, nil
+}
+
+// SaveIdempotencyRecord inserts or replaces a turn result. Callers only write
+// records after the assistant message or approval is durable, so a retry never
+// observes a half-finished turn.
+func (s *Store) SaveIdempotencyRecord(ctx context.Context, record *IdempotencyRecord) error {
+	if record == nil {
+		return errors.New("idempotency record is required")
+	}
+	record.UserID = strings.TrimSpace(record.UserID)
+	record.Key = strings.TrimSpace(record.Key)
+	record.RequestHash = strings.TrimSpace(record.RequestHash)
+	record.SessionID = strings.TrimSpace(record.SessionID)
+	if record.UserID == "" || record.Key == "" || record.RequestHash == "" ||
+		record.SessionID == "" || record.Response == "" {
+		return errors.New("idempotency record user, key, hash, session and response are required")
+	}
+	now := time.Now().UTC()
+	if record.CreatedAt.IsZero() {
+		record.CreatedAt = now
+	}
+	record.UpdatedAt = now
+	err := s.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "user_id"}, {Name: "idempotency_key"}},
+		DoUpdates: clause.Assignments(map[string]any{
+			"request_hash": record.RequestHash,
+			"session_id":   record.SessionID,
+			"response":     record.Response,
+			"updated_at":   record.UpdatedAt,
+		}),
+	}).Create(record).Error
+	if err != nil {
+		return fmt.Errorf("save idempotency record: %w", err)
+	}
+	return nil
 }

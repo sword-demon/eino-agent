@@ -413,3 +413,78 @@ func TestCheckpointLifecycle(t *testing.T) {
 		t.Fatalf("DeleteCheckpoint absent: %v", err)
 	}
 }
+
+func TestIdempotencyRecordLifecycle(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	if _, err := st.GetIdempotencyRecord(ctx, "user-1", "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing record error = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetIdempotencyRecord(ctx, "", "key"); err == nil {
+		t.Fatal("GetIdempotencyRecord accepted an empty user")
+	}
+
+	if err := st.SaveIdempotencyRecord(ctx, nil); err == nil {
+		t.Fatal("SaveIdempotencyRecord accepted nil")
+	}
+	for _, record := range []*IdempotencyRecord{
+		{Key: "key", RequestHash: "hash", SessionID: "session", Response: "{}"},
+		{UserID: "user-1", RequestHash: "hash", SessionID: "session", Response: "{}"},
+		{UserID: "user-1", Key: "key", SessionID: "session", Response: "{}"},
+		{UserID: "user-1", Key: "key", RequestHash: "hash", Response: "{}"},
+		{UserID: "user-1", Key: "key", RequestHash: "hash", SessionID: "session"},
+	} {
+		if err := st.SaveIdempotencyRecord(ctx, record); err == nil {
+			t.Fatalf("SaveIdempotencyRecord accepted incomplete record: %+v", record)
+		}
+	}
+
+	record := &IdempotencyRecord{
+		UserID:      " user-1 ",
+		Key:         " key-1 ",
+		RequestHash: "hash-1",
+		SessionID:   "session-1",
+		Response:    `{"content":"first"}`,
+	}
+	if err := st.SaveIdempotencyRecord(ctx, record); err != nil {
+		t.Fatalf("SaveIdempotencyRecord: %v", err)
+	}
+	if record.ID == 0 || record.CreatedAt.IsZero() {
+		t.Fatalf("saved record missing generated fields: %+v", record)
+	}
+	got, err := st.GetIdempotencyRecord(ctx, "user-1", "key-1")
+	if err != nil {
+		t.Fatalf("GetIdempotencyRecord: %v", err)
+	}
+	if got.RequestHash != "hash-1" || got.SessionID != "session-1" || got.Response != `{"content":"first"}` {
+		t.Fatalf("record = %+v", got)
+	}
+
+	// A retry with the same key replaces the result instead of creating a
+	// duplicate row.
+	record.RequestHash = "hash-2"
+	record.Response = `{"content":"second"}`
+	if err := st.SaveIdempotencyRecord(ctx, record); err != nil {
+		t.Fatalf("SaveIdempotencyRecord update: %v", err)
+	}
+	got, err = st.GetIdempotencyRecord(ctx, "user-1", "key-1")
+	if err != nil {
+		t.Fatalf("GetIdempotencyRecord after update: %v", err)
+	}
+	if got.RequestHash != "hash-2" || got.Response != `{"content":"second"}` {
+		t.Fatalf("updated record = %+v", got)
+	}
+	var count int64
+	if err := st.db.Model(&IdempotencyRecord{}).Count(&count).Error; err != nil {
+		t.Fatalf("count records: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("record count = %d, want 1", count)
+	}
+
+	other, err := st.GetIdempotencyRecord(ctx, "user-2", "key-1")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("other user lookup = %+v, %v; want ErrNotFound", other, err)
+	}
+}

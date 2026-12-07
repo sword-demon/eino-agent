@@ -42,10 +42,11 @@ func (h *handler) chatStreamHandler(c *gin.Context) {
 
 	h.serveChatStream(c, func(ctx context.Context, emit conversation.StreamSink) error {
 		return h.chat.ChatStream(ctx, conversation.ChatInput{
-			SessionID:   request.SessionID,
-			Content:     request.Content,
-			Profile:     profileInput(request.Profile),
-			ProjectPath: projectPath,
+			SessionID:      request.SessionID,
+			Content:        request.Content,
+			Profile:        profileInput(request.Profile),
+			ProjectPath:    projectPath,
+			IdempotencyKey: idempotencyKey(c, request),
 		}, emit)
 	}, "chat stream failed")
 }
