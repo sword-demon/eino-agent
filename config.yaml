@@ -52,6 +52,8 @@ tools:
   http_max_request_body_bytes: 65536
   http_max_response_bytes: 1048576
   http_max_redirects: 10
+  # 空列表表示允许任意公网域名；生产环境建议配置白名单。
+  http_allowed_hosts: []
 
 logging:
   level: "info"

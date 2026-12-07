@@ -92,9 +92,9 @@ func mustURL(t *testing.T, raw string) *url.URL {
 	return parsed
 }
 
-func newTestHTTPTool(t *testing.T, limits Limits, resolve func(context.Context, string) ([]net.IP, error), dial func(context.Context, string, string) (net.Conn, error)) einoTool.InvokableTool {
+func newTestHTTPTool(t *testing.T, limits Limits, resolve func(context.Context, string) ([]net.IP, error), dial func(context.Context, string, string) (net.Conn, error), allowedHosts ...string) einoTool.InvokableTool {
 	t.Helper()
-	built, err := newHTTPTool(limits, httpDeps{resolve: resolve, dial: dial})
+	built, err := newHTTPTool(limits, httpDeps{resolve: resolve, dial: dial}, allowedHosts...)
 	if err != nil {
 		t.Fatalf("build http tool: %v", err)
 	}
@@ -355,6 +355,81 @@ func TestHTTPToolRejectsBlockedDestinations(t *testing.T) {
 	}
 	if dialCalls != 0 {
 		t.Fatalf("blocked destinations reached the dialer %d times", dialCalls)
+	}
+}
+
+func TestHTTPToolEnforcesEgressAllowlist(t *testing.T) {
+	dialCalls := 0
+	dial := func(context.Context, string, string) (net.Conn, error) {
+		dialCalls++
+		return nil, errors.New("dial must not be reached")
+	}
+	invokable := newTestHTTPTool(t, DefaultLimits(), staticResolver(nil), dial, "example.test")
+	result := runHTTP(t, invokable, httpArgs{URL: "http://blocked.test/"})
+	if result.Code != http.StatusForbidden || !strings.Contains(result.Error, "egress policy") {
+		t.Fatalf("result = %+v, want allowlist rejection", result)
+	}
+	if result.StatusCode != 0 {
+		t.Fatalf("blocked request reported status %d", result.StatusCode)
+	}
+	if dialCalls != 0 {
+		t.Fatalf("blocked host reached the dialer %d times", dialCalls)
+	}
+}
+
+func TestHTTPToolAllowsExactAndWildcardHosts(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer server.Close()
+
+	invokable := newTestHTTPTool(t, DefaultLimits(),
+		staticResolver(map[string][]string{
+			"example.test":  {"93.184.216.34"},
+			"api.docs.test": {"93.184.216.34"},
+		}),
+		dialTo(server),
+		"example.test", "*.docs.test",
+	)
+	for _, target := range []string{"http://example.test/", "http://api.docs.test/"} {
+		result := runHTTP(t, invokable, httpArgs{URL: target})
+		if result.StatusCode != http.StatusOK || result.Content != "ok" || result.Error != "" {
+			t.Fatalf("%s: result = %+v, want allowed", target, result)
+		}
+	}
+	result := runHTTP(t, invokable, httpArgs{URL: "http://docs.test/"})
+	if result.Code != http.StatusForbidden || !strings.Contains(result.Error, "egress policy") {
+		t.Fatalf("wildcard base host = %+v, want rejection", result)
+	}
+}
+
+func TestHTTPToolEnforcesEgressAllowlistOnRedirect(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "http://evil.test/final", http.StatusFound)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	dialCalls := 0
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		dialCalls++
+		return dialTo(server)(ctx, network, address)
+	}
+	invokable := newTestHTTPTool(t, DefaultLimits(),
+		staticResolver(map[string][]string{"example.test": {"93.184.216.34"}}),
+		dial,
+		"example.test",
+	)
+	result := runHTTP(t, invokable, httpArgs{URL: "http://example.test/start"})
+	if result.Code != http.StatusForbidden || !strings.Contains(result.Error, "egress policy") {
+		t.Fatalf("result = %+v, want redirect allowlist rejection", result)
+	}
+	if dialCalls != 1 {
+		t.Fatalf("redirect reached the dialer %d times, want only the initial request", dialCalls)
 	}
 }
 

@@ -51,6 +51,10 @@ func run() error {
 	}
 	slog.SetDefault(logger)
 
+	if len(cfg.Tools.HTTPAllowedHosts) == 0 {
+		logger.Warn("http egress allowlist is empty; any public host is allowed")
+	}
+
 	st, err := store.Open(cfg.SQLite.Path, cfg.SQLite.BusyTimeout)
 	if err != nil {
 		return err
@@ -100,7 +104,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("build terminal tool: %w", err)
 	}
-	httpTool, err := tool.NewHTTPTool(toolLimits)
+	httpTool, err := tool.NewHTTPTool(toolLimits, cfg.Tools.HTTPAllowedHosts...)
 	if err != nil {
 		return fmt.Errorf("build http tool: %w", err)
 	}

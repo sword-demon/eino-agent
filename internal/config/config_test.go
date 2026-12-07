@@ -580,6 +580,19 @@ tools:
 	}
 }
 
+func TestLoadRejectsInvalidHTTPAllowedHosts(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("CONFIG_PATH", writeValidConfig(t, dir))
+	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+	t.Setenv("HTTP_ALLOWED_HOSTS", "https://example.com")
+
+	_, err := config.Load()
+	if err == nil || !strings.Contains(err.Error(), "http_allowed_hosts") {
+		t.Fatalf("expected http_allowed_hosts error, got %v", err)
+	}
+}
+
 func TestLoadRejectsExcessiveHTTPTimeout(t *testing.T) {
 	dir := t.TempDir()
 	workspace := filepath.Join(dir, "workspace")

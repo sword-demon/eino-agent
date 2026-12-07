@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"eino-agent/internal/egress"
+
 	"github.com/joho/godotenv"
 	"github.com/spf13/viper"
 )
@@ -111,6 +113,10 @@ type ToolsConfig struct {
 	HTTPMaxRequestBodyBytes int64 `mapstructure:"http_max_request_body_bytes"`
 	HTTPMaxResponseBytes    int64 `mapstructure:"http_max_response_bytes"`
 	HTTPMaxRedirects        int   `mapstructure:"http_max_redirects"`
+	// HTTPAllowedHosts is an optional outbound host allowlist. Exact hosts and
+	// "*.example.com" wildcards are supported; an empty list allows any public
+	// host (SSRF address checks still apply).
+	HTTPAllowedHosts []string `mapstructure:"http_allowed_hosts"`
 }
 
 type LoggingConfig struct {
@@ -194,6 +200,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("tools.http_max_request_body_bytes", int64(64<<10))
 	v.SetDefault("tools.http_max_response_bytes", int64(1<<20))
 	v.SetDefault("tools.http_max_redirects", 10)
+	v.SetDefault("tools.http_allowed_hosts", []string{})
 	v.SetDefault("logging.level", "info")
 	v.SetDefault("logging.format", "json")
 }
@@ -225,6 +232,9 @@ func applyEnv(cfg *Config) error {
 	}
 	if value, ok := os.LookupEnv("CORS_ALLOWED_ORIGINS"); ok {
 		cfg.CORS.AllowedOrigins = splitList(value)
+	}
+	if value, ok := os.LookupEnv("HTTP_ALLOWED_HOSTS"); ok {
+		cfg.Tools.HTTPAllowedHosts = splitList(value)
 	}
 
 	var err error
@@ -492,6 +502,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Tools.HTTPMaxRedirects <= 0 || c.Tools.HTTPMaxRedirects > maxHTTPRedirects {
 		return fmt.Errorf("tools http_max_redirects must be between 1 and %d", maxHTTPRedirects)
+	}
+	if _, err := egress.New(c.Tools.HTTPAllowedHosts); err != nil {
+		return fmt.Errorf("tools http_allowed_hosts: %w", err)
 	}
 	if c.History.MaxMessages < 0 {
 		return errors.New("history max_messages must not be negative")

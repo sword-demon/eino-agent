@@ -15,6 +15,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"eino-agent/internal/egress"
+
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/components/tool/utils"
 )
@@ -68,28 +70,35 @@ type httpDeps struct {
 }
 
 type httpFetcher struct {
-	limits  Limits
-	resolve func(context.Context, string) ([]net.IP, error)
-	dial    func(context.Context, string, string) (net.Conn, error)
-	client  *http.Client
+	limits    Limits
+	allowlist *egress.Allowlist
+	resolve   func(context.Context, string) ([]net.IP, error)
+	dial      func(context.Context, string, string) (net.Conn, error)
+	client    *http.Client
 }
 
 // NewHTTPTool builds the outbound HTTP tool. Every hop is confined to public
 // http/https addresses; the resolved IP is pinned for dialing to prevent DNS
-// rebinding.
-func NewHTTPTool(limits Limits) (tool.BaseTool, error) {
-	return newHTTPTool(limits, httpDeps{})
+// rebinding. When allowedHosts is non-empty, every hop and redirect must also
+// match the configured host allowlist.
+func NewHTTPTool(limits Limits, allowedHosts ...string) (tool.BaseTool, error) {
+	return newHTTPTool(limits, httpDeps{}, allowedHosts...)
 }
 
-func newHTTPTool(limits Limits, deps httpDeps) (tool.BaseTool, error) {
+func newHTTPTool(limits Limits, deps httpDeps, allowedHosts ...string) (tool.BaseTool, error) {
 	normalized, err := limits.normalized()
 	if err != nil {
 		return nil, err
 	}
+	allowlist, err := egress.New(allowedHosts)
+	if err != nil {
+		return nil, fmt.Errorf("build http allowlist: %w", err)
+	}
 	fetcher := &httpFetcher{
-		limits:  normalized,
-		resolve: deps.resolve,
-		dial:    deps.dial,
+		limits:    normalized,
+		allowlist: allowlist,
+		resolve:   deps.resolve,
+		dial:      deps.dial,
 	}
 	if fetcher.resolve == nil {
 		fetcher.resolve = defaultHTTPResolve
@@ -110,7 +119,7 @@ func newHTTPTool(limits Limits, deps httpDeps) (tool.BaseTool, error) {
 
 	invokable, err := utils.InferTool(
 		"http_request",
-		"发起 http/https 请求获取网页或 API 文本；拒绝本机、私有、链路本地和多播地址；响应最多 1MB，二进制只返回摘要。",
+		"发起 http/https 请求获取网页或 API 文本；拒绝本机、私有、链路本地和多播地址；配置了允许域名时只访问白名单；响应最多 1MB，二进制只返回摘要。",
 		fetcher.request,
 	)
 	if err != nil {
@@ -184,6 +193,22 @@ func validateHTTPURL(parsed *url.URL) error {
 	return nil
 }
 
+// validateURL applies both the address-level SSRF checks and the optional
+// outbound host allowlist. It is used for the initial URL and every redirect.
+func (f *httpFetcher) validateURL(parsed *url.URL) error {
+	if err := validateHTTPURL(parsed); err != nil {
+		return err
+	}
+	host := parsed.Hostname()
+	if !f.allowlist.Allows(host) {
+		return &httpToolError{
+			Code:    http.StatusForbidden,
+			Message: fmt.Sprintf("host %q is not allowed by the HTTP egress policy", host),
+		}
+	}
+	return nil
+}
+
 // isBlockedIP rejects loopback, private, link-local, unspecified, multicast,
 // and other special-use ranges, including IPv4-mapped IPv6 forms.
 func isBlockedIP(ip net.IP) bool {
@@ -232,6 +257,12 @@ func (f *httpFetcher) dialContext(ctx context.Context, network, address string) 
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, &httpToolError{Code: http.StatusBadGateway, Message: "invalid dial address: " + err.Error()}
+	}
+	if !f.allowlist.Allows(host) {
+		return nil, &httpToolError{
+			Code:    http.StatusForbidden,
+			Message: fmt.Sprintf("host %q is not allowed by the HTTP egress policy", host),
+		}
 	}
 
 	var ips []net.IP
@@ -293,7 +324,7 @@ func (f *httpFetcher) checkRedirect(req *http.Request, via []*http.Request) erro
 			Message: fmt.Sprintf("stopped after %d redirects", f.limits.HTTPMaxRedirects),
 		}
 	}
-	if err := validateHTTPURL(req.URL); err != nil {
+	if err := f.validateURL(req.URL); err != nil {
 		return err
 	}
 	if len(via) == 0 {
@@ -388,6 +419,9 @@ func (f *httpFetcher) request(ctx context.Context, args httpArgs) (httpResult, e
 	if err != nil {
 		// Do not echo the raw URL: it may carry credentials in userinfo.
 		return httpResult{Method: method, Error: Redact(err.Error()), Code: httpErrorCode(err)}, nil
+	}
+	if err := f.validateURL(parsed); err != nil {
+		return httpResult{Method: method, URL: Redact(parsed.String()), Error: Redact(err.Error()), Code: httpErrorCode(err)}, nil
 	}
 	if int64(len(args.Body)) > f.limits.HTTPMaxRequestBodyBytes {
 		return httpResult{

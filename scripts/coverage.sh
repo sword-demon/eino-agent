@@ -16,6 +16,7 @@ import sys
 CORE = {
     "eino-agent/internal/agent",
     "eino-agent/internal/conversation",
+    "eino-agent/internal/egress",
     "eino-agent/internal/store",
     "eino-agent/internal/tool",
     "eino-agent/internal/httpx",

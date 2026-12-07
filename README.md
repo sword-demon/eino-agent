@@ -14,7 +14,7 @@ conversation.Service ──► compose（主 Agent）
         │
         ├── project_scan / project_search / read_files   （工作区只读）
         ├── terminal_exec                                （命令边界 + OS 沙箱 + 危险命令审批）
-        └── http_request                                 （SSRF 防护）
+        └── http_request                                 （SSRF 防护 + 域名白名单）
 ```
 
 - 主 Agent 通过 AgentTool 调用 `repo_analyzer` 和 `project_qa`，子 Agent 只拿到只读工作区工具。
@@ -70,6 +70,7 @@ curl -s http://127.0.0.1:8088/api/version
 | `CORS_ALLOWED_ORIGINS` | 空 | 允许的浏览器源，逗号分隔；空表示不启用 CORS |
 | `CORS_ALLOW_CREDENTIALS` | `false` | 是否允许跨域请求携带凭据 |
 | `CORS_MAX_AGE` | `12h` | 预检结果缓存时长 |
+| `HTTP_ALLOWED_HOSTS` | 空 | `http_request` 出站域名白名单，逗号分隔；空表示允许任意公网域名 |
 | `SQLITE_PATH` | `./data/agent.db` | 数据库文件 |
 | `WORKSPACE_ROOT` | `./workspace` | 工具可访问的根目录；不存在时服务启动会自动创建 |
 | `HISTORY_MAX_MESSAGES` | `20` | 每轮带给模型的历史消息数 |
@@ -78,7 +79,7 @@ curl -s http://127.0.0.1:8088/api/version
 | `AGENT_PROJECT_QA_MAX_ITERATIONS` | `10` | project_qa 的迭代上限 |
 | `LOG_LEVEL` / `LOG_FORMAT` | `info` / `json` | 日志 |
 
-工具限制只能在 `config.yaml` 的 `tools` 块里调整（无环境变量）。每个限额都有硬上限，配置只能调低、不能突破：
+工具限制只能在 `config.yaml` 的 `tools` 块里调整（`http_allowed_hosts` 也可用 `HTTP_ALLOWED_HOSTS` 环境变量，逗号分隔）。每个限额都有硬上限，配置只能调低、不能突破：
 
 | YAML 键 | 默认值 | 硬上限 | 说明 |
 | --- | --- | --- | --- |
@@ -95,6 +96,7 @@ curl -s http://127.0.0.1:8088/api/version
 | `http_max_request_body_bytes` | `65536` | `1048576` | 请求体上限 |
 | `http_max_response_bytes` | `1048576` | `8388608` | 响应体上限 |
 | `http_max_redirects` | `10` | `30` | 跟随重定向次数 |
+| `http_allowed_hosts` | 空 | — | 出站域名白名单；支持精确域名和 `*.example.com` 子域通配 |
 
 Agent 迭代达到上限减一时，下一轮不再暴露工具并追加一条系统消息要求直接回答；硬上限为配置值加一。恢复运行会重新开始计数（见「已知限制」）。
 
@@ -107,6 +109,17 @@ Agent 迭代达到上限减一时，下一轮不再暴露工具并追加一条�
 3. **OS 沙箱**：macOS 使用 `sandbox-exec`，只允许写工作区、临时目录和常见构建缓存，拒绝读取 SSH/AWS/GnuPG/钥匙串等敏感目录，并禁止网络；Linux 使用 `bwrap` 只读挂载系统目录、绑定工作区，用 tmpfs 隔离 `/tmp`，并隔离网络命名空间。两者都在运行时探测，不可用时回退到前两层（仅词法边界，不是完整隔离）。
 
 临时目录（`TMPDIR`、`/tmp`）按设计可写；如果工作区本身位于临时目录下，其同级的其他临时路径也会被视为可写。
+
+## HTTP 出站策略
+
+`http_request` 在地址层面始终拒绝本机、私有、链路本地、多播和其他特殊用途地址，并固定 DNS 解析结果以防重绑定。另可在 `tools.http_allowed_hosts`（或 `HTTP_ALLOWED_HOSTS`）配置出站域名白名单：
+
+- 精确域名：`api.github.com`；通配子域：`*.githubusercontent.com`（匹配子域，不匹配裸域）。
+- 大小写不敏感，忽略末尾的点；条目不能包含协议、路径、端口或凭据。
+- 初始请求和每一次重定向都会检查白名单；白名单为空时允许任意公网域名。
+- 命中白名单后仍会做地址检查，因此 `localhost`、内网 IP 和解析到内网域名的请求依旧会被拒绝。
+
+白名单是进程内的静态配置，修改后需要重启服务。
 
 ## HTTP API
 
@@ -261,6 +274,7 @@ go vet ./...
 
 - 命令风险识别是启发式的，可能漏判；命令边界是词法分析，不能替代 OS 沙箱。macOS 依赖系统自带的 `sandbox-exec`（已标记 deprecated，但当前仍可用），Linux 需要安装 `bwrap`；两者不可用时只保留词法边界。工作区限制、超时、输出上限和子进程环境隔离用于降低影响。
 - 命令边界不检查脚本、Makefile、npm scripts 等间接执行的代码；这些依赖 OS 沙箱兜底。沙箱不可用时应避免执行不可信代码。
+- `http_allowed_hosts` 为空时允许任意公网域名；白名单只限制主机，不限制端口、路径、方法或请求体。生产环境应配置严格白名单，否则被提示注入的 Agent 仍可向任意公网主机发送数据。
 - 服务异常退出可能留下孤儿检查点；P1 没有定时清理任务。
 - P1 无鉴权、无多用户：所有请求固定使用 `demo-user`。
 - 恢复运行后 ForceAnswer 的轮次计数重新开始；ADK 检查点里的迭代预算不再作为硬上限，上限由中间件按本轮执行。这接受了一轮额外模型调用的简化。
@@ -283,6 +297,7 @@ cmd/server/           进程入口：配置、依赖装配、优雅退出
 internal/agent/       ADK 装配、提示词、审批中间件、ForceAnswer
 internal/conversation/ 会话编排、事件映射、历史与画像
 internal/httpx/       Gin 路由、SSE、会话接口、中间件
+internal/egress/      HTTP 出站域名白名单
 internal/store/       SQLite 持久化（会话、消息、审批、检查点）
 internal/tool/        工作区、终端、HTTP 工具与安全限制
 scripts/              e2e.sh（真实 Key）、coverage.sh（覆盖率门槛）
