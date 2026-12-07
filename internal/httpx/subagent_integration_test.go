@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 	"github.com/gin-gonic/gin"
 
@@ -180,7 +181,7 @@ func TestSubAgentChatReturnsReportDirectly(t *testing.T) {
 	}
 }
 
-func newSubAgentRouter(t *testing.T, chatModel *scriptedModel, root string) (http.Handler, *store.Store) {
+func newSubAgentRouter(t *testing.T, chatModel model.BaseModel[*schema.Message], root string) (http.Handler, *store.Store) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 

@@ -371,6 +371,80 @@ tools:
 	}
 }
 
+func TestLoadAgentIterationLimitsFromYAML(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	workspace := filepath.Join(dir, "workspace")
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatalf("create workspace: %v", err)
+	}
+	t.Setenv("CONFIG_PATH", writeConfig(t, dir, fmt.Sprintf(`
+deepseek:
+  model: deepseek-flash
+workspace:
+  root: %s
+sqlite:
+  path: %s
+agent:
+  max_iterations: 9
+  repo_analyzer_max_iterations: 7
+  project_qa_max_iterations: 5
+`, workspace, filepath.Join(dir, "data", "agent.db"))))
+	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.Agent.MaxIterations != 9 {
+		t.Fatalf("max iterations = %d, want 9", cfg.Agent.MaxIterations)
+	}
+	if cfg.Agent.RepoAnalyzerMaxIterations != 7 {
+		t.Fatalf("repo analyzer max iterations = %d, want 7", cfg.Agent.RepoAnalyzerMaxIterations)
+	}
+	if cfg.Agent.ProjectQAMaxIterations != 5 {
+		t.Fatalf("project qa max iterations = %d, want 5", cfg.Agent.ProjectQAMaxIterations)
+	}
+}
+
+func TestLoadRejectsNonPositiveAgentLimits(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"max iterations", "  max_iterations: 0", "agent max_iterations must be positive"},
+		{"repo analyzer iterations", "  repo_analyzer_max_iterations: 0", "agent repo_analyzer_max_iterations must be positive"},
+		{"project qa iterations", "  project_qa_max_iterations: -1", "agent project_qa_max_iterations must be positive"},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+			workspace := filepath.Join(dir, "workspace")
+			if err := os.MkdirAll(workspace, 0o755); err != nil {
+				t.Fatalf("create workspace: %v", err)
+			}
+			t.Setenv("CONFIG_PATH", writeConfig(t, dir, fmt.Sprintf(`
+deepseek:
+  model: deepseek-flash
+workspace:
+  root: %s
+sqlite:
+  path: %s
+agent:
+%s
+`, workspace, filepath.Join(dir, "data", "agent.db"), tt.yaml)))
+			t.Setenv("DEEPSEEK_API_KEY", "test-key")
+
+			_, err := config.Load()
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("expected %q, got %v", tt.want, err)
+			}
+		})
+	}
+}
+
 func TestParseLogLevel(t *testing.T) {
 	valid := map[string]slog.Level{
 		"debug":   slog.LevelDebug,

@@ -95,7 +95,8 @@ func NewWithSubAgentsAndOptions(ctx context.Context, chatModel model.BaseModel[*
 			Description:   sub.Description,
 			Instruction:   childInstruction,
 			Model:         chatModel,
-			MaxIterations: sub.MaxIterations,
+			MaxIterations: sub.MaxIterations + 1,
+			Handlers:      []adk.ChatModelAgentMiddleware{newForceAnswerMiddleware(sub.MaxIterations)},
 		}
 		if len(sub.Tools) > 0 {
 			childConfig.ToolsConfig = adk.ToolsConfig{
@@ -126,7 +127,8 @@ func NewWithSubAgentsAndOptions(ctx context.Context, chatModel model.BaseModel[*
 		Description:   "代码学习与项目分析助手",
 		Instruction:   instruction,
 		Model:         chatModel,
-		MaxIterations: maxIterations,
+		MaxIterations: maxIterations + 1,
+		Handlers:      []adk.ChatModelAgentMiddleware{newForceAnswerMiddleware(maxIterations)},
 	}
 	if len(allTools) > 0 {
 		toolsConfig := compose.ToolsNodeConfig{Tools: allTools, ExecuteSequentially: true}
