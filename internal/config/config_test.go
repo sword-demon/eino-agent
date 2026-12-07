@@ -64,6 +64,12 @@ sqlite:
 	t.Setenv("SERVER_MAX_BODY_BYTES", "2048")
 	t.Setenv("SERVER_SSE_HEARTBEAT", "20s")
 	t.Setenv("SQLITE_BUSY_TIMEOUT", "2s")
+	t.Setenv("RATE_LIMIT_ENABLED", "false")
+	t.Setenv("RATE_LIMIT_RPS", "5.5")
+	t.Setenv("RATE_LIMIT_BURST", "7")
+	t.Setenv("CORS_ALLOWED_ORIGINS", "http://localhost:5173, https://example.com")
+	t.Setenv("CORS_ALLOW_CREDENTIALS", "true")
+	t.Setenv("CORS_MAX_AGE", "1h")
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -101,6 +107,26 @@ sqlite:
 	}
 	if cfg.SQLite.BusyTimeout != 2*time.Second {
 		t.Fatalf("sqlite busy timeout = %v, want 2s", cfg.SQLite.BusyTimeout)
+	}
+	if cfg.RateLimit.Enabled {
+		t.Fatal("rate limit enabled = true, want false")
+	}
+	if cfg.RateLimit.RPS != 5.5 {
+		t.Fatalf("rate limit rps = %v, want 5.5", cfg.RateLimit.RPS)
+	}
+	if cfg.RateLimit.Burst != 7 {
+		t.Fatalf("rate limit burst = %d, want 7", cfg.RateLimit.Burst)
+	}
+	if len(cfg.CORS.AllowedOrigins) != 2 ||
+		cfg.CORS.AllowedOrigins[0] != "http://localhost:5173" ||
+		cfg.CORS.AllowedOrigins[1] != "https://example.com" {
+		t.Fatalf("cors origins = %#v", cfg.CORS.AllowedOrigins)
+	}
+	if !cfg.CORS.AllowCredentials {
+		t.Fatal("cors allow credentials = false, want true")
+	}
+	if cfg.CORS.MaxAge != time.Hour {
+		t.Fatalf("cors max age = %v, want 1h", cfg.CORS.MaxAge)
 	}
 	if cfg.DeepSeek.Timeout != 60*time.Second {
 		t.Fatalf("model timeout = %v, want 60s", cfg.DeepSeek.Timeout)
@@ -262,6 +288,21 @@ func TestLoadUsesDefaultsWhenDefaultConfigFileIsMissing(t *testing.T) {
 	}
 	if cfg.Server.SSEHeartbeat != 15*time.Second {
 		t.Fatalf("sse heartbeat = %v, want default 15s", cfg.Server.SSEHeartbeat)
+	}
+	if !cfg.RateLimit.Enabled {
+		t.Fatal("rate limit enabled = false, want default true")
+	}
+	if cfg.RateLimit.RPS != 20 {
+		t.Fatalf("rate limit rps = %v, want default 20", cfg.RateLimit.RPS)
+	}
+	if cfg.RateLimit.Burst != 40 {
+		t.Fatalf("rate limit burst = %d, want default 40", cfg.RateLimit.Burst)
+	}
+	if len(cfg.CORS.AllowedOrigins) != 0 {
+		t.Fatalf("cors origins = %#v, want empty", cfg.CORS.AllowedOrigins)
+	}
+	if cfg.CORS.MaxAge != 12*time.Hour {
+		t.Fatalf("cors max age = %v, want default 12h", cfg.CORS.MaxAge)
 	}
 }
 
@@ -560,5 +601,88 @@ tools:
 	_, err := config.Load()
 	if err == nil || !strings.Contains(err.Error(), "http_timeout_seconds") {
 		t.Fatalf("expected http_timeout_seconds error, got %v", err)
+	}
+}
+
+func TestLoadRejectsInvalidRateLimit(t *testing.T) {
+	cases := []struct {
+		name  string
+		env   string
+		value string
+		want  string
+	}{
+		{name: "zero rps", env: "RATE_LIMIT_RPS", value: "0", want: "rate_limit rps"},
+		{name: "zero burst", env: "RATE_LIMIT_BURST", value: "0", want: "rate_limit burst"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+			t.Setenv("CONFIG_PATH", writeValidConfig(t, dir))
+			t.Setenv("DEEPSEEK_API_KEY", "test-key")
+			t.Setenv("RATE_LIMIT_ENABLED", "true")
+			t.Setenv(tc.env, tc.value)
+
+			_, err := config.Load()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected %q error, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsInvalidCORSOrigins(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{
+			name: "path in origin",
+			env:  map[string]string{"CORS_ALLOWED_ORIGINS": "http://localhost:5173/app"},
+			want: "must not include a path",
+		},
+		{
+			name: "non http scheme",
+			env:  map[string]string{"CORS_ALLOWED_ORIGINS": "ftp://example.com"},
+			want: "must use http or https",
+		},
+		{
+			name: "wildcard with credentials",
+			env: map[string]string{
+				"CORS_ALLOWED_ORIGINS":   "*",
+				"CORS_ALLOW_CREDENTIALS": "true",
+			},
+			want: "wildcard",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+			t.Setenv("CONFIG_PATH", writeValidConfig(t, dir))
+			t.Setenv("DEEPSEEK_API_KEY", "test-key")
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+
+			_, err := config.Load()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected %q error, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsInvalidRateLimitBool(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("CONFIG_PATH", writeValidConfig(t, dir))
+	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+	t.Setenv("RATE_LIMIT_ENABLED", "sometimes")
+
+	_, err := config.Load()
+	if err == nil || !strings.Contains(err.Error(), "RATE_LIMIT_ENABLED") {
+		t.Fatalf("expected RATE_LIMIT_ENABLED error, got %v", err)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -30,6 +31,8 @@ const (
 // environment variables (usually loaded from .env); YAML holds the rest.
 type Config struct {
 	Server    ServerConfig    `mapstructure:"server"`
+	RateLimit RateLimitConfig `mapstructure:"rate_limit"`
+	CORS      CORSConfig      `mapstructure:"cors"`
 	SQLite    SQLiteConfig    `mapstructure:"sqlite"`
 	DeepSeek  DeepSeekConfig  `mapstructure:"deepseek"`
 	Workspace WorkspaceConfig `mapstructure:"workspace"`
@@ -37,6 +40,21 @@ type Config struct {
 	Agent     AgentConfig     `mapstructure:"agent"`
 	Tools     ToolsConfig     `mapstructure:"tools"`
 	Logging   LoggingConfig   `mapstructure:"logging"`
+}
+
+// RateLimitConfig configures the per-client token bucket in front of the API.
+type RateLimitConfig struct {
+	Enabled bool    `mapstructure:"enabled"`
+	RPS     float64 `mapstructure:"rps"`
+	Burst   int     `mapstructure:"burst"`
+}
+
+// CORSConfig lists the browser origins allowed to call the API. An empty list
+// disables CORS headers entirely.
+type CORSConfig struct {
+	AllowedOrigins   []string      `mapstructure:"allowed_origins"`
+	AllowCredentials bool          `mapstructure:"allow_credentials"`
+	MaxAge           time.Duration `mapstructure:"max_age"`
 }
 
 type ServerConfig struct {
@@ -146,6 +164,12 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("server.idle_timeout", 60*time.Second)
 	v.SetDefault("server.max_body_bytes", int64(1<<20))
 	v.SetDefault("server.sse_heartbeat", 15*time.Second)
+	v.SetDefault("rate_limit.enabled", true)
+	v.SetDefault("rate_limit.rps", 20.0)
+	v.SetDefault("rate_limit.burst", 40)
+	v.SetDefault("cors.allowed_origins", []string{})
+	v.SetDefault("cors.allow_credentials", false)
+	v.SetDefault("cors.max_age", 12*time.Hour)
 	v.SetDefault("sqlite.path", "./data/agent.db")
 	v.SetDefault("sqlite.busy_timeout", 5*time.Second)
 	v.SetDefault("deepseek.base_url", "https://api.deepseek.com/v1")
@@ -199,8 +223,26 @@ func applyEnv(cfg *Config) error {
 	if value, ok := os.LookupEnv("LOG_FORMAT"); ok {
 		cfg.Logging.Format = value
 	}
+	if value, ok := os.LookupEnv("CORS_ALLOWED_ORIGINS"); ok {
+		cfg.CORS.AllowedOrigins = splitList(value)
+	}
 
 	var err error
+	if cfg.RateLimit.Enabled, err = envBool("RATE_LIMIT_ENABLED", cfg.RateLimit.Enabled); err != nil {
+		return err
+	}
+	if cfg.RateLimit.RPS, err = envFloat("RATE_LIMIT_RPS", cfg.RateLimit.RPS); err != nil {
+		return err
+	}
+	if cfg.RateLimit.Burst, err = envInt("RATE_LIMIT_BURST", cfg.RateLimit.Burst); err != nil {
+		return err
+	}
+	if cfg.CORS.AllowCredentials, err = envBool("CORS_ALLOW_CREDENTIALS", cfg.CORS.AllowCredentials); err != nil {
+		return err
+	}
+	if cfg.CORS.MaxAge, err = envDuration("CORS_MAX_AGE", cfg.CORS.MaxAge); err != nil {
+		return err
+	}
 	if cfg.DeepSeek.Timeout, err = envDuration("DEEPSEEK_TIMEOUT", cfg.DeepSeek.Timeout); err != nil {
 		return err
 	}
@@ -279,6 +321,41 @@ func envInt64(key string, fallback int64) (int64, error) {
 	return value, nil
 }
 
+func envFloat(key string, fallback float64) (float64, error) {
+	raw, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return fallback, nil
+	}
+	value, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", key, err)
+	}
+	return value, nil
+}
+
+func envBool(key string, fallback bool) (bool, error) {
+	raw, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return fallback, nil
+	}
+	value, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", key, err)
+	}
+	return value, nil
+}
+
+func splitList(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
 // Validate rejects unsafe or unusable configuration at startup.
 func (c *Config) Validate() error {
 	if strings.TrimSpace(c.DeepSeek.APIKey) == "" {
@@ -316,6 +393,31 @@ func (c *Config) Validate() error {
 	}
 	if c.Server.SSEHeartbeat <= 0 {
 		return errors.New("server sse heartbeat must be positive")
+	}
+	if c.RateLimit.Enabled {
+		if c.RateLimit.RPS <= 0 {
+			return errors.New("rate_limit rps must be positive when rate limiting is enabled")
+		}
+		if c.RateLimit.Burst <= 0 {
+			return errors.New("rate_limit burst must be positive when rate limiting is enabled")
+		}
+	}
+	if c.CORS.MaxAge < 0 {
+		return errors.New("cors max_age must not be negative")
+	}
+	wildcardOrigin := false
+	for _, origin := range c.CORS.AllowedOrigins {
+		origin = strings.TrimSpace(origin)
+		if origin == "*" {
+			wildcardOrigin = true
+			continue
+		}
+		if err := validateCORSOrigin(origin); err != nil {
+			return err
+		}
+	}
+	if wildcardOrigin && c.CORS.AllowCredentials {
+		return errors.New("cors allow_credentials cannot be combined with a wildcard origin")
 	}
 	if strings.TrimSpace(c.SQLite.Path) == "" {
 		return errors.New("sqlite path is required")
@@ -401,6 +503,30 @@ func (c *Config) Validate() error {
 	case "text", "json":
 	default:
 		return fmt.Errorf("logging format %q must be text or json", c.Logging.Format)
+	}
+	return nil
+}
+
+// validateCORSOrigin accepts an exact http(s) origin, the literal "null" for
+// sandboxed documents, or an empty string (ignored). Wildcards and credentials
+// are handled by the caller.
+func validateCORSOrigin(origin string) error {
+	if origin == "" || origin == "null" {
+		return nil
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil {
+		return fmt.Errorf("cors origin %q: %w", origin, err)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return fmt.Errorf("cors origin %q must use http or https", origin)
+	}
+	if parsed.Host == "" {
+		return fmt.Errorf("cors origin %q must include a host", origin)
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" ||
+		(parsed.Path != "" && parsed.Path != "/") {
+		return fmt.Errorf("cors origin %q must not include a path, query, fragment, or credentials", origin)
 	}
 	return nil
 }

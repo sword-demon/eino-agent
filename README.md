@@ -52,7 +52,7 @@ curl -s http://127.0.0.1:8088/api/version
 
 ## 配置
 
-- `config.yaml`：端口、SQLite、工作区、历史条数、Agent 迭代上限、工具限制、日志。
+- `config.yaml`：端口、限流、CORS、SQLite、工作区、历史条数、Agent 迭代上限、工具限制、日志。
 - `.env`：`DEEPSEEK_API_KEY` 必填；其余环境变量覆盖 YAML 的同名项。
 - `CONFIG_PATH` 可指定其他 YAML 文件。
 
@@ -64,6 +64,12 @@ curl -s http://127.0.0.1:8088/api/version
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容地址 |
 | `DEEPSEEK_MODEL` | `deepseek-flash` | 模型名 |
 | `SERVER_ADDR` | `127.0.0.1:8088` | 监听地址 |
+| `RATE_LIMIT_ENABLED` | `true` | 是否启用按客户端 IP 的令牌桶限流 |
+| `RATE_LIMIT_RPS` | `20` | 每个客户端每秒补充的令牌数 |
+| `RATE_LIMIT_BURST` | `40` | 每个客户端的突发容量 |
+| `CORS_ALLOWED_ORIGINS` | 空 | 允许的浏览器源，逗号分隔；空表示不启用 CORS |
+| `CORS_ALLOW_CREDENTIALS` | `false` | 是否允许跨域请求携带凭据 |
+| `CORS_MAX_AGE` | `12h` | 预检结果缓存时长 |
 | `SQLITE_PATH` | `./data/agent.db` | 数据库文件 |
 | `WORKSPACE_ROOT` | `./workspace` | 工具可访问的根目录；不存在时服务启动会自动创建 |
 | `HISTORY_MAX_MESSAGES` | `20` | 每轮带给模型的历史消息数 |
@@ -100,7 +106,9 @@ Agent 迭代达到上限减一时，下一轮不再暴露工具并追加一条�
 {"code":0,"message":"ok","data":{},"trace_id":"..."}
 ```
 
-错误码：`0` 成功、`400` 请求非法、`401` 未认证、`403` 越权、`429` 限流（保留）、`500` 内部错误、`10000` 未知错误（保留，用于无法归类到上述错误码的失败）。
+错误码：`0` 成功、`400` 请求非法、`401` 未认证、`403` 越权、`429` 限流、`500` 内部错误、`10000` 未知错误（保留，用于无法归类到上述错误码的失败）。
+
+限流按客户端 IP（TCP 对端地址，不信任 `X-Forwarded-For`）使用令牌桶，默认每秒补充 20 个令牌、突发 40；超限时 HTTP 仍为 200，响应 `code=429` 并带 `Retry-After` 头，`/healthz` 与 `OPTIONS` 预检不计数。CORS 默认关闭；只有 `cors.allowed_origins` 中的源会收到 CORS 响应头，预检请求返回 204。令牌桶是单实例内存态，重启归零；多副本共享配额需要外部存储（如 Redis），P1 未引入。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -244,12 +252,13 @@ go vet ./...
 - P1 无鉴权、无多用户：所有请求固定使用 `demo-user`。
 - 恢复运行后 ForceAnswer 的轮次计数重新开始；ADK 检查点里的迭代预算不再作为硬上限，上限由中间件按本轮执行。这接受了一轮额外模型调用的简化。
 - 仅支持 macOS/Linux 和 `/bin/sh` 风格的终端命令，不支持 Windows/PowerShell。
-- 无请求级限流、CORS、模型自动重试/故障转移。
+- 限流是单实例内存态：重启后令牌桶归零，多副本之间不共享配额；跨副本限流需引入 Redis 等外部中间件（届时用 docker-compose 编排）。
+- 无模型自动重试/故障转移。
 - 真实 E2E 依赖账号可用的模型；模型名或账号不可用时需调整 `.env`。
 
 ## P1 不包含
 
-React 前端与 Markdown/Mermaid 渲染、审批弹窗；RAG（Milvus、embedding、BM25/RRF）；MCP 客户端；Skills；数据库报表子 Agent；配额与成本记录；OTel/Trace；JWT 与多用户鉴权；etcd 热更新；容器化与 CI/CD；Windows 支持；请求限流与模型重试。
+React 前端与 Markdown/Mermaid 渲染、审批弹窗；RAG（Milvus、embedding、BM25/RRF）；MCP 客户端；Skills；数据库报表子 Agent；配额与成本记录；OTel/Trace；JWT 与多用户鉴权；etcd 热更新；容器化与 CI/CD；Windows 支持；模型自动重试与故障转移。
 
 ## 目录
 

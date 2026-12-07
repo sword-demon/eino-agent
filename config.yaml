@@ -8,6 +8,16 @@ server:
   max_body_bytes: 1048576
   sse_heartbeat: 15s
 
+rate_limit:
+  enabled: true
+  rps: 20
+  burst: 40
+
+cors:
+  allowed_origins: []
+  allow_credentials: false
+  max_age: 12h
+
 sqlite:
   path: "./data/agent.db"
   busy_timeout: 5s

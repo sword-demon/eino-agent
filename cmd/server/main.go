@@ -147,6 +147,16 @@ func run() error {
 		},
 		MaxBodyBytes: cfg.Server.MaxBodyBytes,
 		SSEHeartbeat: cfg.Server.SSEHeartbeat,
+		RateLimit: httpx.RateLimitOptions{
+			Enabled: cfg.RateLimit.Enabled,
+			RPS:     cfg.RateLimit.RPS,
+			Burst:   cfg.RateLimit.Burst,
+		},
+		CORS: httpx.CORSOptions{
+			AllowedOrigins:   cfg.CORS.AllowedOrigins,
+			AllowCredentials: cfg.CORS.AllowCredentials,
+			MaxAge:           cfg.CORS.MaxAge,
+		},
 	})
 
 	server := &http.Server{

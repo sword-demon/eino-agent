@@ -47,6 +47,8 @@ type Deps struct {
 	Build        dto.BuildInfo
 	MaxBodyBytes int64
 	SSEHeartbeat time.Duration
+	RateLimit    RateLimitOptions
+	CORS         CORSOptions
 }
 
 type handler struct {
@@ -76,6 +78,12 @@ func NewRouter(deps Deps) http.Handler {
 
 	router := gin.New()
 	router.Use(requestIDMiddleware(), recoveryMiddleware(logger), accessLogMiddleware(logger))
+	if len(deps.CORS.AllowedOrigins) > 0 {
+		router.Use(corsMiddleware(deps.CORS))
+	}
+	if deps.RateLimit.Enabled {
+		router.Use(rateLimitMiddleware(deps.RateLimit))
+	}
 
 	workspaceRoot := strings.TrimSpace(deps.WorkspaceRoot)
 	workspace := deps.Workspace
