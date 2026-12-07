@@ -16,3 +16,12 @@
 - [x] 二进制响应（非文本 Content-Type）只返回摘要，不把原始字节放进上下文。
 - [x] 单元测试覆盖 URL 与地址分类；集成测试用注入的 resolver/dialer 验证允许路径与拒绝路径，不访问真实网络。
 - [x] 工具结果脱敏、截断；`tool_result` 事件包含状态码与耗时。
+
+## Answer
+
+实现并验证完成：
+
+- `f476863 feat: add SSRF-guarded HTTP tool` 新增 `internal/tool/http.go`：仅允许 http/https，拒绝用户信息、回环/私有/链路本地/未指定/多播地址，DNS 解析后固定 IP，重定向重新校验，禁用环境代理；请求体 64KB、响应 1MB、默认 15 秒且上限 60 秒，二进制响应只返回摘要。
+- `3a7117a fix: harden HTTP redirects and credential redaction` 加固跨域重定向头处理、HTTPS 降级拒绝与凭据脱敏。
+- URL/地址分类与允许/拒绝路径由 `internal/tool/http_test.go`、`internal/tool/redact_test.go` 覆盖，使用注入的 resolver/dialer，不访问真实网络。
+- 验证（2026-12-08）：`go test ./...` 235 个测试通过；`go vet ./...` 通过。

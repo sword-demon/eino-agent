@@ -1,6 +1,6 @@
 # P1 核心闭环：代码学习 Agent
 
-Status: ready-for-agent
+Status: resolved
 
 ## Problem Statement
 
