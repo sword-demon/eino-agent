@@ -32,6 +32,7 @@ type Limits struct {
 	ReadMaxFiles           int
 	ReadMaxRunes           int
 	TerminalTimeoutSeconds int
+	HTTPTimeoutSeconds     int
 }
 
 // DefaultLimits returns the documented P1 defaults.
@@ -45,6 +46,7 @@ func DefaultLimits() Limits {
 		ReadMaxFiles:           10,
 		ReadMaxRunes:           5000,
 		TerminalTimeoutSeconds: defaultTerminalTimeoutSeconds,
+		HTTPTimeoutSeconds:     defaultHTTPTimeoutSeconds,
 	}
 }
 
@@ -74,6 +76,9 @@ func (l Limits) normalized() (Limits, error) {
 	if l.TerminalTimeoutSeconds == 0 {
 		l.TerminalTimeoutSeconds = defaults.TerminalTimeoutSeconds
 	}
+	if l.HTTPTimeoutSeconds == 0 {
+		l.HTTPTimeoutSeconds = defaults.HTTPTimeoutSeconds
+	}
 
 	switch {
 	case l.ScanMaxDepth < 0 || l.ScanMaxDepth > maxScanDepth:
@@ -92,6 +97,8 @@ func (l Limits) normalized() (Limits, error) {
 		return Limits{}, fmt.Errorf("read max chars must be between 1 and %d", maxReadRunes)
 	case l.TerminalTimeoutSeconds < 0 || l.TerminalTimeoutSeconds > maxTerminalTimeoutSeconds:
 		return Limits{}, fmt.Errorf("terminal timeout must be between 1 and %d seconds", maxTerminalTimeoutSeconds)
+	case l.HTTPTimeoutSeconds < 0 || l.HTTPTimeoutSeconds > maxHTTPTimeoutSeconds:
+		return Limits{}, fmt.Errorf("http timeout must be between 1 and %d seconds", maxHTTPTimeoutSeconds)
 	}
 	return l, nil
 }

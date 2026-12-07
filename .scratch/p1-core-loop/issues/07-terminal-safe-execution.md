@@ -6,7 +6,7 @@
 
 **Blocked by:** 04（工作区只读工具）
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] `terminal_exec` 执行 `pwd`/`ls` 返回 `exit_code=0`、合并后的 stdout/stderr 内容、`duration_ms`；工作目录为工作区内指定目录。
 - [ ] 命令超过配置超时被杀掉并返回超时错误；默认 10 秒、最大 60 秒，配置不能突破上限。

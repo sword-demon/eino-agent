@@ -17,8 +17,8 @@ var redactions = []struct {
 		"${1}[REDACTED]",
 	},
 	{
-		regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|token|password|passwd|pwd)\b(\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s"',;]{4,})`),
-		"${1}${2}[REDACTED]",
+		regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|token|password|passwd|pwd)\b("?)(\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s"',;]{4,})`),
+		"${1}${2}${3}[REDACTED]",
 	},
 	{
 		regexp.MustCompile(`\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}\b`),

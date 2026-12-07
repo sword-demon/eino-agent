@@ -80,6 +80,7 @@ func run() error {
 		ReadMaxFiles:           cfg.Tools.ReadMaxFiles,
 		ReadMaxRunes:           cfg.Tools.ReadMaxChars,
 		TerminalTimeoutSeconds: cfg.Tools.TerminalTimeoutSeconds,
+		HTTPTimeoutSeconds:     cfg.Tools.HTTPTimeoutSeconds,
 	}
 	workspaceTools, err := tool.NewWorkspaceTools(cfg.Workspace.Root, toolLimits)
 	if err != nil {
@@ -89,9 +90,13 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("build terminal tool: %w", err)
 	}
-	mainTools := make([]einoTool.BaseTool, 0, len(workspaceTools)+1)
+	httpTool, err := tool.NewHTTPTool(toolLimits)
+	if err != nil {
+		return fmt.Errorf("build http tool: %w", err)
+	}
+	mainTools := make([]einoTool.BaseTool, 0, len(workspaceTools)+2)
 	mainTools = append(mainTools, workspaceTools...)
-	mainTools = append(mainTools, terminalTool)
+	mainTools = append(mainTools, terminalTool, httpTool)
 
 	mainAgent, err := agent.NewWithSubAgentsAndOptions(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations, mainTools, agent.Options{
 		CheckPointStore: st.Checkpoints(),

@@ -6,7 +6,7 @@
 
 **Blocked by:** 04（工作区只读工具）
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] 用户说「分析这个仓库」时，主 Agent 选择 `repo_analyzer`，不自己逐个调用只读工具（fake 模型断言路由）。
 - [ ] 报告包含八个固定章节：项目概览、技术栈、目录结构、核心模块、关键流程、数据模型、Mermaid 架构图、上手建议。

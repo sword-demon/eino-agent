@@ -6,7 +6,7 @@
 
 **Blocked by:** 02（SSE 流式与回放事件）
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] `project_scan` 返回树状文本和统计；默认深度 8、最多 350 条，超限标记 `truncated`；跳过 `.git`、`node_modules`、`vendor`、`data`、`dist`、`build`、`target`。
 - [ ] `project_search` 大小写不敏感、不解释正则；默认最多 80 条、单行 260 字符；跳过超过 512KB 的文件；输出 `路径:行号: 内容`；结果脱敏。

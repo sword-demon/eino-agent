@@ -6,7 +6,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] `go run ./cmd/server` 在配置合法时启动；`GET /healthz` 返回 200；`GET /api/version` 返回版本与构建信息。
 - [ ] 缺少 `DEEPSEEK_API_KEY`、模型名为空、工作区非法或数据库路径不可写时，启动立即失败并指出具体配置项。

@@ -6,7 +6,7 @@
 
 **Blocked by:** 01（单轮对话走通）
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] `POST /api/chat/stream` 返回 `text/event-stream`，响应头含 `no-cache`、`keep-alive`、`X-Accel-Buffering: no`；每个事件同时写 `event:` 行和带 `type` 字段的 JSON data。
 - [ ] 成功对话事件顺序为 `ready` → `session` → 至少一个 `delta` → `done`；每个事件写完立即 flush。

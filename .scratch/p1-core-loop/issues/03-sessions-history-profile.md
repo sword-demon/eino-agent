@@ -6,7 +6,7 @@
 
 **Blocked by:** 02（SSE 流式与回放事件）
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] `GET /api/sessions` 只返回 demo 用户未删除的会话，默认 20 条、最大 100 条，返回 `has_more` 与下一页偏移。
 - [ ] `GET /api/sessions/:id` 返回会话详情；`GET /api/sessions/:id/messages` 默认 50 条、最大 200 条，返回 `role`、`content`、`render_events`、`created_at`、`has_more`。

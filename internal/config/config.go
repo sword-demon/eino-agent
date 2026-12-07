@@ -81,6 +81,7 @@ type ToolsConfig struct {
 	ReadMaxFiles           int   `mapstructure:"read_max_files"`
 	ReadMaxChars           int   `mapstructure:"read_max_chars"`
 	TerminalTimeoutSeconds int   `mapstructure:"terminal_timeout_seconds"`
+	HTTPTimeoutSeconds     int   `mapstructure:"http_timeout_seconds"`
 }
 
 type LoggingConfig struct {
@@ -153,6 +154,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("tools.read_max_files", 10)
 	v.SetDefault("tools.read_max_chars", 5000)
 	v.SetDefault("tools.terminal_timeout_seconds", 10)
+	v.SetDefault("tools.http_timeout_seconds", 15)
 	v.SetDefault("logging.level", "info")
 	v.SetDefault("logging.format", "json")
 }
@@ -358,6 +360,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Tools.TerminalTimeoutSeconds <= 0 || c.Tools.TerminalTimeoutSeconds > 60 {
 		return errors.New("tools terminal_timeout_seconds must be between 1 and 60")
+	}
+	if c.Tools.HTTPTimeoutSeconds <= 0 || c.Tools.HTTPTimeoutSeconds > 60 {
+		return errors.New("tools http_timeout_seconds must be between 1 and 60")
 	}
 	if c.History.MaxMessages < 0 {
 		return errors.New("history max_messages must not be negative")

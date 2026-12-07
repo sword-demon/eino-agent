@@ -6,7 +6,7 @@
 
 **Blocked by:** 07（终端安全执行）
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] 破坏性命令触发 SSE `interrupt`，字段含 `approval_id`、`checkpoint_id`、`interrupt_id`、`tool_name`、`arguments`、`reason`；审批记录为 pending，检查点存在。
 - [ ] `POST /api/chat/resume` 批准后命令执行并产生文件系统副作用；审批最终为 executed（执行失败为 failed）；收到 `done`；检查点删除。

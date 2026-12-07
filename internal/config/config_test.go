@@ -117,6 +117,9 @@ sqlite:
 	if cfg.Tools.TerminalTimeoutSeconds != 10 {
 		t.Fatalf("terminal timeout = %d, want 10", cfg.Tools.TerminalTimeoutSeconds)
 	}
+	if cfg.Tools.HTTPTimeoutSeconds != 15 {
+		t.Fatalf("http timeout = %d, want 15", cfg.Tools.HTTPTimeoutSeconds)
+	}
 	if cfg.History.MaxMessages != 20 {
 		t.Fatalf("history max messages = %d, want 20", cfg.History.MaxMessages)
 	}
@@ -235,6 +238,9 @@ func TestLoadUsesDefaultsWhenDefaultConfigFileIsMissing(t *testing.T) {
 	}
 	if cfg.Tools.TerminalTimeoutSeconds != 10 {
 		t.Fatalf("terminal timeout = %d, want default 10", cfg.Tools.TerminalTimeoutSeconds)
+	}
+	if cfg.Tools.HTTPTimeoutSeconds != 15 {
+		t.Fatalf("http timeout = %d, want default 15", cfg.Tools.HTTPTimeoutSeconds)
 	}
 	if cfg.Logging.Format != "json" {
 		t.Fatalf("log format = %q, want default json", cfg.Logging.Format)
@@ -409,5 +415,29 @@ tools:
 	_, err := config.Load()
 	if err == nil || !strings.Contains(err.Error(), "terminal_timeout_seconds") {
 		t.Fatalf("expected terminal_timeout_seconds error, got %v", err)
+	}
+}
+
+func TestLoadRejectsExcessiveHTTPTimeout(t *testing.T) {
+	dir := t.TempDir()
+	workspace := filepath.Join(dir, "workspace")
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatalf("create workspace: %v", err)
+	}
+	t.Setenv("CONFIG_PATH", writeConfig(t, dir, fmt.Sprintf(`
+deepseek:
+  model: deepseek-flash
+workspace:
+  root: %s
+sqlite:
+  path: %s
+tools:
+  http_timeout_seconds: 61
+`, workspace, filepath.Join(dir, "data", "agent.db"))))
+	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+
+	_, err := config.Load()
+	if err == nil || !strings.Contains(err.Error(), "http_timeout_seconds") {
+		t.Fatalf("expected http_timeout_seconds error, got %v", err)
 	}
 }

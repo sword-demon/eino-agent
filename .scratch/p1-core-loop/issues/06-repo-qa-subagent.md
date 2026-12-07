@@ -6,7 +6,7 @@
 
 **Blocked by:** 03（会话、历史与画像）、04（工作区只读工具）
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] 同一会话先完成一轮仓库分析，再追问具体模块/函数/流程；主 Agent 路由到 `project_qa`（fake 模型断言）。
 - [ ] `project_qa` 的回答包含真实 `path:line` 引用；对仓库中不存在的内容明确回答「没有找到证据/无法确认」，不猜测。

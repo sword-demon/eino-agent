@@ -37,6 +37,7 @@ tools:
   read_max_files: 10
   read_max_chars: 5000
   terminal_timeout_seconds: 10
+  http_timeout_seconds: 15
 
 logging:
   level: "info"
