@@ -110,7 +110,7 @@ func TestNewValidation(t *testing.T) {
 	}
 
 	a, err := NewWithSubAgents(ctx, &stubModel{}, "instruction", 4, nil,
-		SubAgent{Name: "helper", Description: "帮助", Instruction: "只读", MaxIterations: 2})
+		SubAgent{Name: "probe", Description: "帮助", Instruction: "只读", MaxIterations: 2})
 	if err != nil {
 		t.Fatalf("NewWithSubAgents: %v", err)
 	}

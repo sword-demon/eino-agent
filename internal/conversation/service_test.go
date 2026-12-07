@@ -250,11 +250,9 @@ func TestChatStreamEmitsEventsAndPersistsTimeline(t *testing.T) {
 		return emit(worktool.Event{Kind: worktool.EventDelta, Content: "好"})
 	}
 
-	var events []StreamEvent
-	err := svc.ChatStream(ctx, ChatInput{UserID: "user-1", Content: "问题", Profile: &store.ProfileInput{UserType: "student"}}, func(event StreamEvent) error {
-		events = append(events, event)
-		return nil
-	})
+	recorder := &eventRecorder{}
+	err := svc.ChatStream(ctx, ChatInput{UserID: "user-1", Content: "问题", Profile: &store.ProfileInput{UserType: "student"}}, recorder.sink)
+	events := recorder.events
 	if err != nil {
 		t.Fatalf("ChatStream: %v", err)
 	}
@@ -521,13 +519,11 @@ func TestResumeApprovePersistsReply(t *testing.T) {
 		return emit(worktool.Event{Kind: worktool.EventToolResult, CallID: "c1", Name: "terminal_exec", Result: "ok", DurationMS: 3})
 	}
 
-	var events []StreamEvent
-	if err := svc.Resume(ctx, ResumeInput{UserID: "user-1", SessionID: session.ID, ApprovalID: approval.ID, Decision: "approve", Comment: " 确认 "}, func(event StreamEvent) error {
-		events = append(events, event)
-		return nil
-	}); err != nil {
+	recorder := &eventRecorder{}
+	if err := svc.Resume(ctx, ResumeInput{UserID: "user-1", SessionID: session.ID, ApprovalID: approval.ID, Decision: "approve", Comment: " 确认 "}, recorder.sink); err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
+	events := recorder.events
 	wantTypes := []StreamEventType{EventReady, EventSession, EventDelta, EventToolResult, EventDone}
 	if len(events) != len(wantTypes) {
 		t.Fatalf("events = %+v", events)
@@ -571,13 +567,11 @@ func TestResumeRejectAndInterrupt(t *testing.T) {
 		}
 		return emit(worktool.Event{Kind: worktool.EventDelta, Content: "已拒绝"})
 	}
-	var events []StreamEvent
-	if err := svc.Resume(ctx, ResumeInput{UserID: "user-1", SessionID: session.ID, ApprovalID: approval.ID, Decision: " reject "}, func(event StreamEvent) error {
-		events = append(events, event)
-		return nil
-	}); err != nil {
+	recorder := &eventRecorder{}
+	if err := svc.Resume(ctx, ResumeInput{UserID: "user-1", SessionID: session.ID, ApprovalID: approval.ID, Decision: " reject "}, recorder.sink); err != nil {
 		t.Fatalf("Resume reject: %v", err)
 	}
+	events := recorder.events
 	if events[len(events)-1].Type != EventDone {
 		t.Fatalf("events = %+v", events)
 	}
@@ -590,13 +584,11 @@ func TestResumeRejectAndInterrupt(t *testing.T) {
 	chatter.resumeFn = func(_ context.Context, _, _ string, _ worktool.ApprovalDecision, emit func(worktool.Event) error) error {
 		return emit(worktool.Event{Kind: worktool.EventInterrupt, ApprovalID: "a2", CheckpointID: "cp2", InterruptID: "i2", Name: "terminal_exec"})
 	}
-	events = nil
-	if err := svc.Resume(ctx, ResumeInput{UserID: "user-1", SessionID: session2.ID, ApprovalID: approval2.ID, Decision: "approve"}, func(event StreamEvent) error {
-		events = append(events, event)
-		return nil
-	}); err != nil {
+	recorder = &eventRecorder{}
+	if err := svc.Resume(ctx, ResumeInput{UserID: "user-1", SessionID: session2.ID, ApprovalID: approval2.ID, Decision: "approve"}, recorder.sink); err != nil {
 		t.Fatalf("Resume second interrupt: %v", err)
 	}
+	events = recorder.events
 	if events[len(events)-1].Type != EventInterrupt {
 		t.Fatalf("events = %+v", events)
 	}

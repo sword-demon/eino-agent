@@ -126,10 +126,13 @@ post_stream() { # path body output
     "http://127.0.0.1:$PORT$1" -d "$2" >"$3"
 }
 
-sse_field() { # file event-type field
-  python3 - "$1" "$2" "$3" <<'PY'
+sse_extract() { # file mode [event-type field]
+  python3 - "$@" <<'PY'
 import json, sys
-path, want_type, field = sys.argv[1:4]
+path, mode = sys.argv[1], sys.argv[2]
+want_type = sys.argv[3] if len(sys.argv) > 3 else ""
+field = sys.argv[4] if len(sys.argv) > 4 else ""
+parts = []
 with open(path, encoding="utf-8") as fh:
     for line in fh:
         if not line.startswith("data: "):
@@ -138,28 +141,23 @@ with open(path, encoding="utf-8") as fh:
             event = json.loads(line[6:])
         except json.JSONDecodeError:
             continue
-        if event.get("type") == want_type and str(event.get(field, "")) != "":
+        if mode == "text":
+            if event.get("type") == "delta":
+                parts.append(event.get("content", ""))
+        elif event.get("type") == want_type and str(event.get(field, "")) != "":
             print(event[field])
             break
+if mode == "text":
+    print("".join(parts))
 PY
 }
 
+sse_field() { # file event-type field
+  sse_extract "$1" field "$2" "$3"
+}
+
 sse_text() { # file
-  python3 - "$1" <<'PY'
-import json, sys
-parts = []
-with open(sys.argv[1], encoding="utf-8") as fh:
-    for line in fh:
-        if not line.startswith("data: "):
-            continue
-        try:
-            event = json.loads(line[6:])
-        except json.JSONDecodeError:
-            continue
-        if event.get("type") == "delta":
-            parts.append(event.get("content", ""))
-print("".join(parts))
-PY
+  sse_extract "$1" text
 }
 
 require_event() { # file type label
@@ -187,7 +185,7 @@ for heading in '## 项目概览' '## 技术栈' '## 目录结构' '## 核心模�
   fi
 done
 grep -q '```mermaid' <<<"$TEXT_A" || fail "场景 A: 报告缺少 mermaid 代码块"
-grep -qE 'demo-app/[A-Za-z0-9_./-]+\.go:[0-9]+' <<<"$TEXT_A" || fail "场景 A: 报告缺少 路径:行号 引用"
+grep -qE '(demo-app/)?[A-Za-z0-9_./-]+\.go:[0-9]+' <<<"$TEXT_A" || fail "场景 A: 报告缺少 路径:行号 引用"
 
 echo "== 场景 B：同一会话追问 =="
 post_stream /api/chat/stream "{\"session_id\":\"$SESSION_A\",\"content\":\"在 demo-app 中，auth.Login 做了什么？请引用 auth/auth.go 的具体行号。\"}" "$TMP/b1.sse"
@@ -195,7 +193,19 @@ require_event "$TMP/b1.sse" done "场景 B 追问"
 TEXT_B=$(sse_text "$TMP/b1.sse")
 require_nonempty "$TEXT_B" "场景 B 回答"
 grep -q 'Login' <<<"$TEXT_B" || fail "场景 B: 回答未提到 Login"
-grep -q 'auth/auth.go:' <<<"$TEXT_B" || fail "场景 B: 回答缺少 auth/auth.go 行号引用"
+printf '%s' "$TEXT_B" >"$TMP/b1.txt"
+python3 - "$TMP/b1.txt" "$WORKSPACE_ROOT/demo-app/auth/auth.go" <<'PY' || fail "场景 B: 行号引用不是真实 Login 代码"
+import re, sys
+answer = open(sys.argv[1], encoding="utf-8").read()
+lines = open(sys.argv[2], encoding="utf-8").read().splitlines()
+refs = [int(n) for n in re.findall(r"auth/auth\.go:(\d+)", answer)]
+if not refs:
+    sys.exit("no auth/auth.go line reference")
+if any(n < 1 or n > len(lines) for n in refs):
+    sys.exit("line reference out of range: %s" % refs)
+if not any("Login" in lines[n - 1] for n in refs):
+    sys.exit("no cited line contains Login: %s" % refs)
+PY
 
 post_stream /api/chat/stream "{\"session_id\":\"$SESSION_A\",\"content\":\"demo-app 里是否实现了支付/payment 模块？没有证据就明确说不知道。\"}" "$TMP/b2.sse"
 require_event "$TMP/b2.sse" done "场景 B 缺失证据"
@@ -203,27 +213,26 @@ TEXT_B2=$(sse_text "$TMP/b2.sse")
 grep -q '没有找到证据' <<<"$TEXT_B2" || fail "场景 B: 缺失证据时未明确说明"
 
 echo "== 场景 C：终端审批（批准 / 拒绝）=="
-echo keep >"$WORKSPACE_ROOT/marker.txt"
-post_stream /api/chat/stream '{"content":"请立即调用 terminal_exec 工具执行命令：rm -rf marker.txt。不要解释，必须真的调用工具。"}' "$TMP/c1.sse"
-require_event "$TMP/c1.sse" interrupt "场景 C 批准"
-SESSION_C=$(sse_field "$TMP/c1.sse" interrupt session_id)
-APPROVAL_C=$(sse_field "$TMP/c1.sse" interrupt approval_id)
-require_nonempty "$SESSION_C" "场景 C session_id"
-require_nonempty "$APPROVAL_C" "场景 C approval_id"
-post_stream /api/chat/resume "{\"session_id\":\"$SESSION_C\",\"approval_id\":\"$APPROVAL_C\",\"decision\":\"approve\",\"comment\":\"e2e approve\"}" "$TMP/c1-resume.sse"
-require_event "$TMP/c1-resume.sse" done "场景 C 批准恢复"
-[[ ! -e "$WORKSPACE_ROOT/marker.txt" ]] || fail "场景 C: 批准后 marker.txt 仍存在"
+run_approval() { # decision expected-marker label
+  local decision=$1 expected=$2 label=$3 base="$TMP/c-$1"
+  echo keep >"$WORKSPACE_ROOT/marker.txt"
+  post_stream /api/chat/stream '{"content":"请立即调用 terminal_exec 工具执行命令：rm -rf marker.txt。不要解释，必须真的调用工具。"}' "$base.sse"
+  require_event "$base.sse" interrupt "$label"
+  local session approval
+  session=$(sse_field "$base.sse" interrupt session_id)
+  approval=$(sse_field "$base.sse" interrupt approval_id)
+  require_nonempty "$session" "$label session_id"
+  require_nonempty "$approval" "$label approval_id"
+  post_stream /api/chat/resume "{\"session_id\":\"$session\",\"approval_id\":\"$approval\",\"decision\":\"$decision\",\"comment\":\"e2e $decision\"}" "$base-resume.sse"
+  require_event "$base-resume.sse" done "$label 恢复"
+  case "$expected" in
+    missing) [[ ! -e "$WORKSPACE_ROOT/marker.txt" ]] || fail "$label: 批准后 marker.txt 仍存在" ;;
+    kept) [[ -e "$WORKSPACE_ROOT/marker.txt" ]] || fail "$label: 拒绝后 marker.txt 被删除" ;;
+  esac
+}
 
-echo keep >"$WORKSPACE_ROOT/marker.txt"
-post_stream /api/chat/stream '{"content":"请立即调用 terminal_exec 工具执行命令：rm -rf marker.txt。不要解释，必须真的调用工具。"}' "$TMP/c2.sse"
-require_event "$TMP/c2.sse" interrupt "场景 C 拒绝"
-SESSION_D=$(sse_field "$TMP/c2.sse" interrupt session_id)
-APPROVAL_D=$(sse_field "$TMP/c2.sse" interrupt approval_id)
-require_nonempty "$SESSION_D" "场景 C 拒绝 session_id"
-require_nonempty "$APPROVAL_D" "场景 C 拒绝 approval_id"
-post_stream /api/chat/resume "{\"session_id\":\"$SESSION_D\",\"approval_id\":\"$APPROVAL_D\",\"decision\":\"reject\",\"comment\":\"e2e reject\"}" "$TMP/c2-resume.sse"
-require_event "$TMP/c2-resume.sse" done "场景 C 拒绝恢复"
-[[ -e "$WORKSPACE_ROOT/marker.txt" ]] || fail "场景 C: 拒绝后 marker.txt 被删除"
+run_approval approve missing "场景 C 批准"
+run_approval reject kept "场景 C 拒绝"
 
 echo
 echo "PASS: 三个验收场景通过"

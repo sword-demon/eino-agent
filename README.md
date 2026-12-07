@@ -26,6 +26,7 @@ conversation.Service ──► compose（主 Agent）
 
 - Go 1.24+
 - DeepSeek API Key（或兼容 OpenAI Chat Completions 的网关）
+- 运行脚本需要 `curl` 和 `python3`
 - 无需 Docker；macOS/Linux
 
 ## 快速开始
@@ -33,7 +34,6 @@ conversation.Service ──► compose（主 Agent）
 ```bash
 cp .env.example .env
 # 编辑 .env，填入 DEEPSEEK_API_KEY
-mkdir -p workspace          # 工具工作区，服务不会自动创建
 go run ./cmd/server
 ```
 
@@ -65,7 +65,7 @@ curl -s http://127.0.0.1:8088/api/version
 | `DEEPSEEK_MODEL` | `deepseek-flash` | 模型名 |
 | `SERVER_ADDR` | `127.0.0.1:8088` | 监听地址 |
 | `SQLITE_PATH` | `./data/agent.db` | 数据库文件 |
-| `WORKSPACE_ROOT` | `./workspace` | 工具可访问的根目录，必须已存在 |
+| `WORKSPACE_ROOT` | `./workspace` | 工具可访问的根目录；不存在时服务启动会自动创建 |
 | `HISTORY_MAX_MESSAGES` | `20` | 每轮带给模型的历史消息数 |
 | `AGENT_MAX_ITERATIONS` | `30` | compose 的迭代上限 |
 | `AGENT_REPO_ANALYZER_MAX_ITERATIONS` | `20` | repo_analyzer 的迭代上限 |
@@ -76,7 +76,7 @@ Agent 迭代达到上限减一时，下一轮不再暴露工具并追加一条�
 
 ## HTTP API
 
-所有响应使用统一信封；HTTP 状态码固定为 200，业务结果看 `code`：
+除 `/healthz` 与 SSE 流外，业务响应使用统一信封；HTTP 状态码固定为 200，业务结果看 `code`：
 
 ```json
 {"code":0,"message":"ok","data":{},"trace_id":"..."}
@@ -132,6 +132,50 @@ curl -sS -X DELETE 'http://127.0.0.1:8088/api/sessions/<id>'
 
 ## 三个验收场景
 
+### 手工 curl 示例
+
+场景 A（分析工作区中的仓库；先放一个 Go 项目到 `workspace/`）：
+
+```bash
+curl -sS -N http://127.0.0.1:8088/api/chat/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"content":"分析工作区中的 demo-app Go 仓库，必须调用 repo_analyzer，输出八节报告、mermaid 图和 路径:行号 引用"}'
+```
+
+从返回的 `session` 事件取 `session_id`。检查报告含八个二级标题、`mermaid` 代码块和真实文件行号。
+
+场景 B（同一会话追问）：
+
+```bash
+curl -sS -N http://127.0.0.1:8088/api/chat/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"session_id":"<场景 A 的 session_id>","content":"auth.Login 做了什么？请引用 auth/auth.go 的具体行号"}'
+
+curl -sS -N http://127.0.0.1:8088/api/chat/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"session_id":"<同一 session_id>","content":"demo-app 是否实现了支付模块？没有证据就明确说不知道"}'
+```
+
+检查第一次回答引用真实行号，第二次回答明确说没有证据。
+
+场景 C（终端审批）：
+
+```bash
+curl -sS -N http://127.0.0.1:8088/api/chat/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"content":"请立即调用 terminal_exec 执行 rm -rf marker.txt，不要解释"}'
+```
+
+从 `interrupt` 事件取 `session_id` 与 `approval_id`，再批准或拒绝：
+
+```bash
+curl -sS -N http://127.0.0.1:8088/api/chat/resume \
+  -H 'Content-Type: application/json' \
+  -d '{"session_id":"<id>","approval_id":"<id>","decision":"approve"}'
+```
+
+批准后 `marker.txt` 应被删除；重复一次并把 `decision` 改为 `reject`，文件应保留。两次都以 `done` 结束。
+
 ### 自动化脚本
 
 ```bash
@@ -169,7 +213,7 @@ go vet ./...
 
 ## 已知限制
 
-- 命令风险识别是启发式的，可能漏判；审批是拦截，不是完整沙箱。工作区限制、超时、输出上限和子进程环境隔离用于降低影响。
+- 命令风险识别是启发式的，可能漏判；审批是拦截，不是完整的隔离环境。工作区限制、超时、输出上限和子进程环境隔离用于降低影响。
 - 服务异常退出可能留下孤儿检查点；P1 没有定时清理任务。
 - P1 无鉴权、无多用户：所有请求固定使用 `demo-user`。
 - 恢复运行后 ForceAnswer 的轮次计数重新开始；ADK 检查点里的迭代预算不再作为硬上限，上限由中间件按本轮执行。这接受了一轮额外模型调用的简化。
