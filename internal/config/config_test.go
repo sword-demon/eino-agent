@@ -111,6 +111,9 @@ sqlite:
 	if cfg.Agent.RepoAnalyzerMaxIterations != 20 {
 		t.Fatalf("repo analyzer max iterations = %d, want 20", cfg.Agent.RepoAnalyzerMaxIterations)
 	}
+	if cfg.Agent.ProjectQAMaxIterations != 10 {
+		t.Fatalf("project qa max iterations = %d, want 10", cfg.Agent.ProjectQAMaxIterations)
+	}
 	if cfg.History.MaxMessages != 20 {
 		t.Fatalf("history max messages = %d, want 20", cfg.History.MaxMessages)
 	}
@@ -223,6 +226,9 @@ func TestLoadUsesDefaultsWhenDefaultConfigFileIsMissing(t *testing.T) {
 	}
 	if cfg.Agent.RepoAnalyzerMaxIterations != 20 {
 		t.Fatalf("repo analyzer max iterations = %d, want default 20", cfg.Agent.RepoAnalyzerMaxIterations)
+	}
+	if cfg.Agent.ProjectQAMaxIterations != 10 {
+		t.Fatalf("project qa max iterations = %d, want default 10", cfg.Agent.ProjectQAMaxIterations)
 	}
 	if cfg.Logging.Format != "json" {
 		t.Fatalf("log format = %q, want default json", cfg.Logging.Format)

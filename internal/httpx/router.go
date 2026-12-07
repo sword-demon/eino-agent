@@ -35,21 +35,23 @@ const (
 )
 
 type Deps struct {
-	Chat         ChatService
-	Sessions     SessionService
-	Logger       *slog.Logger
-	Build        dto.BuildInfo
-	MaxBodyBytes int64
-	SSEHeartbeat time.Duration
+	Chat          ChatService
+	Sessions      SessionService
+	WorkspaceRoot string
+	Logger        *slog.Logger
+	Build         dto.BuildInfo
+	MaxBodyBytes  int64
+	SSEHeartbeat  time.Duration
 }
 
 type handler struct {
-	chat         ChatService
-	sessions     SessionService
-	logger       *slog.Logger
-	build        dto.BuildInfo
-	maxBodyBytes int64
-	sseHeartbeat time.Duration
+	chat          ChatService
+	sessions      SessionService
+	workspaceRoot string
+	logger        *slog.Logger
+	build         dto.BuildInfo
+	maxBodyBytes  int64
+	sseHeartbeat  time.Duration
 }
 
 func NewRouter(deps Deps) http.Handler {
@@ -70,9 +72,10 @@ func NewRouter(deps Deps) http.Handler {
 	router.Use(requestIDMiddleware(), recoveryMiddleware(logger), accessLogMiddleware(logger))
 
 	h := &handler{
-		chat:     deps.Chat,
-		sessions: deps.Sessions,
-		logger:   logger,
+		chat:          deps.Chat,
+		sessions:      deps.Sessions,
+		workspaceRoot: strings.TrimSpace(deps.WorkspaceRoot),
+		logger:        logger,
 		build: dto.BuildInfo{
 			Version: strings.TrimSpace(deps.Build.Version),
 			Commit:  strings.TrimSpace(deps.Build.Commit),

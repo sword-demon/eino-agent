@@ -78,10 +78,11 @@ func New(st Store, chatter Chatter, logger *slog.Logger, historyLimit ...int) (*
 }
 
 type ChatInput struct {
-	UserID    string
-	SessionID string
-	Content   string
-	Profile   *store.ProfileInput
+	UserID      string
+	SessionID   string
+	Content     string
+	Profile     *store.ProfileInput
+	ProjectPath string
 }
 
 type ChatOutput struct {
@@ -169,7 +170,7 @@ func (s *Service) Chat(ctx context.Context, input ChatInput) (*ChatOutput, error
 		session.Title = title
 	}
 
-	reply, err := s.chatter.ChatWithHistory(ctx, historyMessages(history, profile), content)
+	reply, err := s.chatter.ChatWithHistory(ctx, historyMessages(history, profile, input.ProjectPath), content)
 	if err != nil {
 		return nil, fmt.Errorf("chat: %w", err)
 	}
@@ -259,7 +260,7 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 	var reply strings.Builder
 	var toolEvents []StreamEvent
 	var eventMu sync.Mutex
-	err = s.chatter.StreamWithHistory(runCtx, historyMessages(history, profile), content, func(event worktool.Event) error {
+	err = s.chatter.StreamWithHistory(runCtx, historyMessages(history, profile, input.ProjectPath), content, func(event worktool.Event) error {
 		// The main event loop and tool goroutines can emit concurrently.
 		eventMu.Lock()
 		defer eventMu.Unlock()
@@ -433,10 +434,17 @@ func (s *Service) profileFor(ctx context.Context, userID string, input *store.Pr
 	return profile, nil
 }
 
-func historyMessages(messages []store.Message, profile *store.Profile) []*schema.Message {
+func historyMessages(messages []store.Message, profile *store.Profile, projectPath string) []*schema.Message {
 	history := make([]*schema.Message, 0, len(messages)+1)
+	var system []string
 	if prompt := profilePrompt(profile); prompt != "" {
-		history = append(history, schema.SystemMessage(prompt))
+		system = append(system, prompt)
+	}
+	if prompt := projectPathPrompt(projectPath); prompt != "" {
+		system = append(system, prompt)
+	}
+	if len(system) > 0 {
+		history = append(history, schema.SystemMessage(strings.Join(system, "\n\n")))
 	}
 	for _, message := range messages {
 		switch message.Role {
@@ -447,6 +455,13 @@ func historyMessages(messages []store.Message, profile *store.Profile) []*schema
 		}
 	}
 	return history
+}
+
+func projectPathPrompt(projectPath string) string {
+	if projectPath = strings.TrimSpace(projectPath); projectPath == "" {
+		return ""
+	}
+	return "当前项目路径：" + projectPath
 }
 
 func profilePrompt(profile *store.Profile) string {

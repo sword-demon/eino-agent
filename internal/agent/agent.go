@@ -36,9 +36,11 @@ const mainAgentName = "compose"
 const toolInstruction = "\n\n你可以使用 project_scan、project_search、read_files 查看工作区代码。" +
 	"路径必须位于工作区内；先扫描再读取，引用代码时给出相对路径和行号。"
 
-const subAgentInstruction = "\n\n可用子 Agent：repo_analyzer（分析工作区仓库并输出结构化报告）。" +
-	"当用户要求整体分析、理解或介绍当前仓库时，必须调用 repo_analyzer，不要自己逐个调用只读工具；" +
-	"子 Agent 的最终报告会直接返回给用户。"
+const subAgentInstruction = "\n\n可用子 Agent：repo_analyzer（整体分析仓库并输出结构化报告）、project_qa（基于仓库代码回答具体模块、函数或流程的追问）。" +
+	"当用户要求整体分析、理解或介绍当前仓库时，必须调用 repo_analyzer；" +
+	"当用户基于当前仓库追问具体实现、模块、函数或流程时，调用 project_qa；" +
+	"简单问题或单个只读工具能解决时可以直接处理。不要用零散工具调用替代整体仓库分析。" +
+	"子 Agent 的最终回答会直接返回给用户。"
 
 // New builds the main agent around an injected chat model. Tests supply a fake
 // model; production supplies the DeepSeek-backed OpenAI-compatible model.

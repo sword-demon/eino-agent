@@ -153,18 +153,7 @@ func TestSubAgentAnalyzesRepoAndReturnsDirectly(t *testing.T) {
 		t.Fatalf("main tools missing repo_analyzer: %v", toolSets[0])
 	}
 	for index := 1; index < len(toolSets); index++ {
-		set := toolSets[index]
-		for _, name := range []string{"project_scan", "project_search", "read_files"} {
-			if !slices.Contains(set, name) {
-				t.Fatalf("child tools %d missing %s: %v", index, name, set)
-			}
-		}
-		if slices.Contains(set, "repo_analyzer") || slices.Contains(set, "terminal_exec") || slices.Contains(set, "http_request") {
-			t.Fatalf("child tools %d expose forbidden tool: %v", index, set)
-		}
-		if len(set) != 3 {
-			t.Fatalf("child tools %d = %v, want exactly 3 read-only tools", index, set)
-		}
+		assertReadOnlyToolSet(t, toolSets[index], index)
 	}
 }
 
@@ -209,13 +198,22 @@ func newSubAgentRouter(t *testing.T, chatModel *scriptedModel, root string) (htt
 		}
 	})
 
-	assistant, err := agent.NewWithSubAgents(context.Background(), chatModel, "You are a test assistant.", 4, tools, agent.SubAgent{
-		Name:          "repo_analyzer",
-		Description:   "分析工作区仓库并输出结构化报告",
-		Instruction:   agent.RepoAnalyzerInstruction,
-		MaxIterations: 20,
-		Tools:         tools,
-	})
+	assistant, err := agent.NewWithSubAgents(context.Background(), chatModel, "You are a test assistant.", 4, tools,
+		agent.SubAgent{
+			Name:          "repo_analyzer",
+			Description:   "分析工作区仓库并输出结构化报告",
+			Instruction:   agent.RepoAnalyzerInstruction,
+			MaxIterations: 20,
+			Tools:         tools,
+		},
+		agent.SubAgent{
+			Name:          "project_qa",
+			Description:   "基于仓库代码回答具体模块、函数或流程的追问",
+			Instruction:   agent.ProjectQAInstruction,
+			MaxIterations: 10,
+			Tools:         tools,
+		},
+	)
 	if err != nil {
 		t.Fatalf("build agent: %v", err)
 	}
@@ -224,11 +222,12 @@ func newSubAgentRouter(t *testing.T, chatModel *scriptedModel, root string) (htt
 		t.Fatalf("build conversation service: %v", err)
 	}
 	return httpx.NewRouter(httpx.Deps{
-		Chat:         service,
-		Sessions:     service,
-		Logger:       testLogger(),
-		Build:        dto.BuildInfo{Version: "test-version", Commit: "test-commit", BuiltAt: "2026-12-07T00:00:00Z"},
-		MaxBodyBytes: 1 << 20,
+		Chat:          service,
+		Sessions:      service,
+		WorkspaceRoot: root,
+		Logger:        testLogger(),
+		Build:         dto.BuildInfo{Version: "test-version", Commit: "test-commit", BuiltAt: "2026-12-07T00:00:00Z"},
+		MaxBodyBytes:  1 << 20,
 	}), st
 }
 

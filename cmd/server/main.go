@@ -91,6 +91,13 @@ func run() error {
 			MaxIterations: cfg.Agent.RepoAnalyzerMaxIterations,
 			Tools:         workspaceTools,
 		},
+		agent.SubAgent{
+			Name:          "project_qa",
+			Description:   "基于仓库代码回答具体模块、函数或流程的追问",
+			Instruction:   agent.ProjectQAInstruction,
+			MaxIterations: cfg.Agent.ProjectQAMaxIterations,
+			Tools:         workspaceTools,
+		},
 	)
 	if err != nil {
 		return err
@@ -100,9 +107,10 @@ func run() error {
 		return err
 	}
 	router := httpx.NewRouter(httpx.Deps{
-		Chat:     service,
-		Sessions: service,
-		Logger:   logger,
+		Chat:          service,
+		Sessions:      service,
+		WorkspaceRoot: cfg.Workspace.Root,
+		Logger:        logger,
 		Build: dto.BuildInfo{
 			Version: version,
 			Commit:  commit,

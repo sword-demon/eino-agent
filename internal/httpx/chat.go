@@ -26,9 +26,10 @@ func (h *handler) chatHandler(c *gin.Context) {
 	}
 
 	output, err := h.chat.Chat(c.Request.Context(), conversation.ChatInput{
-		SessionID: request.SessionID,
-		Content:   request.Content,
-		Profile:   profileInput(request.Profile),
+		SessionID:   request.SessionID,
+		Content:     request.Content,
+		Profile:     profileInput(request.Profile),
+		ProjectPath: h.workspaceRoot,
 	})
 	if err != nil {
 		if code, message, ok := clientError(err); ok {

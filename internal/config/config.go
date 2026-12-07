@@ -67,6 +67,7 @@ type AgentConfig struct {
 	SystemPrompt              string `mapstructure:"system_prompt"`
 	MaxIterations             int    `mapstructure:"max_iterations"`
 	RepoAnalyzerMaxIterations int    `mapstructure:"repo_analyzer_max_iterations"`
+	ProjectQAMaxIterations    int    `mapstructure:"project_qa_max_iterations"`
 }
 
 // ToolsConfig holds the read-only tool limits. Zero values use the built-in
@@ -142,6 +143,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("agent.system_prompt", defaultSystemPrompt)
 	v.SetDefault("agent.max_iterations", 30)
 	v.SetDefault("agent.repo_analyzer_max_iterations", 20)
+	v.SetDefault("agent.project_qa_max_iterations", 10)
 	v.SetDefault("tools.scan_max_depth", 8)
 	v.SetDefault("tools.scan_max_entries", 350)
 	v.SetDefault("tools.search_max_results", 80)
@@ -211,6 +213,9 @@ func applyEnv(cfg *Config) error {
 		return err
 	}
 	if cfg.Agent.RepoAnalyzerMaxIterations, err = envInt("AGENT_REPO_ANALYZER_MAX_ITERATIONS", cfg.Agent.RepoAnalyzerMaxIterations); err != nil {
+		return err
+	}
+	if cfg.Agent.ProjectQAMaxIterations, err = envInt("AGENT_PROJECT_QA_MAX_ITERATIONS", cfg.Agent.ProjectQAMaxIterations); err != nil {
 		return err
 	}
 	if cfg.History.MaxMessages, err = envInt("HISTORY_MAX_MESSAGES", cfg.History.MaxMessages); err != nil {
@@ -324,6 +329,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Agent.RepoAnalyzerMaxIterations <= 0 {
 		return errors.New("agent repo_analyzer_max_iterations must be positive")
+	}
+	if c.Agent.ProjectQAMaxIterations <= 0 {
+		return errors.New("agent project_qa_max_iterations must be positive")
 	}
 	if c.Tools.ScanMaxDepth <= 0 {
 		return errors.New("tools scan_max_depth must be positive")
