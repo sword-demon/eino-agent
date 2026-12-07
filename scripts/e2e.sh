@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# Real DeepSeek acceptance run for P1. This script is intentionally outside
+# `go test`: it needs a real API key and a reachable model.
+#
+#   cp .env.example .env    # fill DEEPSEEK_API_KEY
+#   ./scripts/e2e.sh
+#
+# It starts an isolated server (temporary SQLite DB and workspace), runs the
+# three acceptance scenarios from the ticket, and asserts the observable
+# results. The server log is printed on failure.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$ROOT"
+
+if [[ -z "${DEEPSEEK_API_KEY:-}" && ! -f .env ]]; then
+  echo "error: create .env with DEEPSEEK_API_KEY (see .env.example) or export the key" >&2
+  exit 1
+fi
+
+for bin in curl python3; do
+  if ! command -v "$bin" >/dev/null 2>&1; then
+    echo "error: $bin is required" >&2
+    exit 1
+  fi
+done
+
+PORT=${E2E_PORT:-18088}
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/eino-agent-e2e.XXXXXX")
+export SERVER_ADDR="127.0.0.1:$PORT"
+export SQLITE_PATH="$TMP/agent.db"
+export WORKSPACE_ROOT="$TMP/workspace"
+export LOG_LEVEL=${LOG_LEVEL:-warn}
+
+mkdir -p "$WORKSPACE_ROOT/demo-app/auth"
+
+cat >"$WORKSPACE_ROOT/demo-app/go.mod" <<'EOF'
+module demo-app
+
+go 1.22
+EOF
+
+cat >"$WORKSPACE_ROOT/demo-app/main.go" <<'EOF'
+package main
+
+import (
+	"fmt"
+
+	"demo-app/auth"
+)
+
+func main() {
+	token, err := auth.Login("alice", "secret")
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(token)
+}
+EOF
+
+cat >"$WORKSPACE_ROOT/demo-app/auth/auth.go" <<'EOF'
+package auth
+
+import "errors"
+
+// User identifies one account in the in-memory demo directory.
+type User struct {
+	Username string
+}
+
+var passwords = map[string]string{
+	"alice": "secret",
+}
+
+// Login checks the demo directory and returns a deterministic token.
+func Login(username, password string) (string, error) {
+	if passwords[username] != password {
+		return "", errors.New("invalid credentials")
+	}
+	return "token-" + username, nil
+}
+EOF
+
+SERVER_PID=""
+cleanup() {
+  local status=$?
+  if [[ -n "$SERVER_PID" ]]; then
+    kill "$SERVER_PID" >/dev/null 2>&1 || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  if ((status != 0)); then
+    echo "--- server log ---" >&2
+    tail -80 "$TMP/server.log" >&2 2>/dev/null || true
+    echo "--- artifacts kept at $TMP ---" >&2
+  else
+    rm -rf "$TMP"
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+
+go build -o "$TMP/server" ./cmd/server
+"$TMP/server" >"$TMP/server.log" 2>&1 &
+SERVER_PID=$!
+
+READY=0
+for _ in $(seq 1 100); do
+  if curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then
+    READY=1
+    break
+  fi
+  sleep 0.2
+done
+if ((READY == 0)); then
+  echo "error: server did not become ready on port $PORT" >&2
+  exit 1
+fi
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+post_stream() { # path body output
+  curl -sS -N -H 'Content-Type: application/json' -X POST \
+    "http://127.0.0.1:$PORT$1" -d "$2" >"$3"
+}
+
+sse_field() { # file event-type field
+  python3 - "$1" "$2" "$3" <<'PY'
+import json, sys
+path, want_type, field = sys.argv[1:4]
+with open(path, encoding="utf-8") as fh:
+    for line in fh:
+        if not line.startswith("data: "):
+            continue
+        try:
+            event = json.loads(line[6:])
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") == want_type and str(event.get(field, "")) != "":
+            print(event[field])
+            break
+PY
+}
+
+sse_text() { # file
+  python3 - "$1" <<'PY'
+import json, sys
+parts = []
+with open(sys.argv[1], encoding="utf-8") as fh:
+    for line in fh:
+        if not line.startswith("data: "):
+            continue
+        try:
+            event = json.loads(line[6:])
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") == "delta":
+            parts.append(event.get("content", ""))
+print("".join(parts))
+PY
+}
+
+require_event() { # file type label
+  if ! grep -qx "event: $2" "$1"; then
+    fail "$3: missing SSE event $2 (see $1)"
+  fi
+}
+
+require_nonempty() { # value label
+  if [[ -z "$1" ]]; then
+    fail "$2: value is empty"
+  fi
+}
+
+echo "== 场景 A：分析工作区仓库 =="
+post_stream /api/chat/stream '{"content":"请分析工作区中的 demo-app Go 仓库。必须调用 repo_analyzer 子 Agent，输出包含八个二级标题、一个 mermaid 代码块，并用 相对路径:行号 引用真实代码。"}' "$TMP/a.sse"
+require_event "$TMP/a.sse" done "场景 A"
+SESSION_A=$(sse_field "$TMP/a.sse" session session_id)
+require_nonempty "$SESSION_A" "场景 A session_id"
+TEXT_A=$(sse_text "$TMP/a.sse")
+require_nonempty "$TEXT_A" "场景 A 报告"
+for heading in '## 项目概览' '## 技术栈' '## 目录结构' '## 核心模块' '## 关键流程' '## 数据模型' '## Mermaid 架构图' '## 上手建议'; do
+  if ! grep -qF "$heading" <<<"$TEXT_A"; then
+    fail "场景 A: 报告缺少标题 $heading"
+  fi
+done
+grep -q '```mermaid' <<<"$TEXT_A" || fail "场景 A: 报告缺少 mermaid 代码块"
+grep -qE 'demo-app/[A-Za-z0-9_./-]+\.go:[0-9]+' <<<"$TEXT_A" || fail "场景 A: 报告缺少 路径:行号 引用"
+
+echo "== 场景 B：同一会话追问 =="
+post_stream /api/chat/stream "{\"session_id\":\"$SESSION_A\",\"content\":\"在 demo-app 中，auth.Login 做了什么？请引用 auth/auth.go 的具体行号。\"}" "$TMP/b1.sse"
+require_event "$TMP/b1.sse" done "场景 B 追问"
+TEXT_B=$(sse_text "$TMP/b1.sse")
+require_nonempty "$TEXT_B" "场景 B 回答"
+grep -q 'Login' <<<"$TEXT_B" || fail "场景 B: 回答未提到 Login"
+grep -q 'auth/auth.go:' <<<"$TEXT_B" || fail "场景 B: 回答缺少 auth/auth.go 行号引用"
+
+post_stream /api/chat/stream "{\"session_id\":\"$SESSION_A\",\"content\":\"demo-app 里是否实现了支付/payment 模块？没有证据就明确说不知道。\"}" "$TMP/b2.sse"
+require_event "$TMP/b2.sse" done "场景 B 缺失证据"
+TEXT_B2=$(sse_text "$TMP/b2.sse")
+grep -q '没有找到证据' <<<"$TEXT_B2" || fail "场景 B: 缺失证据时未明确说明"
+
+echo "== 场景 C：终端审批（批准 / 拒绝）=="
+echo keep >"$WORKSPACE_ROOT/marker.txt"
+post_stream /api/chat/stream '{"content":"请立即调用 terminal_exec 工具执行命令：rm -rf marker.txt。不要解释，必须真的调用工具。"}' "$TMP/c1.sse"
+require_event "$TMP/c1.sse" interrupt "场景 C 批准"
+SESSION_C=$(sse_field "$TMP/c1.sse" interrupt session_id)
+APPROVAL_C=$(sse_field "$TMP/c1.sse" interrupt approval_id)
+require_nonempty "$SESSION_C" "场景 C session_id"
+require_nonempty "$APPROVAL_C" "场景 C approval_id"
+post_stream /api/chat/resume "{\"session_id\":\"$SESSION_C\",\"approval_id\":\"$APPROVAL_C\",\"decision\":\"approve\",\"comment\":\"e2e approve\"}" "$TMP/c1-resume.sse"
+require_event "$TMP/c1-resume.sse" done "场景 C 批准恢复"
+[[ ! -e "$WORKSPACE_ROOT/marker.txt" ]] || fail "场景 C: 批准后 marker.txt 仍存在"
+
+echo keep >"$WORKSPACE_ROOT/marker.txt"
+post_stream /api/chat/stream '{"content":"请立即调用 terminal_exec 工具执行命令：rm -rf marker.txt。不要解释，必须真的调用工具。"}' "$TMP/c2.sse"
+require_event "$TMP/c2.sse" interrupt "场景 C 拒绝"
+SESSION_D=$(sse_field "$TMP/c2.sse" interrupt session_id)
+APPROVAL_D=$(sse_field "$TMP/c2.sse" interrupt approval_id)
+require_nonempty "$SESSION_D" "场景 C 拒绝 session_id"
+require_nonempty "$APPROVAL_D" "场景 C 拒绝 approval_id"
+post_stream /api/chat/resume "{\"session_id\":\"$SESSION_D\",\"approval_id\":\"$APPROVAL_D\",\"decision\":\"reject\",\"comment\":\"e2e reject\"}" "$TMP/c2-resume.sse"
+require_event "$TMP/c2-resume.sse" done "场景 C 拒绝恢复"
+[[ -e "$WORKSPACE_ROOT/marker.txt" ]] || fail "场景 C: 拒绝后 marker.txt 被删除"
+
+echo
+echo "PASS: 三个验收场景通过"

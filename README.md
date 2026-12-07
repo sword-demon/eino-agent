@@ -1,0 +1,196 @@
+# eino-agent（P1 核心闭环）
+
+本地运行的代码学习 Agent 后端：Gin 提供 HTTP/SSE，Eino ADK 驱动主 Agent 与两个子 Agent，SQLite 持久化会话、消息、审批和检查点。P1 只交付后端，验收通过 curl 或 `scripts/e2e.sh` 完成。
+
+## 架构
+
+```
+POST /api/chat[/stream]
+        │
+        ▼
+conversation.Service ──► compose（主 Agent）
+        │                    ├── repo_analyzer（只读分析，八节报告）
+        │                    └── project_qa（基于证据的追问）
+        │
+        ├── project_scan / project_search / read_files   （工作区只读）
+        ├── terminal_exec                                （危险命令审批）
+        └── http_request                                 （SSRF 防护）
+```
+
+- 主 Agent 通过 AgentTool 调用 `repo_analyzer` 和 `project_qa`，子 Agent 只拿到只读工作区工具。
+- `terminal_exec` 识别到破坏性命令时触发 Eino 中断，审批通过后恢复执行；拒绝则不执行。
+- 每次流式运行都有 checkpoint；`/api/chat/resume` 用审批决定恢复。
+- 配置分两层：`config.yaml` 放结构化配置，`.env` 放密钥和机器差异项。
+
+## 前置条件
+
+- Go 1.24+
+- DeepSeek API Key（或兼容 OpenAI Chat Completions 的网关）
+- 无需 Docker；macOS/Linux
+
+## 快速开始
+
+```bash
+cp .env.example .env
+# 编辑 .env，填入 DEEPSEEK_API_KEY
+mkdir -p workspace          # 工具工作区，服务不会自动创建
+go run ./cmd/server
+```
+
+启动后可检查：
+
+```bash
+curl -s http://127.0.0.1:8088/healthz
+# {"status":"ok"}
+
+curl -s http://127.0.0.1:8088/api/version
+```
+
+默认监听 `127.0.0.1:8088`。服务会自动读取当前目录的 `.env`；`.env` 已被 `.gitignore` 忽略，不要提交。
+
+`deepseek-flash` 在当前账号不可用时，改 `.env` 里的 `DEEPSEEK_MODEL` 即可。
+
+## 配置
+
+- `config.yaml`：端口、SQLite、工作区、历史条数、Agent 迭代上限、工具限制、日志。
+- `.env`：`DEEPSEEK_API_KEY` 必填；其余环境变量覆盖 YAML 的同名项。
+- `CONFIG_PATH` 可指定其他 YAML 文件。
+
+完整变量与默认值见 `.env.example`。常用项：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `DEEPSEEK_API_KEY` | 空 | 必填 |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容地址 |
+| `DEEPSEEK_MODEL` | `deepseek-flash` | 模型名 |
+| `SERVER_ADDR` | `127.0.0.1:8088` | 监听地址 |
+| `SQLITE_PATH` | `./data/agent.db` | 数据库文件 |
+| `WORKSPACE_ROOT` | `./workspace` | 工具可访问的根目录，必须已存在 |
+| `HISTORY_MAX_MESSAGES` | `20` | 每轮带给模型的历史消息数 |
+| `AGENT_MAX_ITERATIONS` | `30` | compose 的迭代上限 |
+| `AGENT_REPO_ANALYZER_MAX_ITERATIONS` | `20` | repo_analyzer 的迭代上限 |
+| `AGENT_PROJECT_QA_MAX_ITERATIONS` | `10` | project_qa 的迭代上限 |
+| `LOG_LEVEL` / `LOG_FORMAT` | `info` / `json` | 日志 |
+
+Agent 迭代达到上限减一时，下一轮不再暴露工具并追加一条系统消息要求直接回答；硬上限为配置值加一。恢复运行会重新开始计数（见「已知限制」）。
+
+## HTTP API
+
+所有响应使用统一信封；HTTP 状态码固定为 200，业务结果看 `code`：
+
+```json
+{"code":0,"message":"ok","data":{},"trace_id":"..."}
+```
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/healthz` | 存活检查 |
+| GET | `/api/version` | 版本与 Go 版本 |
+| POST | `/api/chat` | 非流式一轮对话 |
+| POST | `/api/chat/stream` | SSE 流式一轮对话 |
+| POST | `/api/chat/resume` | 审批后恢复运行 |
+| GET | `/api/sessions` | 会话分页列表 |
+| GET | `/api/sessions/:id` | 会话详情 |
+| GET | `/api/sessions/:id/messages` | 消息分页（含 `render_events`） |
+| DELETE | `/api/sessions/:id` | 软删除会话 |
+
+非流式对话：
+
+```bash
+curl -sS http://127.0.0.1:8088/api/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"content":"用一句话介绍这个服务"}'
+```
+
+流式对话（`curl -N` 保持连接）：
+
+```bash
+curl -sS -N http://127.0.0.1:8088/api/chat/stream \
+  -H 'Content-Type: application/json' \
+  -d '{"content":"分析工作区里的 Go 项目"}'
+```
+
+SSE 每帧格式为 `event: <type>` + `data: <json>`。事件类型：`ready`、`session`、`observe`、`tool_call`、`tool_result`、`interrupt`、`delta`、`done`、`error`。正文由多个 `delta` 拼接；`done` 带 `message_id`。
+
+审批恢复：
+
+```bash
+curl -sS -N http://127.0.0.1:8088/api/chat/resume \
+  -H 'Content-Type: application/json' \
+  -d '{"session_id":"<id>","approval_id":"<id>","decision":"approve","comment":"确认"}'
+```
+
+`decision` 只接受 `approve` 或 `reject`。
+
+会话与消息：
+
+```bash
+curl -sS 'http://127.0.0.1:8088/api/sessions?limit=20&offset=0'
+curl -sS 'http://127.0.0.1:8088/api/sessions/<id>/messages?limit=50&offset=0'
+curl -sS -X DELETE 'http://127.0.0.1:8088/api/sessions/<id>'
+```
+
+## 三个验收场景
+
+### 自动化脚本
+
+```bash
+cp .env.example .env   # 填入真实 Key
+./scripts/e2e.sh
+```
+
+脚本会构建服务、启动隔离实例（临时数据库与工作区）、创建一个示例 Go 仓库，然后断言：
+
+- 场景 A：`repo_analyzer` 返回八个二级标题、Mermaid 代码块和 `路径:行号` 引用。
+- 场景 B：同一会话追问 `auth.Login`，回答引用 `auth/auth.go` 行号；追问不存在的支付模块时明确说没有证据。
+- 场景 C：`rm -rf marker.txt` 触发 `interrupt`；批准后文件删除；另一次拒绝后文件保留，两次运行都以 `done` 结束。
+
+脚本不进入 `go test`，没有 Key 的 CI 不会执行它。
+
+### 手工清单
+
+1. 把要分析的仓库放到 `workspace/` 下（脚本会创建 `workspace/demo-app`）。
+2. 场景 A：POST `/api/chat/stream`，内容为「分析工作区中的 demo-app 仓库，输出八节报告」。检查报告含 `## 项目概览` 到 `## 上手建议`、一个 `mermaid` 块、以及真实文件行号。
+3. 场景 B：带同一 `session_id` 追问「`auth.Login` 做了什么？」。检查回答引用 `auth/auth.go:N`；再问「有没有支付模块？」。检查回答明确说「没有找到证据」。
+4. 场景 C：新建会话，要求执行 `rm -rf marker.txt`。检查先收到 `interrupt`（含 `approval_id`），再 POST `/api/chat/resume` 批准，检查 `done` 且文件消失；重复一次并拒绝，检查文件仍在且运行正常结束。
+
+## 测试与质量门槛
+
+```bash
+go test ./...
+go test -race ./...
+go vet ./...
+./scripts/coverage.sh
+```
+
+`go test ./...` 使用脚本化 fake ChatModel，不访问网络，也不需要 Key。`scripts/coverage.sh` 用 `-coverpkg=./internal/...` 合并集成测试覆盖率，并要求核心包（agent、conversation、store、tool、httpx）各自不低于 80%。
+
+真实 DeepSeek E2E 只通过 `scripts/e2e.sh` 或上面的手工清单执行，不属于 `go test`。
+
+## 已知限制
+
+- 命令风险识别是启发式的，可能漏判；审批是拦截，不是完整沙箱。工作区限制、超时、输出上限和子进程环境隔离用于降低影响。
+- 服务异常退出可能留下孤儿检查点；P1 没有定时清理任务。
+- P1 无鉴权、无多用户：所有请求固定使用 `demo-user`。
+- 恢复运行后 ForceAnswer 的轮次计数重新开始；ADK 检查点里的迭代预算不再作为硬上限，上限由中间件按本轮执行。这接受了一轮额外模型调用的简化。
+- 仅支持 macOS/Linux 和 `/bin/sh` 风格的终端命令，不支持 Windows/PowerShell。
+- 无请求级限流、CORS、模型自动重试/故障转移。
+- 真实 E2E 依赖账号可用的模型；模型名或账号不可用时需调整 `.env`。
+
+## P1 不包含
+
+React 前端与 Markdown/Mermaid 渲染、审批弹窗；RAG（Milvus、embedding、BM25/RRF）；MCP 客户端；Skills；数据库报表子 Agent；配额与成本记录；OTel/Trace；JWT 与多用户鉴权；etcd 热更新；容器化与 CI/CD；Windows 支持；请求限流与模型重试。
+
+## 目录
+
+```
+cmd/server/           进程入口：配置、依赖装配、优雅退出
+internal/agent/       ADK 装配、提示词、审批中间件、ForceAnswer
+internal/conversation/ 会话编排、事件映射、历史与画像
+internal/httpx/       Gin 路由、SSE、会话接口、中间件
+internal/store/       SQLite 持久化（会话、消息、审批、检查点）
+internal/tool/        工作区、终端、HTTP 工具与安全限制
+scripts/              e2e.sh（真实 Key）、coverage.sh（覆盖率门槛）
+config.yaml           结构化默认配置
+.env.example          环境变量模板（Key 留空）
+```
