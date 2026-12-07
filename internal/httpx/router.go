@@ -12,12 +12,21 @@ import (
 
 	"eino-agent/internal/conversation"
 	"eino-agent/internal/dto"
+	"eino-agent/internal/store"
 )
 
 // ChatService is the application capability behind the chat endpoints.
 type ChatService interface {
 	Chat(ctx context.Context, input conversation.ChatInput) (*conversation.ChatOutput, error)
 	ChatStream(ctx context.Context, input conversation.ChatInput, emit conversation.StreamSink) error
+}
+
+// SessionService is the application capability behind the session endpoints.
+type SessionService interface {
+	ListSessions(ctx context.Context, userID string, limit, offset int) (conversation.SessionPage, error)
+	GetSession(ctx context.Context, userID, id string) (*store.Session, error)
+	ListMessages(ctx context.Context, userID, id string, limit, offset int) (conversation.MessagePage, error)
+	DeleteSession(ctx context.Context, userID, id string) error
 }
 
 const (
@@ -27,6 +36,7 @@ const (
 
 type Deps struct {
 	Chat         ChatService
+	Sessions     SessionService
 	Logger       *slog.Logger
 	Build        dto.BuildInfo
 	MaxBodyBytes int64
@@ -35,6 +45,7 @@ type Deps struct {
 
 type handler struct {
 	chat         ChatService
+	sessions     SessionService
 	logger       *slog.Logger
 	build        dto.BuildInfo
 	maxBodyBytes int64
@@ -59,8 +70,9 @@ func NewRouter(deps Deps) http.Handler {
 	router.Use(requestIDMiddleware(), recoveryMiddleware(logger), accessLogMiddleware(logger))
 
 	h := &handler{
-		chat:   deps.Chat,
-		logger: logger,
+		chat:     deps.Chat,
+		sessions: deps.Sessions,
+		logger:   logger,
 		build: dto.BuildInfo{
 			Version: strings.TrimSpace(deps.Build.Version),
 			Commit:  strings.TrimSpace(deps.Build.Commit),
@@ -73,6 +85,10 @@ func NewRouter(deps Deps) http.Handler {
 	router.GET("/api/version", h.versionHandler)
 	router.POST("/api/chat", h.chatHandler)
 	router.POST("/api/chat/stream", h.chatStreamHandler)
+	router.GET("/api/sessions", h.listSessions)
+	router.GET("/api/sessions/:id", h.getSession)
+	router.GET("/api/sessions/:id/messages", h.listMessages)
+	router.DELETE("/api/sessions/:id", h.deleteSession)
 	return router
 }
 

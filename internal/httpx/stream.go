@@ -49,6 +49,7 @@ func (h *handler) chatStreamHandler(c *gin.Context) {
 	if err := h.chat.ChatStream(ctx, conversation.ChatInput{
 		SessionID: request.SessionID,
 		Content:   request.Content,
+		Profile:   profileInput(request.Profile),
 	}, stream.emit); err != nil && ctx.Err() == nil {
 		if _, _, ok := clientError(err); ok {
 			h.logger.Info("chat stream rejected", "error", err, "request_id", traceID(c))

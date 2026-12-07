@@ -8,6 +8,7 @@ import (
 
 	"eino-agent/internal/conversation"
 	"eino-agent/internal/dto"
+	"eino-agent/internal/store"
 )
 
 func (h *handler) chatHandler(c *gin.Context) {
@@ -27,6 +28,7 @@ func (h *handler) chatHandler(c *gin.Context) {
 	output, err := h.chat.Chat(c.Request.Context(), conversation.ChatInput{
 		SessionID: request.SessionID,
 		Content:   request.Content,
+		Profile:   profileInput(request.Profile),
 	})
 	if err != nil {
 		if code, message, ok := clientError(err); ok {
@@ -63,5 +65,19 @@ func clientError(err error) (code int, message string, ok bool) {
 		return dto.CodeForbidden, "session does not belong to user", true
 	default:
 		return 0, "", false
+	}
+}
+
+func profileInput(request *dto.ProfileRequest) *store.ProfileInput {
+	if request == nil {
+		return nil
+	}
+	return &store.ProfileInput{
+		UserType:         request.UserType,
+		SkillLevel:       request.SkillLevel,
+		GoalType:         request.GoalType,
+		PurchasedCourses: request.PurchasedCourses,
+		CurrentTopic:     request.CurrentTopic,
+		CurrentStage:     request.CurrentStage,
 	}
 }

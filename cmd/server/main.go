@@ -87,13 +87,14 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	service, err := conversation.New(st, mainAgent, logger)
+	service, err := conversation.New(st, mainAgent, logger, cfg.History.MaxMessages)
 	if err != nil {
 		return err
 	}
 	router := httpx.NewRouter(httpx.Deps{
-		Chat:   service,
-		Logger: logger,
+		Chat:     service,
+		Sessions: service,
+		Logger:   logger,
 		Build: dto.BuildInfo{
 			Version: version,
 			Commit:  commit,

@@ -1,8 +1,9 @@
 package dto
 
 type ChatRequest struct {
-	SessionID string `json:"session_id"`
-	Content   string `json:"content"`
+	SessionID string          `json:"session_id"`
+	Content   string          `json:"content"`
+	Profile   *ProfileRequest `json:"profile"`
 }
 
 type ChatResponse struct {

@@ -126,8 +126,9 @@ func newTestRouterWithHeartbeat(t *testing.T, chatModel model.BaseModel[*schema.
 		t.Fatalf("build conversation service: %v", err)
 	}
 	return httpx.NewRouter(httpx.Deps{
-		Chat:   service,
-		Logger: testLogger(),
+		Chat:     service,
+		Sessions: service,
+		Logger:   testLogger(),
 		Build: dto.BuildInfo{
 			Version: "test-version",
 			Commit:  "test-commit",
@@ -314,7 +315,7 @@ func TestChatRejectsOversizedBody(t *testing.T) {
 	}
 }
 
-func TestChatReusesSessionAndSendsOnlyCurrentTurn(t *testing.T) {
+func TestChatReusesSessionAndSendsHistory(t *testing.T) {
 	fake := &fakeModel{reply: "first"}
 	handler, st := newTestRouter(t, fake)
 
@@ -343,10 +344,19 @@ func TestChatReusesSessionAndSendsOnlyCurrentTurn(t *testing.T) {
 		t.Fatalf("third message = %+v, want user two", messages[2])
 	}
 
+	var sawFirstUser, sawFirstAssistant, sawCurrentUser bool
 	for _, message := range fake.got {
-		if message.Role == schema.User && message.Content == "one" {
-			t.Fatal("ticket 01 must send only the current turn to the model")
+		switch {
+		case message.Role == schema.User && message.Content == "one":
+			sawFirstUser = true
+		case message.Role == schema.Assistant && message.Content == "first":
+			sawFirstAssistant = true
+		case message.Role == schema.User && message.Content == "two":
+			sawCurrentUser = true
 		}
+	}
+	if !sawFirstUser || !sawFirstAssistant || !sawCurrentUser {
+		t.Fatalf("model input missing history or current turn: %+v", fake.got)
 	}
 }
 

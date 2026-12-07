@@ -67,11 +67,16 @@ func New(ctx context.Context, chatModel model.BaseModel[*schema.Message], instru
 
 // Chat sends one turn to the agent and returns the final assistant text.
 func (a *Agent) Chat(ctx context.Context, input string) (string, error) {
+	return a.ChatWithHistory(ctx, nil, input)
+}
+
+// ChatWithHistory sends prior user/assistant messages plus the current turn.
+func (a *Agent) ChatWithHistory(ctx context.Context, history []*schema.Message, input string) (string, error) {
 	if strings.TrimSpace(input) == "" {
 		return "", errors.New("input is required")
 	}
 
-	reply, err := consumeEvents(a.runner.Query(ctx, input))
+	reply, err := consumeEvents(a.runner.Run(ctx, withUserMessage(history, input)))
 	if err != nil {
 		return "", err
 	}
@@ -88,6 +93,11 @@ func (a *Agent) Chat(ctx context.Context, input string) (string, error) {
 // events as they arrive. The callback is synchronous: a write failure stops the
 // run.
 func (a *Agent) Stream(ctx context.Context, input string, onEvent func(worktool.Event) error) error {
+	return a.StreamWithHistory(ctx, nil, input, onEvent)
+}
+
+// StreamWithHistory is Stream with prior user/assistant messages.
+func (a *Agent) StreamWithHistory(ctx context.Context, history []*schema.Message, input string, onEvent func(worktool.Event) error) error {
 	if strings.TrimSpace(input) == "" {
 		return errors.New("input is required")
 	}
@@ -100,7 +110,7 @@ func (a *Agent) Stream(ctx context.Context, input string, onEvent func(worktool.
 	ctx = worktool.WithEmitter(ctx, onEvent)
 
 	emitted := false
-	iterator := a.streamRunner.Query(ctx, input)
+	iterator := a.streamRunner.Run(ctx, withUserMessage(history, input))
 	for {
 		event, ok := iterator.Next()
 		if !ok {
@@ -231,4 +241,14 @@ func drainStream(stream *schema.StreamReader[*schema.Message]) (string, error) {
 		}
 	}
 	return builder.String(), nil
+}
+
+func withUserMessage(history []*schema.Message, input string) []*schema.Message {
+	messages := make([]*schema.Message, 0, len(history)+1)
+	for _, message := range history {
+		if message != nil {
+			messages = append(messages, message)
+		}
+	}
+	return append(messages, schema.UserMessage(input))
 }

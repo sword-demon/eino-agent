@@ -13,6 +13,7 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // ErrNotFound is returned when a requested record does not exist.
@@ -39,11 +40,41 @@ type Store struct {
 }
 
 type Session struct {
-	ID        string    `gorm:"primaryKey;type:text"`
-	UserID    string    `gorm:"index;not null"`
-	Title     string    `gorm:"not null"`
-	CreatedAt time.Time `gorm:"not null"`
-	UpdatedAt time.Time `gorm:"not null"`
+	ID        string         `gorm:"primaryKey;type:text"`
+	UserID    string         `gorm:"index;not null"`
+	Title     string         `gorm:"not null"`
+	CreatedAt time.Time      `gorm:"not null"`
+	UpdatedAt time.Time      `gorm:"not null"`
+	DeletedAt gorm.DeletedAt `gorm:"index"`
+}
+
+// HasDefaultTitle reports whether the session still needs a title generated
+// from its first user message.
+func (s *Session) HasDefaultTitle() bool {
+	return s.Title == defaultSessionTitle
+}
+
+type Profile struct {
+	ID               uint      `gorm:"primaryKey"`
+	UserID           string    `gorm:"uniqueIndex;not null"`
+	UserType         string    `gorm:"not null;default:''"`
+	SkillLevel       string    `gorm:"not null;default:''"`
+	GoalType         string    `gorm:"not null;default:''"`
+	PurchasedCourses []string  `gorm:"serializer:json"`
+	CurrentTopic     string    `gorm:"not null;default:''"`
+	CurrentStage     string    `gorm:"not null;default:''"`
+	CreatedAt        time.Time `gorm:"not null"`
+	UpdatedAt        time.Time `gorm:"not null"`
+}
+
+// ProfileInput is the caller-supplied profile shape used for upserts.
+type ProfileInput struct {
+	UserType         string
+	SkillLevel       string
+	GoalType         string
+	PurchasedCourses []string
+	CurrentTopic     string
+	CurrentStage     string
 }
 
 type Message struct {
@@ -107,7 +138,7 @@ func Open(path string, busyTimeout time.Duration) (*Store, error) {
 			return nil, fmt.Errorf("sqlite path %q: apply %q: %w", path, pragma, err)
 		}
 	}
-	if err := db.AutoMigrate(&Session{}, &Message{}); err != nil {
+	if err := db.AutoMigrate(&Session{}, &Message{}, &Profile{}); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("sqlite path %q: migrate schema: %w", path, err)
 	}
@@ -166,6 +197,67 @@ func (s *Store) ListSessions(ctx context.Context, userID string) ([]Session, err
 		return nil, fmt.Errorf("list sessions: %w", err)
 	}
 	return sessions, nil
+}
+
+func (s *Store) ListSessionsPage(ctx context.Context, userID string, limit, offset int) ([]Session, bool, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil, false, errors.New("user id is required")
+	}
+	if limit <= 0 || offset < 0 {
+		return nil, false, errors.New("invalid session page")
+	}
+	var sessions []Session
+	if err := s.db.WithContext(ctx).
+		Where("user_id = ?", userID).
+		Order("created_at DESC, id DESC").
+		Limit(limit + 1).
+		Offset(offset).
+		Find(&sessions).Error; err != nil {
+		return nil, false, fmt.Errorf("list sessions: %w", err)
+	}
+	hasMore := len(sessions) > limit
+	if hasMore {
+		sessions = sessions[:limit]
+	}
+	return sessions, hasMore, nil
+}
+
+func (s *Store) DeleteSession(ctx context.Context, userID, id string) error {
+	userID = strings.TrimSpace(userID)
+	id = strings.TrimSpace(id)
+	if userID == "" || id == "" {
+		return errors.New("user id and session id are required")
+	}
+	result := s.db.WithContext(ctx).
+		Where("id = ? AND user_id = ?", id, userID).
+		Delete(&Session{})
+	if result.Error != nil {
+		return fmt.Errorf("delete session: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) UpdateSessionTitle(ctx context.Context, id, title string) error {
+	id = strings.TrimSpace(id)
+	title = strings.TrimSpace(title)
+	if id == "" || title == "" {
+		return errors.New("session id and title are required")
+	}
+	result := s.db.WithContext(ctx).
+		Model(&Session{}).
+		Where("id = ?", id).
+		Update("title", title)
+	if result.Error != nil {
+		return fmt.Errorf("update session title: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) AppendMessage(ctx context.Context, sessionID string, role Role, content string) (*Message, error) {
@@ -227,4 +319,104 @@ func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, 
 		return nil, fmt.Errorf("list messages: %w", err)
 	}
 	return messages, nil
+}
+
+func (s *Store) ListMessagesPage(ctx context.Context, sessionID string, limit, offset int) ([]Message, bool, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, false, errors.New("session id is required")
+	}
+	if limit <= 0 || offset < 0 {
+		return nil, false, errors.New("invalid message page")
+	}
+	var messages []Message
+	if err := s.db.WithContext(ctx).
+		Where("session_id = ?", sessionID).
+		Order("created_at ASC, id ASC").
+		Limit(limit + 1).
+		Offset(offset).
+		Find(&messages).Error; err != nil {
+		return nil, false, fmt.Errorf("list messages: %w", err)
+	}
+	hasMore := len(messages) > limit
+	if hasMore {
+		messages = messages[:limit]
+	}
+	return messages, hasMore, nil
+}
+
+// ListRecentMessages returns the newest user/assistant messages in
+// chronological order. Tool traffic is not stored as chat messages; the role
+// filter keeps that invariant explicit.
+func (s *Store) ListRecentMessages(ctx context.Context, sessionID string, limit int) ([]Message, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, errors.New("session id is required")
+	}
+	if limit <= 0 {
+		return nil, errors.New("history limit must be positive")
+	}
+	var messages []Message
+	if err := s.db.WithContext(ctx).
+		Where("session_id = ? AND role IN ?", sessionID, []Role{RoleUser, RoleAssistant}).
+		Order("created_at DESC, id DESC").
+		Limit(limit).
+		Find(&messages).Error; err != nil {
+		return nil, fmt.Errorf("list recent messages: %w", err)
+	}
+	for left, right := 0, len(messages)-1; left < right; left, right = left+1, right-1 {
+		messages[left], messages[right] = messages[right], messages[left]
+	}
+	return messages, nil
+}
+
+func (s *Store) UpsertProfile(ctx context.Context, userID string, input ProfileInput) (*Profile, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil, errors.New("user id is required")
+	}
+	now := time.Now().UTC()
+	profile := &Profile{
+		UserID:           userID,
+		UserType:         strings.TrimSpace(input.UserType),
+		SkillLevel:       strings.TrimSpace(input.SkillLevel),
+		GoalType:         strings.TrimSpace(input.GoalType),
+		PurchasedCourses: input.PurchasedCourses,
+		CurrentTopic:     strings.TrimSpace(input.CurrentTopic),
+		CurrentStage:     strings.TrimSpace(input.CurrentStage),
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	err := s.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "user_id"}},
+		DoUpdates: clause.Assignments(map[string]any{
+			"user_type":         profile.UserType,
+			"skill_level":       profile.SkillLevel,
+			"goal_type":         profile.GoalType,
+			"purchased_courses": profile.PurchasedCourses,
+			"current_topic":     profile.CurrentTopic,
+			"current_stage":     profile.CurrentStage,
+			"updated_at":        profile.UpdatedAt,
+		}),
+	}).Create(profile).Error
+	if err != nil {
+		return nil, fmt.Errorf("upsert profile: %w", err)
+	}
+	return s.GetProfile(ctx, userID)
+}
+
+func (s *Store) GetProfile(ctx context.Context, userID string) (*Profile, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil, errors.New("user id is required")
+	}
+	var profile Profile
+	err := s.db.WithContext(ctx).First(&profile, "user_id = ?", userID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get profile: %w", err)
+	}
+	return &profile, nil
 }
