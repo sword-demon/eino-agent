@@ -13,7 +13,7 @@ conversation.Service ──► compose（主 Agent）
         │                    └── project_qa（基于证据的追问）
         │
         ├── project_scan / project_search / read_files   （工作区只读）
-        ├── terminal_exec                                （危险命令审批）
+        ├── terminal_exec                                （命令边界 + OS 沙箱 + 危险命令审批）
         └── http_request                                 （SSRF 防护）
 ```
 
@@ -97,6 +97,16 @@ curl -s http://127.0.0.1:8088/api/version
 | `http_max_redirects` | `10` | `30` | 跟随重定向次数 |
 
 Agent 迭代达到上限减一时，下一轮不再暴露工具并追加一条系统消息要求直接回答；硬上限为配置值加一。恢复运行会重新开始计数（见「已知限制」）。
+
+## 终端隔离
+
+`terminal_exec` 有三层约束：
+
+1. **命令边界**：执行前做词法分析，只允许工作区（以及临时目录）内的路径读写；`cd` 不能离开工作区，重定向、管道、`&&`/`;`、symlink 都会按真实路径检查。拒绝命令替换、here-doc、子 shell、嵌套 shell，以及 `sudo`、`ssh`、`curl`、`launchctl`、`crontab` 等越界能力；解释器内联代码（`python -c`、`node -e` 等）也会被拒绝。
+2. **危险命令审批**：`rm -rf`、`mkfs`、`dd`、`git push`、`find -delete`、递归 `chmod`/`chown`、`shred` 等命中后返回 409 并触发审批，审批通过才执行。
+3. **OS 沙箱**：macOS 使用 `sandbox-exec`，只允许写工作区、临时目录和常见构建缓存，拒绝读取 SSH/AWS/GnuPG/钥匙串等敏感目录，并禁止网络；Linux 使用 `bwrap` 只读挂载系统目录、绑定工作区，用 tmpfs 隔离 `/tmp`，并隔离网络命名空间。两者都在运行时探测，不可用时回退到前两层（仅词法边界，不是完整隔离）。
+
+临时目录（`TMPDIR`、`/tmp`）按设计可写；如果工作区本身位于临时目录下，其同级的其他临时路径也会被视为可写。
 
 ## HTTP API
 
@@ -249,7 +259,8 @@ go vet ./...
 
 ## 已知限制
 
-- 命令风险识别是启发式的，可能漏判；审批是拦截，不是完整的隔离环境。工作区限制、超时、输出上限和子进程环境隔离用于降低影响。
+- 命令风险识别是启发式的，可能漏判；命令边界是词法分析，不能替代 OS 沙箱。macOS 依赖系统自带的 `sandbox-exec`（已标记 deprecated，但当前仍可用），Linux 需要安装 `bwrap`；两者不可用时只保留词法边界。工作区限制、超时、输出上限和子进程环境隔离用于降低影响。
+- 命令边界不检查脚本、Makefile、npm scripts 等间接执行的代码；这些依赖 OS 沙箱兜底。沙箱不可用时应避免执行不可信代码。
 - 服务异常退出可能留下孤儿检查点；P1 没有定时清理任务。
 - P1 无鉴权、无多用户：所有请求固定使用 `demo-user`。
 - 恢复运行后 ForceAnswer 的轮次计数重新开始；ADK 检查点里的迭代预算不再作为硬上限，上限由中间件按本轮执行。这接受了一轮额外模型调用的简化。

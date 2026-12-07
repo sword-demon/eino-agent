@@ -48,16 +48,26 @@ type terminalResult struct {
 type terminal struct {
 	workspace *Workspace
 	limits    Limits
+	policy    *terminalPolicy
+	sandbox   *terminalSandbox
 }
 
 // NewTerminalTool builds the workspace-confined shell tool. Destructive
 // commands are refused here; the approval interrupt is layered on in ticket 08.
+// A lexical command boundary and, on macOS/Linux, an OS sandbox keep the shell
+// inside the workspace even when it executes code indirectly.
 func NewTerminalTool(root string, limits Limits) (tool.BaseTool, error) {
 	workspace, err := NewWorkspace(root, limits)
 	if err != nil {
 		return nil, err
 	}
-	term := &terminal{workspace: workspace, limits: workspace.limits}
+	policy := newTerminalPolicy(workspace)
+	term := &terminal{
+		workspace: workspace,
+		limits:    workspace.limits,
+		policy:    policy,
+		sandbox:   newTerminalSandbox(workspace.root, policy.sensitive),
+	}
 	invokable, err := utils.InferTool(
 		"terminal_exec",
 		"在工作区内执行 shell 命令，返回退出码、合并输出、耗时和截断标记；破坏性命令返回需要审批，不会执行。",
@@ -77,6 +87,15 @@ func (t *terminal) exec(ctx context.Context, args terminalArgs) (terminalResult,
 	workdir, code, message := t.workspace.resolveDir(args.WorkDir)
 	if code != 0 {
 		return terminalResult{Command: Redact(command), Error: message, Code: code}, nil
+	}
+	if message, code := t.policy.Validate(command, workdir); code != 0 {
+		return terminalResult{
+			Command:  Redact(command),
+			ExitCode: -1,
+			Error:    message,
+			Code:     code,
+			WorkDir:  relative(t.workspace.root, workdir),
+		}, nil
 	}
 	if reason, dangerous := DetectDangerousCommand(command); dangerous && !DestructiveAllowed(ctx) {
 		return terminalResult{
@@ -114,9 +133,9 @@ func (t *terminal) exec(ctx context.Context, args terminalArgs) (terminalResult,
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, "sh", "-c", command)
+	cmd := t.sandbox.command(runCtx, command, workdir)
 	cmd.Dir = workdir
-	cmd.Env = terminalEnv()
+	cmd.Env = t.sandbox.environment(terminalEnv())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = time.Second
 	cmd.Cancel = func() error {
@@ -229,6 +248,12 @@ var dangerousPatterns = []struct {
 	{"chmod -R 777 /", regexp.MustCompile(`(?i)\bchmod\s+(?:-[a-z]+\s+)*777\s+/(?:\s|$)`)},
 	{"git reset --hard", regexp.MustCompile(`(?i)\bgit\s+reset\s+--hard\b`)},
 	{"git clean -fdx", regexp.MustCompile(`(?i)\bgit\s+clean\s+-[a-z]*f[a-z]*\b`)},
+	{"git push", regexp.MustCompile(`(?i)\bgit\b[^\n;&|]*\s+push(?:\s|$)`)},
+	{"find -delete", regexp.MustCompile(`(?i)\bfind\b[^\n;&|]*\s-delete\b`)},
+	{"kill", regexp.MustCompile(`(?i)(?:^|[;&|\n]\s*|\s)(?:kill|pkill|killall)(?:\s|$)`)},
+	{"chmod -R", regexp.MustCompile(`(?i)\bchmod\s+(?:[^;&|\n]*\s)?-[a-zA-Z]*R[a-zA-Z]*\b|\bchmod\s+--recursive\b`)},
+	{"chown -R", regexp.MustCompile(`(?i)\bchown\s+(?:[^;&|\n]*\s)?-[a-zA-Z]*R[a-zA-Z]*\b|\bchown\s+--recursive\b`)},
+	{"shred", regexp.MustCompile(`(?i)(?:^|[;&|\n]\s*|\s)shred(?:\s|$)`)},
 	{"block device write", regexp.MustCompile(`(?i)(?:>\s*|of\s*=\s*)/dev/(?:sd|nvme|hd|vd|mmcblk|disk)`)},
 	{"fork bomb", regexp.MustCompile(`:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:`)},
 }
