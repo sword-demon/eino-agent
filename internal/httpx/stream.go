@@ -164,6 +164,7 @@ func (w *streamWriter) emit(event conversation.StreamEvent) error {
 	}
 	payload := dto.SSEEvent{
 		Type:       string(event.Type),
+		AgentName:  event.AgentName,
 		Status:     event.Status,
 		SessionID:  event.SessionID,
 		Title:      event.Title,
@@ -177,6 +178,9 @@ func (w *streamWriter) emit(event conversation.StreamEvent) error {
 		DurationMS: duration,
 		Truncated:  event.Truncated,
 		Code:       event.Code,
+	}
+	if event.Type == conversation.EventObserve {
+		payload.Message = event.Content
 	}
 	if event.Type == conversation.EventError {
 		code, message, ok := clientError(event.Err)

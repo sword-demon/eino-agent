@@ -505,6 +505,7 @@ type sseEvent struct {
 	Truncated  bool   `json:"truncated"`
 	Code       int    `json:"code"`
 	Message    string `json:"message"`
+	AgentName  string `json:"agent_name"`
 }
 
 func parseSSE(t *testing.T, body string) []sseEvent {

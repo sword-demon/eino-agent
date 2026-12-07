@@ -83,7 +83,15 @@ func run() error {
 		return fmt.Errorf("build workspace tools: %w", err)
 	}
 
-	mainAgent, err := agent.New(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations, workspaceTools...)
+	mainAgent, err := agent.NewWithSubAgents(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations, workspaceTools,
+		agent.SubAgent{
+			Name:          "repo_analyzer",
+			Description:   "分析工作区仓库并输出结构化 Markdown 报告",
+			Instruction:   agent.RepoAnalyzerInstruction,
+			MaxIterations: cfg.Agent.RepoAnalyzerMaxIterations,
+			Tools:         workspaceTools,
+		},
+	)
 	if err != nil {
 		return err
 	}

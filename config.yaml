@@ -25,6 +25,7 @@ history:
 
 agent:
   max_iterations: 30
+  repo_analyzer_max_iterations: 20
 
 tools:
   scan_max_depth: 8

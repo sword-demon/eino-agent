@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/google/uuid"
@@ -95,6 +96,7 @@ type StreamEventType string
 const (
 	EventReady      StreamEventType = "ready"
 	EventSession    StreamEventType = "session"
+	EventObserve    StreamEventType = "observe"
 	EventToolCall   StreamEventType = "tool_call"
 	EventToolResult StreamEventType = "tool_result"
 	EventDelta      StreamEventType = "delta"
@@ -106,6 +108,7 @@ const (
 // maps Type and Err onto the wire contract.
 type StreamEvent struct {
 	Type       StreamEventType
+	AgentName  string
 	Status     string
 	SessionID  string
 	Title      string
@@ -255,7 +258,11 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 
 	var reply strings.Builder
 	var toolEvents []StreamEvent
+	var eventMu sync.Mutex
 	err = s.chatter.StreamWithHistory(runCtx, historyMessages(history, profile), content, func(event worktool.Event) error {
+		// The main event loop and tool goroutines can emit concurrently.
+		eventMu.Lock()
+		defer eventMu.Unlock()
 		switch event.Kind {
 		case worktool.EventDelta:
 			if event.Content == "" {
@@ -263,6 +270,14 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 			}
 			reply.WriteString(event.Content)
 			return emit(StreamEvent{Type: EventDelta, Content: event.Content})
+		case worktool.EventObserve:
+			mapped := StreamEvent{
+				Type:      EventObserve,
+				AgentName: event.AgentName,
+				Content:   event.Content,
+			}
+			toolEvents = append(toolEvents, mapped)
+			return emit(mapped)
 		case worktool.EventToolCall:
 			mapped := StreamEvent{
 				Type:      EventToolCall,
@@ -483,6 +498,8 @@ func (s *Service) streamFailure(emit StreamSink, err error) error {
 
 type replayEvent struct {
 	Type       string `json:"type"`
+	AgentName  string `json:"agent_name,omitempty"`
+	Message    string `json:"message,omitempty"`
 	Status     string `json:"status,omitempty"`
 	SessionID  string `json:"session_id,omitempty"`
 	Title      string `json:"title,omitempty"`
@@ -508,8 +525,14 @@ func renderEventsFor(requestedSessionID string, session *store.Session, messageI
 			ms := event.DurationMS
 			duration = &ms
 		}
+		var message string
+		if event.Type == EventObserve {
+			message = event.Content
+		}
 		events = append(events, replayEvent{
 			Type:       string(event.Type),
+			AgentName:  event.AgentName,
+			Message:    message,
 			CallID:     event.CallID,
 			Name:       event.Name,
 			Arguments:  event.Arguments,

@@ -18,11 +18,13 @@ const (
 	EventDelta      EventKind = "delta"
 	EventToolCall   EventKind = "tool_call"
 	EventToolResult EventKind = "tool_result"
+	EventObserve    EventKind = "observe"
 )
 
 // Event is the transport-neutral event emitted by the agent and mapped to SSE.
 type Event struct {
 	Kind       EventKind
+	AgentName  string
 	Content    string
 	CallID     string
 	Name       string

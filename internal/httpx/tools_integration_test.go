@@ -21,14 +21,15 @@ type scriptedModel struct {
 	mu     sync.Mutex
 	steps  []*schema.Message
 	inputs [][]*schema.Message
+	tools  [][]string
 }
 
-func (m *scriptedModel) Generate(_ context.Context, input []*schema.Message, _ ...model.Option) (*schema.Message, error) {
-	return m.next(input), nil
+func (m *scriptedModel) Generate(_ context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
+	return m.next(input, opts...), nil
 }
 
-func (m *scriptedModel) Stream(_ context.Context, input []*schema.Message, _ ...model.Option) (*schema.StreamReader[*schema.Message], error) {
-	message := m.next(input)
+func (m *scriptedModel) Stream(_ context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	message := m.next(input, opts...)
 	reader, writer := schema.Pipe[*schema.Message](1)
 	go func() {
 		defer writer.Close()
@@ -39,10 +40,16 @@ func (m *scriptedModel) Stream(_ context.Context, input []*schema.Message, _ ...
 	return reader, nil
 }
 
-func (m *scriptedModel) next(input []*schema.Message) *schema.Message {
+func (m *scriptedModel) next(input []*schema.Message, opts ...model.Option) *schema.Message {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.inputs = append(m.inputs, append([]*schema.Message(nil), input...))
+	common := model.GetCommonOptions(nil, opts...)
+	names := make([]string, 0, len(common.Tools))
+	for _, toolInfo := range common.Tools {
+		names = append(names, toolInfo.Name)
+	}
+	m.tools = append(m.tools, names)
 	if len(m.steps) == 0 {
 		return schema.AssistantMessage("完成", nil)
 	}
@@ -55,6 +62,16 @@ func (m *scriptedModel) allInputs() [][]*schema.Message {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([][]*schema.Message(nil), m.inputs...)
+}
+
+func (m *scriptedModel) toolNames() [][]string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([][]string, len(m.tools))
+	for i, names := range m.tools {
+		out[i] = append([]string(nil), names...)
+	}
+	return out
 }
 
 func toolCallMessage(id, name, arguments string) *schema.Message {

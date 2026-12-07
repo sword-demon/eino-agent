@@ -22,22 +22,76 @@ type Agent struct {
 	streamRunner *adk.Runner
 }
 
+// SubAgent describes a child agent exposed to the main agent as a tool.
+type SubAgent struct {
+	Name          string
+	Description   string
+	Instruction   string
+	MaxIterations int
+	Tools         []einoTool.BaseTool
+}
+
 const mainAgentName = "compose"
 
 const toolInstruction = "\n\n你可以使用 project_scan、project_search、read_files 查看工作区代码。" +
 	"路径必须位于工作区内；先扫描再读取，引用代码时给出相对路径和行号。"
 
+const subAgentInstruction = "\n\n可用子 Agent：repo_analyzer（分析工作区仓库并输出结构化报告）。" +
+	"当用户要求整体分析、理解或介绍当前仓库时，必须调用 repo_analyzer，不要自己逐个调用只读工具；" +
+	"子 Agent 的最终报告会直接返回给用户。"
+
 // New builds the main agent around an injected chat model. Tests supply a fake
 // model; production supplies the DeepSeek-backed OpenAI-compatible model.
 func New(ctx context.Context, chatModel model.BaseModel[*schema.Message], instruction string, maxIterations int, tools ...einoTool.BaseTool) (*Agent, error) {
+	return NewWithSubAgents(ctx, chatModel, instruction, maxIterations, tools)
+}
+
+// NewWithSubAgents builds the main agent and exposes each sub-agent as an
+// AgentTool. Sub-agent final text is returned directly to the caller.
+func NewWithSubAgents(ctx context.Context, chatModel model.BaseModel[*schema.Message], instruction string, maxIterations int, tools []einoTool.BaseTool, subAgents ...SubAgent) (*Agent, error) {
 	if chatModel == nil {
 		return nil, errors.New("chat model is required")
 	}
 	if maxIterations <= 0 {
 		return nil, errors.New("max iterations must be positive")
 	}
+
+	allTools := append([]einoTool.BaseTool(nil), tools...)
+	returnDirectly := make(map[string]bool, len(subAgents))
+	for _, sub := range subAgents {
+		if err := validateSubAgent(sub); err != nil {
+			return nil, err
+		}
+		childInstruction := strings.TrimSpace(sub.Instruction)
+		if len(sub.Tools) > 0 {
+			childInstruction += toolInstruction
+		}
+		childConfig := &adk.ChatModelAgentConfig{
+			Name:          sub.Name,
+			Description:   sub.Description,
+			Instruction:   childInstruction,
+			Model:         chatModel,
+			MaxIterations: sub.MaxIterations,
+		}
+		if len(sub.Tools) > 0 {
+			childConfig.ToolsConfig = adk.ToolsConfig{
+				ToolsNodeConfig: compose.ToolsNodeConfig{Tools: sub.Tools, ExecuteSequentially: true},
+			}
+		}
+		child, err := adk.NewChatModelAgent(ctx, childConfig)
+		if err != nil {
+			return nil, fmt.Errorf("build sub-agent %s: %w", sub.Name, err)
+		}
+		agentTool := adk.NewAgentTool(ctx, child)
+		allTools = append(allTools, agentTool)
+		returnDirectly[sub.Name] = true
+	}
+
 	if len(tools) > 0 {
 		instruction = strings.TrimSpace(instruction) + toolInstruction
+	}
+	if len(subAgents) > 0 {
+		instruction = strings.TrimSpace(instruction) + subAgentInstruction
 	}
 
 	config := &adk.ChatModelAgentConfig{
@@ -47,10 +101,12 @@ func New(ctx context.Context, chatModel model.BaseModel[*schema.Message], instru
 		Model:         chatModel,
 		MaxIterations: maxIterations,
 	}
-	if len(tools) > 0 {
+	if len(allTools) > 0 {
 		config.ToolsConfig = adk.ToolsConfig{
 			// ponytail: serial execution keeps tool events ordered and the sink lock-free.
-			ToolsNodeConfig: compose.ToolsNodeConfig{Tools: tools, ExecuteSequentially: true},
+			ToolsNodeConfig:    compose.ToolsNodeConfig{Tools: allTools, ExecuteSequentially: true},
+			ReturnDirectly:     returnDirectly,
+			EmitInternalEvents: len(subAgents) > 0,
 		}
 	}
 
@@ -63,6 +119,22 @@ func New(ctx context.Context, chatModel model.BaseModel[*schema.Message], instru
 		runner:       adk.NewRunner(ctx, adk.RunnerConfig{Agent: mainAgent}),
 		streamRunner: adk.NewRunner(ctx, adk.RunnerConfig{Agent: mainAgent, EnableStreaming: true}),
 	}, nil
+}
+
+func validateSubAgent(sub SubAgent) error {
+	if strings.TrimSpace(sub.Name) == "" {
+		return errors.New("sub-agent name is required")
+	}
+	if strings.TrimSpace(sub.Description) == "" {
+		return fmt.Errorf("sub-agent %s description is required", sub.Name)
+	}
+	if strings.TrimSpace(sub.Instruction) == "" {
+		return fmt.Errorf("sub-agent %s instruction is required", sub.Name)
+	}
+	if sub.MaxIterations <= 0 {
+		return fmt.Errorf("sub-agent %s max iterations must be positive", sub.Name)
+	}
+	return nil
 }
 
 // Chat sends one turn to the agent and returns the final assistant text.
@@ -109,7 +181,8 @@ func (a *Agent) StreamWithHistory(ctx context.Context, history []*schema.Message
 	}
 	ctx = worktool.WithEmitter(ctx, onEvent)
 
-	emitted := false
+	streamed := make(map[string]bool)
+	seenCalls := make(map[string]bool)
 	iterator := a.streamRunner.Run(ctx, withUserMessage(history, input))
 	for {
 		event, ok := iterator.Next()
@@ -131,11 +204,13 @@ func (a *Agent) StreamWithHistory(ctx context.Context, history []*schema.Message
 			if output.MessageStream == nil {
 				continue
 			}
-			err := streamDeltas(ctx, output.MessageStream, func(text string) error {
+			err := streamDeltas(ctx, output.MessageStream, func(chunk *schema.Message) error {
+				return observeSubAgentCalls(event.AgentName, chunk.ToolCalls, seenCalls, onEvent)
+			}, func(text string) error {
 				if text == "" {
 					return nil
 				}
-				emitted = true
+				streamed[event.AgentName] = true
 				return onEvent(worktool.Event{Kind: worktool.EventDelta, Content: text})
 			})
 			if err != nil {
@@ -143,15 +218,21 @@ func (a *Agent) StreamWithHistory(ctx context.Context, history []*schema.Message
 			}
 			continue
 		}
-		// A non-streaming final message is the whole reply. If the model
+		if output.Message == nil {
+			continue
+		}
+		if err := observeSubAgentCalls(event.AgentName, output.Message.ToolCalls, seenCalls, onEvent); err != nil {
+			return err
+		}
+		// A non-streaming final message is the whole reply. If that agent
 		// already streamed chunks, forwarding it again would duplicate text.
-		if emitted || output.Message == nil || output.Message.Role != schema.Assistant {
+		if streamed[event.AgentName] || output.Message.Role != schema.Assistant {
 			continue
 		}
 		if output.Message.Content == "" {
 			continue
 		}
-		emitted = true
+		streamed[event.AgentName] = true
 		if err := onEvent(worktool.Event{Kind: worktool.EventDelta, Content: output.Message.Content}); err != nil {
 			return err
 		}
@@ -162,7 +243,7 @@ func (a *Agent) StreamWithHistory(ctx context.Context, history []*schema.Message
 	return nil
 }
 
-func streamDeltas(ctx context.Context, stream *schema.StreamReader[*schema.Message], onDelta func(string) error) error {
+func streamDeltas(ctx context.Context, stream *schema.StreamReader[*schema.Message], onChunk func(*schema.Message) error, onDelta func(string) error) error {
 	defer stream.Close()
 	for {
 		chunk, err := stream.Recv()
@@ -172,17 +253,59 @@ func streamDeltas(ctx context.Context, stream *schema.StreamReader[*schema.Messa
 		if err != nil {
 			return fmt.Errorf("read model stream: %w", err)
 		}
-		if chunk == nil || chunk.Content == "" {
+		if chunk == nil {
 			continue
 		}
-		if err := onDelta(chunk.Content); err != nil {
-			return err
+		if onChunk != nil {
+			if err := onChunk(chunk); err != nil {
+				return err
+			}
+		}
+		if chunk.Content != "" {
+			if err := onDelta(chunk.Content); err != nil {
+				return err
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 	}
 }
+
+// observeSubAgentCalls turns a sub-agent's model tool calls into observe
+// events, deduplicated because streaming providers repeat the call metadata.
+func observeSubAgentCalls(agentName string, calls []schema.ToolCall, seen map[string]bool, onEvent func(worktool.Event) error) error {
+	if agentName == "" || agentName == mainAgentName {
+		return nil
+	}
+	for _, call := range calls {
+		name := strings.TrimSpace(call.Function.Name)
+		if name == "" {
+			continue
+		}
+		idKey := ""
+		if call.ID != "" {
+			idKey = "id:" + call.ID
+		}
+		nameKey := "name:" + name
+		if (idKey != "" && seen[idKey]) || seen[nameKey] {
+			continue
+		}
+		seen[nameKey] = true
+		if idKey != "" {
+			seen[idKey] = true
+		}
+		if err := onEvent(worktool.Event{
+			Kind:      worktool.EventObserve,
+			AgentName: agentName,
+			Content:   "调用工具 " + name,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func consumeEvents(iterator *adk.AsyncIterator[*adk.AgentEvent]) (string, error) {
 	var reply string
 	for {

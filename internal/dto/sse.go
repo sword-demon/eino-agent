@@ -4,6 +4,7 @@ package dto
 // written to the event: line so clients can dispatch without parsing first.
 type SSEEvent struct {
 	Type       string `json:"type"`
+	AgentName  string `json:"agent_name,omitempty"`
 	Status     string `json:"status,omitempty"`
 	SessionID  string `json:"session_id,omitempty"`
 	Title      string `json:"title,omitempty"`
