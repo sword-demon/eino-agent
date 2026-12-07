@@ -106,17 +106,22 @@ func NewWorkspaceTools(root string, limits Limits) ([]tool.BaseTool, error) {
 // the only accurate place to observe them.
 type observed struct {
 	tool.InvokableTool
-	name string
+	name         string
+	sanitizeArgs func(string) string
 }
 
 func (o observed) InvokableRun(ctx context.Context, argumentsInJSON string, opts ...tool.Option) (result string, err error) {
 	callID := compose.GetToolCallID(ctx)
 	started := time.Now()
+	arguments := argumentsInJSON
+	if o.sanitizeArgs != nil {
+		arguments = o.sanitizeArgs(arguments)
+	}
 	if emitErr := emitEvent(ctx, Event{
 		Kind:      EventToolCall,
 		CallID:    callID,
 		Name:      o.name,
-		Arguments: Redact(argumentsInJSON),
+		Arguments: Redact(arguments),
 	}); emitErr != nil {
 		return "", emitErr
 	}

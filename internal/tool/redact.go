@@ -13,12 +13,26 @@ var redactions = []struct {
 	replacement string
 }{
 	{
+		// URL userinfo: keep the scheme, drop the credentials.
+		regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+(:[^/\s@]*)?@`),
+		"${1}[REDACTED]@",
+	},
+	{
+		regexp.MustCompile(`(?i)\b(basic\s+)[A-Za-z0-9+/=]{8,}`),
+		"${1}[REDACTED]",
+	},
+	{
+		// Header-style cookie values; the ^ anchor keeps JSON keys untouched.
+		regexp.MustCompile(`(?im)^(set-cookie|cookie)\s*:\s*.*$`),
+		"${1}: [REDACTED]",
+	},
+	{
 		regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}`),
 		"${1}[REDACTED]",
 	},
 	{
-		regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|token|password|passwd|pwd)\b("?)(\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s"',;]{4,})`),
-		"${1}${2}${3}[REDACTED]",
+		regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|client[_-]?secret|token|password|passwd|pwd)\b("?)(\s*[:=]\s*)("(?:[^"\\]|\\.)*"|'[^'\n]*'|[^\s"',;]{4,})`),
+		"${1}${2}${3}\"[REDACTED]\"",
 	},
 	{
 		regexp.MustCompile(`\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}\b`),

@@ -9,7 +9,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -39,6 +41,55 @@ func dialTo(server *httptest.Server) func(context.Context, string, string) (net.
 		var dialer net.Dialer
 		return dialer.DialContext(ctx, network, server.Listener.Addr().String())
 	}
+}
+
+type dialRecorder struct {
+	mu        sync.Mutex
+	server    *httptest.Server
+	addresses []string
+	failFirst bool
+}
+
+func (r *dialRecorder) dial(ctx context.Context, network, address string) (net.Conn, error) {
+	r.mu.Lock()
+	r.addresses = append(r.addresses, address)
+	attempt := len(r.addresses)
+	r.mu.Unlock()
+	if r.failFirst && attempt == 1 {
+		return nil, errors.New("first dial failed")
+	}
+	var dialer net.Dialer
+	return dialer.DialContext(ctx, network, r.server.Listener.Addr().String())
+}
+
+func (r *dialRecorder) calls() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.addresses...)
+}
+
+func dialRouter(servers map[string]*httptest.Server) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		server, ok := servers[host]
+		if !ok {
+			return nil, fmt.Errorf("unexpected dial host %q", host)
+		}
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, network, server.Listener.Addr().String())
+	}
+}
+
+func mustURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		t.Fatalf("parse %q: %v", raw, err)
+	}
+	return parsed
 }
 
 func newTestHTTPTool(t *testing.T, limits Limits, resolve func(context.Context, string) ([]net.IP, error), dial func(context.Context, string, string) (net.Conn, error)) einoTool.InvokableTool {
@@ -101,6 +152,15 @@ func TestValidateHTTPURL(t *testing.T) {
 		{"http://192.168.1.1/", http.StatusForbidden},
 		{"http://169.254.169.254/latest/meta-data", http.StatusForbidden},
 		{"http://0.0.0.0/", http.StatusForbidden},
+		{"http://0.0.0.1/", http.StatusForbidden},
+		{"http://100.64.0.1/", http.StatusForbidden},
+		{"http://100.100.100.200/", http.StatusForbidden},
+		{"http://192.0.0.1/", http.StatusForbidden},
+		{"http://198.18.0.1/", http.StatusForbidden},
+		{"http://240.0.0.1/", http.StatusForbidden},
+		{"http://255.255.255.255/", http.StatusForbidden},
+		{"http://[64:ff9b::a00:1]/", http.StatusForbidden},
+		{"http://[fec0::1]/", http.StatusForbidden},
 		{"http://224.0.0.1/", http.StatusForbidden},
 		{"http://[ff02::1]/", http.StatusForbidden},
 		{"http://[fe80::1]/", http.StatusForbidden},
@@ -126,6 +186,9 @@ func TestIsBlockedIP(t *testing.T) {
 		"127.0.0.1", "127.1.2.3", "::1", "::",
 		"10.0.0.1", "172.16.0.1", "192.168.0.1",
 		"169.254.1.1", "0.0.0.0",
+		"0.0.0.1", "100.64.0.1", "100.100.100.200", "100.127.255.255",
+		"192.0.0.1", "198.18.0.1", "198.19.255.255", "240.0.0.1",
+		"255.255.255.255", "fec0::1", "64:ff9b::a00:1",
 		"224.0.0.1", "ff02::1", "fe80::1",
 		"fc00::1", "fd12:3456::1", "::ffff:127.0.0.1",
 	}
@@ -268,10 +331,12 @@ func TestHTTPToolRejectsBlockedDestinations(t *testing.T) {
 		{"loopback literal", "http://127.0.0.1/", nil, http.StatusForbidden},
 		{"private literal", "http://10.1.2.3/", nil, http.StatusForbidden},
 		{"metadata literal", "http://169.254.169.254/latest/meta-data", nil, http.StatusForbidden},
+		{"special-use literal", "http://100.100.100.200/", nil, http.StatusForbidden},
 		{"ipv6 loopback literal", "http://[::1]/", nil, http.StatusForbidden},
 		{"localhost name", "http://localhost/", nil, http.StatusForbidden},
 		{"dns loopback", "http://internal.test/", map[string][]string{"internal.test": {"127.0.0.1"}}, http.StatusForbidden},
 		{"dns private", "http://internal.test/", map[string][]string{"internal.test": {"10.0.0.8"}}, http.StatusForbidden},
+		{"dns special-use", "http://internal.test/", map[string][]string{"internal.test": {"100.100.100.200"}}, http.StatusForbidden},
 		{"dns mixed answers", "http://internal.test/", map[string][]string{"internal.test": {"93.184.216.34", "192.168.0.10"}}, http.StatusForbidden},
 		{"bad scheme", "file:///etc/passwd", nil, http.StatusBadRequest},
 		{"userinfo", "http://user:fake-password-word@example.test/", nil, http.StatusBadRequest},
@@ -419,12 +484,13 @@ func TestHTTPToolRejectsRedirectToBlockedHost(t *testing.T) {
 	}))
 	defer server.Close()
 
+	recorder := &dialRecorder{server: server}
 	invokable := newTestHTTPTool(t, DefaultLimits(),
 		staticResolver(map[string][]string{
 			"example.test": {"93.184.216.34"},
 			"blocked.test": {"10.0.0.9"},
 		}),
-		dialTo(server),
+		recorder.dial,
 	)
 	result := runHTTP(t, invokable, httpArgs{URL: "http://example.test/start"})
 	if result.Code != http.StatusForbidden {
@@ -432,6 +498,10 @@ func TestHTTPToolRejectsRedirectToBlockedHost(t *testing.T) {
 	}
 	if !strings.Contains(result.Error, "blocked") {
 		t.Fatalf("redirect error = %q", result.Error)
+	}
+	calls := recorder.calls()
+	if len(calls) != 1 || calls[0] != "93.184.216.34:80" {
+		t.Fatalf("dial addresses = %v, want only the original host", calls)
 	}
 }
 
@@ -498,5 +568,240 @@ func TestHTTPToolTimesOutWhileReadingBody(t *testing.T) {
 	}
 	if !strings.Contains(result.Error, "timed out") {
 		t.Fatalf("timeout error = %q", result.Error)
+	}
+}
+
+func TestHTTPToolPinsResolvedIP(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer server.Close()
+
+	recorder := &dialRecorder{server: server}
+	invokable := newTestHTTPTool(t, DefaultLimits(),
+		staticResolver(map[string][]string{"example.test": {"93.184.216.34"}}),
+		recorder.dial,
+	)
+	result := runHTTP(t, invokable, httpArgs{URL: "http://example.test/data"})
+	if result.Error != "" {
+		t.Fatalf("result = %+v, want success", result)
+	}
+	calls := recorder.calls()
+	if len(calls) != 1 || calls[0] != "93.184.216.34:80" {
+		t.Fatalf("dial addresses = %v, want pinned IP:port", calls)
+	}
+}
+
+func TestHTTPToolRetriesSecondResolvedIP(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer server.Close()
+
+	recorder := &dialRecorder{server: server, failFirst: true}
+	invokable := newTestHTTPTool(t, DefaultLimits(),
+		staticResolver(map[string][]string{"example.test": {"93.184.216.34", "93.184.216.35"}}),
+		recorder.dial,
+	)
+	result := runHTTP(t, invokable, httpArgs{URL: "http://example.test/data"})
+	if result.Error != "" {
+		t.Fatalf("result = %+v, want success", result)
+	}
+	calls := recorder.calls()
+	if len(calls) != 2 || calls[0] != "93.184.216.34:80" || calls[1] != "93.184.216.35:80" {
+		t.Fatalf("dial addresses = %v, want both resolved IPs", calls)
+	}
+}
+
+func TestHTTPToolStripsCrossOriginRedirectHeaders(t *testing.T) {
+	var gotHeaders http.Header
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeaders = r.Header.Clone()
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "target")
+	}))
+	defer target.Close()
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://redirect.test/next", http.StatusFound)
+	}))
+	defer origin.Close()
+
+	invokable := newTestHTTPTool(t, DefaultLimits(),
+		staticResolver(map[string][]string{
+			"origin.test":   {"93.184.216.34"},
+			"redirect.test": {"93.184.216.35"},
+		}),
+		dialRouter(map[string]*httptest.Server{
+			"93.184.216.34": origin,
+			"93.184.216.35": target,
+		}),
+	)
+	result := runHTTP(t, invokable, httpArgs{
+		URL: "http://origin.test/start",
+		Headers: map[string]string{
+			"Authorization": "Bearer eyJhbGciOiJIUzI1NiJ9",
+			"X-Api-Key":     "sk-live-1234567890abcdef",
+			"Cookie":        "session=json-secret-value-42",
+			"Accept":        "application/json",
+		},
+	})
+	if result.Error != "" || result.Content != "target" {
+		t.Fatalf("result = %+v, want successful cross-origin redirect", result)
+	}
+	for _, name := range []string{"Authorization", "X-Api-Key", "Cookie"} {
+		if value := gotHeaders.Get(name); value != "" {
+			t.Fatalf("cross-origin redirect forwarded %s=%q", name, value)
+		}
+	}
+	if got := gotHeaders.Get("Accept"); got != "application/json" {
+		t.Fatalf("safe header Accept = %q, want application/json", got)
+	}
+}
+
+func TestHTTPToolKeepsSameOriginRedirectHeaders(t *testing.T) {
+	var got string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "http://origin.test/final", http.StatusFound)
+			return
+		}
+		got = r.Header.Get("X-Api-Key")
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer server.Close()
+
+	invokable := newTestHTTPTool(t, DefaultLimits(),
+		staticResolver(map[string][]string{"origin.test": {"93.184.216.34"}}),
+		dialTo(server),
+	)
+	result := runHTTP(t, invokable, httpArgs{
+		URL:     "http://origin.test/start",
+		Headers: map[string]string{"X-Api-Key": "same-origin-key"},
+	})
+	if result.Error != "" {
+		t.Fatalf("result = %+v, want success", result)
+	}
+	if got != "same-origin-key" {
+		t.Fatalf("same-origin redirect header = %q, want preserved", got)
+	}
+}
+
+func TestHTTPToolRejectsRedirectWithUserinfo(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "http://user:fake-secret@example.test/next", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "must not be reached")
+	}))
+	defer server.Close()
+
+	invokable := newTestHTTPTool(t, DefaultLimits(),
+		staticResolver(map[string][]string{"example.test": {"93.184.216.34"}}),
+		dialTo(server),
+	)
+	result := runHTTP(t, invokable, httpArgs{URL: "http://example.test/start"})
+	if result.Code != http.StatusBadRequest {
+		t.Fatalf("result = %+v, want 400", result)
+	}
+	if !strings.Contains(result.Error, "user information") {
+		t.Fatalf("redirect error = %q", result.Error)
+	}
+	if strings.Contains(result.Error, "fake-secret") || strings.Contains(result.URL, "fake-secret") {
+		t.Fatalf("redirect userinfo leaked: %+v", result)
+	}
+}
+
+func TestHTTPToolStopsAfterTooManyRedirects(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://example.test/loop", http.StatusFound)
+	}))
+	defer server.Close()
+
+	invokable := newTestHTTPTool(t, DefaultLimits(),
+		staticResolver(map[string][]string{"example.test": {"93.184.216.34"}}),
+		dialTo(server),
+	)
+	result := runHTTP(t, invokable, httpArgs{URL: "http://example.test/start"})
+	if result.Code != http.StatusBadRequest {
+		t.Fatalf("result = %+v, want 400", result)
+	}
+	if !strings.Contains(result.Error, "redirect") {
+		t.Fatalf("redirect error = %q", result.Error)
+	}
+}
+
+func TestCheckRedirectRejectsHTTPSDowngrade(t *testing.T) {
+	fetcher := &httpFetcher{}
+	initial := &http.Request{URL: mustURL(t, "https://example.test/")}
+	request := &http.Request{URL: mustURL(t, "http://example.test/next"), Header: make(http.Header)}
+	err := fetcher.checkRedirect(request, []*http.Request{initial})
+	toolErr, ok := err.(*httpToolError)
+	if !ok || toolErr.Code != http.StatusBadRequest {
+		t.Fatalf("checkRedirect = %v, want 400 downgrade rejection", err)
+	}
+}
+
+func TestHTTPToolHonorsPerRequestTimeoutAboveConfig(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(1500 * time.Millisecond)
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer server.Close()
+
+	invokable := newTestHTTPTool(t, Limits{HTTPTimeoutSeconds: 1},
+		staticResolver(map[string][]string{"example.test": {"93.184.216.34"}}),
+		dialTo(server),
+	)
+	result := runHTTP(t, invokable, httpArgs{URL: "http://example.test/slow", TimeoutSeconds: 3})
+	if result.Error != "" || result.Content != "ok" {
+		t.Fatalf("result = %+v, want per-request timeout to win", result)
+	}
+}
+
+func TestHTTPToolRedactsEventArguments(t *testing.T) {
+	invokable := newTestHTTPTool(t, DefaultLimits(), staticResolver(nil), func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("dial must not be reached")
+	})
+	var events []Event
+	ctx := WithEmitter(context.Background(), func(event Event) error {
+		events = append(events, event)
+		return nil
+	})
+	arguments := `{"url":"http://user:fake-secret@example.test/","headers":{"X-Api-Key":"sk-live-1234567890abcdef","Cookie":"session=json-secret-value-42"},"body":"client_secret=eyJhbGciOiJIUzI1NiJ9"}`
+	if _, err := invokable.InvokableRun(ctx, arguments); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("events = %+v", events)
+	}
+	if !json.Valid([]byte(events[0].Arguments)) {
+		t.Fatalf("event arguments are not valid JSON: %s", events[0].Arguments)
+	}
+	for _, secret := range []string{
+		"fake-secret", "sk-live-1234567890abcdef", "json-secret-value-42", "eyJhbGciOiJIUzI1NiJ9",
+	} {
+		if strings.Contains(events[0].Arguments, secret) || strings.Contains(events[1].Result, secret) {
+			t.Fatalf("event leaked %q: call=%s result=%s", secret, events[0].Arguments, events[1].Result)
+		}
+	}
+}
+
+func TestHTTPToolDoesNotEchoMalformedUserinfo(t *testing.T) {
+	invokable := newTestHTTPTool(t, DefaultLimits(), staticResolver(nil), func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("dial must not be reached")
+	})
+	result := runHTTP(t, invokable, httpArgs{URL: "http://user:fake-secret@example.test:bad/"})
+	if result.Code != http.StatusBadRequest {
+		t.Fatalf("result = %+v, want 400", result)
+	}
+	if strings.Contains(result.Error, "fake-secret") || strings.Contains(result.URL, "fake-secret") {
+		t.Fatalf("malformed URL secret leaked: %+v", result)
 	}
 }

@@ -3,6 +3,7 @@ package tool
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -98,12 +99,11 @@ func newHTTPTool(limits Limits, deps httpDeps) (tool.BaseTool, error) {
 	}
 	fetcher.client = &http.Client{
 		Transport: &http.Transport{
-			Proxy:                 nil, // never inherit HTTP_PROXY/HTTPS_PROXY
-			DialContext:           fetcher.dialContext,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: time.Duration(normalized.HTTPTimeoutSeconds) * time.Second,
-			IdleConnTimeout:       30 * time.Second,
-			MaxIdleConns:          10,
+			Proxy:               nil, // never inherit HTTP_PROXY/HTTPS_PROXY
+			DialContext:         fetcher.dialContext,
+			TLSHandshakeTimeout: 10 * time.Second,
+			IdleConnTimeout:     30 * time.Second,
+			MaxIdleConns:        10,
 		},
 		CheckRedirect: fetcher.checkRedirect,
 	}
@@ -116,7 +116,7 @@ func newHTTPTool(limits Limits, deps httpDeps) (tool.BaseTool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build http_request: %w", err)
 	}
-	return observed{InvokableTool: invokable, name: "http_request"}, nil
+	return observed{InvokableTool: invokable, name: "http_request", sanitizeArgs: sanitizeHTTPArguments}, nil
 }
 
 func defaultHTTPResolve(ctx context.Context, host string) ([]net.IP, error) {
@@ -148,7 +148,8 @@ func parseHTTPURLValue(raw string) (*url.URL, error) {
 	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil {
-		return nil, &httpToolError{Code: http.StatusBadRequest, Message: "invalid url: " + err.Error()}
+		// url.Error includes the raw URL, which may contain credentials.
+		return nil, &httpToolError{Code: http.StatusBadRequest, Message: "invalid url"}
 	}
 	if err := validateHTTPURL(parsed); err != nil {
 		return nil, err
@@ -183,17 +184,48 @@ func validateHTTPURL(parsed *url.URL) error {
 	return nil
 }
 
-// isBlockedIP rejects loopback, private, link-local, unspecified, and multicast
-// destinations, including IPv4-mapped IPv6 forms.
+// isBlockedIP rejects loopback, private, link-local, unspecified, multicast,
+// and other special-use ranges, including IPv4-mapped IPv6 forms.
 func isBlockedIP(ip net.IP) bool {
-	return ip == nil ||
+	if ip == nil ||
 		ip.IsUnspecified() ||
 		ip.IsLoopback() ||
 		ip.IsPrivate() ||
 		ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() ||
 		ip.IsInterfaceLocalMulticast() ||
-		ip.IsMulticast()
+		ip.IsMulticast() {
+		return true
+	}
+	for _, network := range blockedHTTPNetworks {
+		if network.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+var blockedHTTPNetworks = mustParseHTTPNetworks(
+	"0.0.0.0/8",          // "this network"
+	"100.64.0.0/10",      // carrier-grade NAT
+	"192.0.0.0/24",       // IETF protocol assignments
+	"198.18.0.0/15",      // benchmarking
+	"240.0.0.0/4",        // reserved
+	"255.255.255.255/32", // limited broadcast
+	"64:ff9b::/96",       // NAT64
+	"fec0::/10",          // deprecated site-local
+)
+
+func mustParseHTTPNetworks(raw ...string) []*net.IPNet {
+	networks := make([]*net.IPNet, 0, len(raw))
+	for _, cidr := range raw {
+		_, network, err := net.ParseCIDR(cidr)
+		if err != nil {
+			panic("invalid blocked HTTP network " + cidr + ": " + err.Error())
+		}
+		networks = append(networks, network)
+	}
+	return networks
 }
 
 func (f *httpFetcher) dialContext(ctx context.Context, network, address string) (net.Conn, error) {
@@ -242,6 +274,18 @@ func (f *httpFetcher) dialContext(ctx context.Context, network, address string) 
 	return nil, &httpToolError{Code: http.StatusBadGateway, Message: fmt.Sprintf("connect %s: %v", host, lastErr)}
 }
 
+var redirectSafeHeaders = map[string]struct{}{
+	"accept":              {},
+	"accept-encoding":     {},
+	"accept-language":     {},
+	"user-agent":          {},
+	"range":               {},
+	"if-match":            {},
+	"if-none-match":       {},
+	"if-modified-since":   {},
+	"if-unmodified-since": {},
+}
+
 func (f *httpFetcher) checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= maxHTTPRedirects {
 		return &httpToolError{
@@ -249,7 +293,90 @@ func (f *httpFetcher) checkRedirect(req *http.Request, via []*http.Request) erro
 			Message: fmt.Sprintf("stopped after %d redirects", maxHTTPRedirects),
 		}
 	}
-	return validateHTTPURL(req.URL)
+	if err := validateHTTPURL(req.URL); err != nil {
+		return err
+	}
+	if len(via) == 0 {
+		return nil
+	}
+	initial := via[0].URL
+	if strings.EqualFold(initial.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
+		return &httpToolError{Code: http.StatusBadRequest, Message: "refusing to follow https to http redirect"}
+	}
+	if !sameHTTPOrigin(initial, req.URL) {
+		// Go only strips Authorization, Cookie, and Proxy-Authorization on its
+		// own. Drop every caller-supplied header that could carry a credential.
+		for name := range req.Header {
+			if _, safe := redirectSafeHeaders[strings.ToLower(name)]; !safe {
+				req.Header.Del(name)
+			}
+		}
+	}
+	return nil
+}
+
+func sameHTTPOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(strings.TrimSuffix(a.Hostname(), "."), strings.TrimSuffix(b.Hostname(), ".")) &&
+		httpEffectivePort(a) == httpEffectivePort(b)
+}
+
+func httpEffectivePort(parsed *url.URL) string {
+	if port := parsed.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func sanitizeHTTPArguments(raw string) string {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+		return Redact(raw)
+	}
+	if encodedHeaders, ok := fields["headers"]; ok {
+		var headers map[string]string
+		if err := json.Unmarshal(encodedHeaders, &headers); err == nil {
+			for name := range headers {
+				headers[name] = "[REDACTED]"
+			}
+			if encoded, err := json.Marshal(headers); err == nil {
+				fields["headers"] = encoded
+			}
+		} else {
+			fields["headers"] = json.RawMessage(`"[REDACTED]"`)
+		}
+	}
+	if encodedBody, ok := fields["body"]; ok {
+		var body string
+		if err := json.Unmarshal(encodedBody, &body); err == nil && body != "" {
+			fields["body"] = json.RawMessage(`"[REDACTED]"`)
+		}
+	}
+	if encodedURL, ok := fields["url"]; ok {
+		var target string
+		if err := json.Unmarshal(encodedURL, &target); err == nil {
+			if encoded, err := json.Marshal(Redact(target)); err == nil {
+				fields["url"] = encoded
+			}
+		} else {
+			fields["url"] = json.RawMessage(`"[REDACTED]"`)
+		}
+	}
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return Redact(raw)
+	}
+	return string(encoded)
 }
 
 func (f *httpFetcher) request(ctx context.Context, args httpArgs) (httpResult, error) {
