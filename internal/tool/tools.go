@@ -19,21 +19,26 @@ const (
 	EventToolCall   EventKind = "tool_call"
 	EventToolResult EventKind = "tool_result"
 	EventObserve    EventKind = "observe"
+	EventInterrupt  EventKind = "interrupt"
 )
 
 // Event is the transport-neutral event emitted by the agent and mapped to SSE.
 type Event struct {
-	Kind       EventKind
-	AgentName  string
-	Content    string
-	CallID     string
-	Name       string
-	Arguments  string
-	Result     string
-	Error      string
-	DurationMS int64
-	Truncated  bool
-	Code       int
+	Kind         EventKind
+	AgentName    string
+	Content      string
+	CallID       string
+	Name         string
+	Arguments    string
+	Result       string
+	Error        string
+	DurationMS   int64
+	Truncated    bool
+	Code         int
+	ApprovalID   string
+	CheckpointID string
+	InterruptID  string
+	Reason       string
 }
 
 // Emitter receives events synchronously. Returning an error stops the tool run.

@@ -22,10 +22,17 @@ const DemoUserID = "demo-user"
 const maxContentRunes = 32768
 
 var (
-	ErrEmptyContent     = errors.New("content is required")
-	ErrContentTooLong   = errors.New("content is too long")
-	ErrSessionNotFound  = errors.New("session not found")
-	ErrSessionForbidden = errors.New("session does not belong to user")
+	ErrEmptyContent      = errors.New("content is required")
+	ErrContentTooLong    = errors.New("content is too long")
+	ErrSessionNotFound   = errors.New("session not found")
+	ErrSessionForbidden  = errors.New("session does not belong to user")
+	ErrApprovalNotFound  = errors.New("approval not found")
+	ErrApprovalForbidden = errors.New("approval does not belong to session")
+	ErrApprovalResolved  = errors.New("approval is no longer pending")
+	ErrApprovalNotReady  = errors.New("approval interrupt is not ready")
+	ErrCheckpointMissing = errors.New("approval checkpoint is missing")
+	ErrInvalidDecision   = errors.New("decision must be approve or reject")
+	ErrCommentTooLong    = errors.New("comment is too long")
 )
 
 // Store is the persistence capability the conversation service needs.
@@ -41,6 +48,10 @@ type Store interface {
 	ListRecentMessages(ctx context.Context, sessionID string, limit int) ([]store.Message, error)
 	UpsertProfile(ctx context.Context, userID string, input store.ProfileInput) (*store.Profile, error)
 	GetProfile(ctx context.Context, userID string) (*store.Profile, error)
+	GetApproval(ctx context.Context, id string) (*store.Approval, error)
+	ResolveApproval(ctx context.Context, id string, status store.ApprovalStatus, comment, result string) (bool, error)
+	LoadCheckpoint(ctx context.Context, id string) ([]byte, bool, error)
+	DeleteCheckpoint(ctx context.Context, id string) error
 }
 
 // Chatter is the agent capability the conversation service needs.
@@ -49,6 +60,7 @@ type Chatter interface {
 	Stream(ctx context.Context, input string, onEvent func(worktool.Event) error) error
 	ChatWithHistory(ctx context.Context, history []*schema.Message, input string) (string, error)
 	StreamWithHistory(ctx context.Context, history []*schema.Message, input string, onEvent func(worktool.Event) error) error
+	ResumeStream(ctx context.Context, checkpointID, interruptID string, decision worktool.ApprovalDecision, onEvent func(worktool.Event) error) error
 }
 
 type Service struct {
@@ -100,6 +112,7 @@ const (
 	EventObserve    StreamEventType = "observe"
 	EventToolCall   StreamEventType = "tool_call"
 	EventToolResult StreamEventType = "tool_result"
+	EventInterrupt  StreamEventType = "interrupt"
 	EventDelta      StreamEventType = "delta"
 	EventDone       StreamEventType = "done"
 	EventError      StreamEventType = "error"
@@ -108,22 +121,27 @@ const (
 // StreamEvent is the transport-neutral view of one SSE event. The HTTP layer
 // maps Type and Err onto the wire contract.
 type StreamEvent struct {
-	Type       StreamEventType
-	AgentName  string
-	Status     string
-	SessionID  string
-	Title      string
-	Content    string
-	MessageID  string
-	CallID     string
-	Name       string
-	Arguments  string
-	Result     string
-	Error      string
-	DurationMS int64
-	Truncated  bool
-	Code       int
-	Err        error
+	Type         StreamEventType
+	AgentName    string
+	Status       string
+	SessionID    string
+	Title        string
+	Content      string
+	MessageID    string
+	CallID       string
+	Name         string
+	Arguments    string
+	Result       string
+	Error        string
+	DurationMS   int64
+	Truncated    bool
+	Code         int
+	ApprovalID   string
+	CheckpointID string
+	InterruptID  string
+	ToolName     string
+	Reason       string
+	Err          error
 }
 
 // StreamSink writes one event to the client. Returning an error aborts the run.
@@ -256,55 +274,21 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-
-	var reply strings.Builder
-	var toolEvents []StreamEvent
-	var eventMu sync.Mutex
-	err = s.chatter.StreamWithHistory(runCtx, historyMessages(history, profile, input.ProjectPath), content, func(event worktool.Event) error {
-		// The main event loop and tool goroutines can emit concurrently.
-		eventMu.Lock()
-		defer eventMu.Unlock()
-		switch event.Kind {
-		case worktool.EventDelta:
-			if event.Content == "" {
-				return nil
-			}
-			reply.WriteString(event.Content)
-			return emit(StreamEvent{Type: EventDelta, Content: event.Content})
-		case worktool.EventObserve:
-			mapped := StreamEvent{
-				Type:      EventObserve,
-				AgentName: event.AgentName,
-				Content:   event.Content,
-			}
-			toolEvents = append(toolEvents, mapped)
-			return emit(mapped)
-		case worktool.EventToolCall:
-			mapped := StreamEvent{
-				Type:      EventToolCall,
-				CallID:    event.CallID,
-				Name:      event.Name,
-				Arguments: event.Arguments,
-			}
-			toolEvents = append(toolEvents, mapped)
-			return emit(mapped)
-		case worktool.EventToolResult:
-			mapped := StreamEvent{
-				Type:       EventToolResult,
-				CallID:     event.CallID,
-				Name:       event.Name,
-				Result:     event.Result,
-				Error:      event.Error,
-				DurationMS: event.DurationMS,
-				Truncated:  event.Truncated,
-				Code:       event.Code,
-			}
-			toolEvents = append(toolEvents, mapped)
-			return emit(mapped)
-		default:
-			return nil
-		}
+	runCtx = worktool.WithRunMetadata(runCtx, worktool.RunMetadata{
+		SessionID:    session.ID,
+		CheckpointID: uuid.NewString(),
 	})
+
+	collector := &streamCollector{}
+	err = s.chatter.StreamWithHistory(runCtx, historyMessages(history, profile, input.ProjectPath), content, collector.emit(func(event StreamEvent) error {
+		if event.SessionID == "" {
+			event.SessionID = session.ID
+		}
+		return emit(event)
+	}))
+	if collector.interrupted && ctx.Err() == nil {
+		return nil
+	}
 	if err != nil {
 		cancel()
 		if ctx.Err() != nil {
@@ -317,16 +301,16 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if strings.TrimSpace(reply.String()) == "" {
+	if strings.TrimSpace(collector.reply.String()) == "" {
 		return s.streamFailure(emit, errors.New("agent returned an empty response"))
 	}
 
 	messageID := uuid.NewString()
-	renderEvents, err := renderEventsFor(input.SessionID, session, messageID, toolEvents)
+	renderEvents, err := renderEventsFor(input.SessionID, session, messageID, collector.events)
 	if err != nil {
 		return s.streamFailure(emit, err)
 	}
-	assistant, err := s.store.AppendMessageWithID(ctx, messageID, session.ID, store.RoleAssistant, reply.String(), renderEvents)
+	assistant, err := s.store.AppendMessageWithID(ctx, messageID, session.ID, store.RoleAssistant, collector.reply.String(), renderEvents)
 	if err != nil {
 		wrapped := fmt.Errorf("save assistant message: %w", err)
 		s.logger.Error("stream chat failed", "error", wrapped, "session_id", session.ID)
@@ -343,7 +327,233 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 	s.logger.Info("stream chat completed",
 		"session_id", session.ID,
 		"assistant_message_id", assistant.ID,
-		"reply_runes", len([]rune(reply.String())),
+		"reply_runes", len([]rune(collector.reply.String())),
+	)
+	return nil
+}
+
+// streamCollector accumulates one assistant turn and forwards events under a
+// lock because the model loop and tool goroutines emit concurrently.
+type streamCollector struct {
+	mu          sync.Mutex
+	reply       strings.Builder
+	events      []StreamEvent
+	interrupted bool
+}
+
+func (c *streamCollector) emit(emit StreamSink) func(worktool.Event) error {
+	return func(event worktool.Event) error {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		switch event.Kind {
+		case worktool.EventDelta:
+			if event.Content == "" {
+				return nil
+			}
+			c.reply.WriteString(event.Content)
+			return emit(StreamEvent{Type: EventDelta, Content: event.Content})
+		case worktool.EventObserve:
+			mapped := StreamEvent{
+				Type:      EventObserve,
+				AgentName: event.AgentName,
+				Content:   event.Content,
+			}
+			c.events = append(c.events, mapped)
+			return emit(mapped)
+		case worktool.EventToolCall:
+			mapped := StreamEvent{
+				Type:      EventToolCall,
+				CallID:    event.CallID,
+				Name:      event.Name,
+				Arguments: event.Arguments,
+			}
+			c.events = append(c.events, mapped)
+			return emit(mapped)
+		case worktool.EventToolResult:
+			mapped := StreamEvent{
+				Type:       EventToolResult,
+				CallID:     event.CallID,
+				Name:       event.Name,
+				Result:     event.Result,
+				Error:      event.Error,
+				DurationMS: event.DurationMS,
+				Truncated:  event.Truncated,
+				Code:       event.Code,
+			}
+			c.events = append(c.events, mapped)
+			return emit(mapped)
+		case worktool.EventInterrupt:
+			mapped := StreamEvent{
+				Type:         EventInterrupt,
+				ApprovalID:   event.ApprovalID,
+				CheckpointID: event.CheckpointID,
+				InterruptID:  event.InterruptID,
+				ToolName:     event.Name,
+				Arguments:    event.Arguments,
+				Reason:       event.Reason,
+			}
+			if err := emit(mapped); err != nil {
+				return err
+			}
+			c.events = append(c.events, mapped)
+			c.interrupted = true
+			return nil
+		default:
+			return nil
+		}
+	}
+}
+
+// ResumeInput is one user decision on an interrupted turn.
+type ResumeInput struct {
+	UserID     string
+	SessionID  string
+	ApprovalID string
+	Decision   string
+	Comment    string
+}
+
+const maxCommentRunes = 500
+
+// Resume approves or rejects an interrupted terminal command and continues the
+// checkpointed run. Only a matching pending approval can be resumed once.
+func (s *Service) Resume(ctx context.Context, input ResumeInput, emit StreamSink) error {
+	if emit == nil {
+		return errors.New("stream sink is required")
+	}
+	if err := emit(StreamEvent{
+		Type:      EventReady,
+		Status:    "connected",
+		SessionID: strings.TrimSpace(input.SessionID),
+	}); err != nil {
+		return fmt.Errorf("emit ready event: %w", err)
+	}
+
+	userID := defaultUserID(input.UserID)
+	sessionID := strings.TrimSpace(input.SessionID)
+	approvalID := strings.TrimSpace(input.ApprovalID)
+	decision := strings.ToLower(strings.TrimSpace(input.Decision))
+	comment := strings.TrimSpace(input.Comment)
+	switch {
+	case sessionID == "":
+		return s.streamFailure(emit, ErrSessionNotFound)
+	case approvalID == "":
+		return s.streamFailure(emit, ErrApprovalNotFound)
+	case decision != "approve" && decision != "reject":
+		return s.streamFailure(emit, ErrInvalidDecision)
+	case len([]rune(comment)) > maxCommentRunes:
+		return s.streamFailure(emit, ErrCommentTooLong)
+	}
+
+	session, err := s.ownedSession(ctx, userID, sessionID)
+	if err != nil {
+		return s.streamFailure(emit, err)
+	}
+	approval, err := s.store.GetApproval(ctx, approvalID)
+	if errors.Is(err, store.ErrNotFound) {
+		return s.streamFailure(emit, ErrApprovalNotFound)
+	}
+	if err != nil {
+		wrapped := fmt.Errorf("load approval: %w", err)
+		s.logger.Error("resume failed", "error", wrapped, "session_id", session.ID)
+		return s.streamFailure(emit, wrapped)
+	}
+	if approval.SessionID != session.ID {
+		return s.streamFailure(emit, ErrApprovalForbidden)
+	}
+	if approval.Status != store.ApprovalPending {
+		return s.streamFailure(emit, ErrApprovalResolved)
+	}
+	if strings.TrimSpace(approval.InterruptID) == "" {
+		return s.streamFailure(emit, ErrApprovalNotReady)
+	}
+	if _, ok, err := s.store.LoadCheckpoint(ctx, approval.CheckpointID); err != nil {
+		wrapped := fmt.Errorf("load checkpoint: %w", err)
+		s.logger.Error("resume failed", "error", wrapped, "session_id", session.ID)
+		return s.streamFailure(emit, wrapped)
+	} else if !ok {
+		return s.streamFailure(emit, ErrCheckpointMissing)
+	}
+
+	status := store.ApprovalApproved
+	result := ""
+	if decision == "reject" {
+		status = store.ApprovalRejected
+		result = "用户拒绝执行"
+	}
+	updated, err := s.store.ResolveApproval(ctx, approval.ID, status, comment, result)
+	if err != nil {
+		wrapped := fmt.Errorf("resolve approval: %w", err)
+		s.logger.Error("resume failed", "error", wrapped, "session_id", session.ID)
+		return s.streamFailure(emit, wrapped)
+	}
+	if !updated {
+		return s.streamFailure(emit, ErrApprovalResolved)
+	}
+
+	if err := emit(StreamEvent{Type: EventSession, SessionID: session.ID, Title: session.Title}); err != nil {
+		return fmt.Errorf("emit session event: %w", err)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	runCtx = worktool.WithRunMetadata(runCtx, worktool.RunMetadata{
+		SessionID:    session.ID,
+		CheckpointID: approval.CheckpointID,
+	})
+	collector := &streamCollector{}
+	err = s.chatter.ResumeStream(runCtx, approval.CheckpointID, approval.InterruptID, worktool.ApprovalDecision{
+		Decision: decision,
+		Comment:  comment,
+	}, collector.emit(func(event StreamEvent) error {
+		if event.SessionID == "" {
+			event.SessionID = session.ID
+		}
+		return emit(event)
+	}))
+	if collector.interrupted && ctx.Err() == nil {
+		return nil
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return err
+		}
+		s.logger.Error("resume failed", "error", err, "session_id", session.ID)
+		return s.streamFailure(emit, err)
+	}
+	if strings.TrimSpace(collector.reply.String()) == "" {
+		return s.streamFailure(emit, errors.New("agent returned an empty response"))
+	}
+
+	messageID := uuid.NewString()
+	renderEvents, err := renderEventsFor(session.ID, session, messageID, collector.events)
+	if err != nil {
+		return s.streamFailure(emit, err)
+	}
+	assistant, err := s.store.AppendMessageWithID(ctx, messageID, session.ID, store.RoleAssistant, collector.reply.String(), renderEvents)
+	if err != nil {
+		wrapped := fmt.Errorf("save assistant message: %w", err)
+		s.logger.Error("resume failed", "error", wrapped, "session_id", session.ID)
+		return s.streamFailure(emit, wrapped)
+	}
+	if err := s.store.DeleteCheckpoint(ctx, approval.CheckpointID); err != nil {
+		// The assistant turn is already durable; a stale checkpoint is harmless.
+		s.logger.Warn("delete checkpoint", "error", err, "checkpoint_id", approval.CheckpointID)
+	}
+
+	if err := emit(StreamEvent{
+		Type:      EventDone,
+		SessionID: session.ID,
+		MessageID: assistant.ID,
+	}); err != nil {
+		return fmt.Errorf("emit done event: %w", err)
+	}
+	s.logger.Info("resume completed",
+		"session_id", session.ID,
+		"approval_id", approval.ID,
+		"status", status,
+		"assistant_message_id", assistant.ID,
+		"reply_runes", len([]rune(collector.reply.String())),
 	)
 	return nil
 }
@@ -512,21 +722,26 @@ func (s *Service) streamFailure(emit StreamSink, err error) error {
 }
 
 type replayEvent struct {
-	Type       string `json:"type"`
-	AgentName  string `json:"agent_name,omitempty"`
-	Message    string `json:"message,omitempty"`
-	Status     string `json:"status,omitempty"`
-	SessionID  string `json:"session_id,omitempty"`
-	Title      string `json:"title,omitempty"`
-	MessageID  string `json:"message_id,omitempty"`
-	CallID     string `json:"call_id,omitempty"`
-	Name       string `json:"name,omitempty"`
-	Arguments  string `json:"arguments,omitempty"`
-	Result     string `json:"result,omitempty"`
-	Error      string `json:"error,omitempty"`
-	DurationMS *int64 `json:"duration_ms,omitempty"`
-	Truncated  bool   `json:"truncated,omitempty"`
-	Code       int    `json:"code,omitempty"`
+	Type         string `json:"type"`
+	AgentName    string `json:"agent_name,omitempty"`
+	Message      string `json:"message,omitempty"`
+	Status       string `json:"status,omitempty"`
+	SessionID    string `json:"session_id,omitempty"`
+	Title        string `json:"title,omitempty"`
+	MessageID    string `json:"message_id,omitempty"`
+	CallID       string `json:"call_id,omitempty"`
+	Name         string `json:"name,omitempty"`
+	Arguments    string `json:"arguments,omitempty"`
+	Result       string `json:"result,omitempty"`
+	Error        string `json:"error,omitempty"`
+	DurationMS   *int64 `json:"duration_ms,omitempty"`
+	Truncated    bool   `json:"truncated,omitempty"`
+	Code         int    `json:"code,omitempty"`
+	ApprovalID   string `json:"approval_id,omitempty"`
+	CheckpointID string `json:"checkpoint_id,omitempty"`
+	InterruptID  string `json:"interrupt_id,omitempty"`
+	ToolName     string `json:"tool_name,omitempty"`
+	Reason       string `json:"reason,omitempty"`
 }
 
 func renderEventsFor(requestedSessionID string, session *store.Session, messageID string, toolEvents []StreamEvent) (string, error) {
@@ -545,17 +760,22 @@ func renderEventsFor(requestedSessionID string, session *store.Session, messageI
 			message = event.Content
 		}
 		events = append(events, replayEvent{
-			Type:       string(event.Type),
-			AgentName:  event.AgentName,
-			Message:    message,
-			CallID:     event.CallID,
-			Name:       event.Name,
-			Arguments:  event.Arguments,
-			Result:     event.Result,
-			Error:      event.Error,
-			DurationMS: duration,
-			Truncated:  event.Truncated,
-			Code:       event.Code,
+			Type:         string(event.Type),
+			AgentName:    event.AgentName,
+			Message:      message,
+			CallID:       event.CallID,
+			Name:         event.Name,
+			Arguments:    event.Arguments,
+			Result:       event.Result,
+			Error:        event.Error,
+			DurationMS:   duration,
+			Truncated:    event.Truncated,
+			Code:         event.Code,
+			ApprovalID:   event.ApprovalID,
+			CheckpointID: event.CheckpointID,
+			InterruptID:  event.InterruptID,
+			ToolName:     event.ToolName,
+			Reason:       event.Reason,
 		})
 	}
 	events = append(events, replayEvent{Type: string(EventDone), SessionID: session.ID, MessageID: messageID})

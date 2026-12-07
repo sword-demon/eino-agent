@@ -79,7 +79,7 @@ func (t *terminal) exec(ctx context.Context, args terminalArgs) (terminalResult,
 	if code != 0 {
 		return terminalResult{Command: Redact(command), Error: message, Code: code}, nil
 	}
-	if reason, dangerous := DetectDangerousCommand(command); dangerous {
+	if reason, dangerous := DetectDangerousCommand(command); dangerous && !DestructiveAllowed(ctx) {
 		return terminalResult{
 			Command:       Redact(command),
 			ExitCode:      -1,

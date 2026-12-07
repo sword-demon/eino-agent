@@ -93,7 +93,10 @@ func run() error {
 	mainTools = append(mainTools, workspaceTools...)
 	mainTools = append(mainTools, terminalTool)
 
-	mainAgent, err := agent.NewWithSubAgents(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations, mainTools,
+	mainAgent, err := agent.NewWithSubAgentsAndOptions(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations, mainTools, agent.Options{
+		CheckPointStore: st.Checkpoints(),
+		ApprovalStore:   st,
+	},
 		agent.SubAgent{
 			Name:          "repo_analyzer",
 			Description:   "分析工作区仓库并输出结构化 Markdown 报告",

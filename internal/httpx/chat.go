@@ -64,6 +64,20 @@ func clientError(err error) (code int, message string, ok bool) {
 		return dto.CodeBadRequest, "session not found", true
 	case errors.Is(err, conversation.ErrSessionForbidden):
 		return dto.CodeForbidden, "session does not belong to user", true
+	case errors.Is(err, conversation.ErrApprovalNotFound):
+		return dto.CodeBadRequest, "approval not found", true
+	case errors.Is(err, conversation.ErrApprovalForbidden):
+		return dto.CodeForbidden, "approval does not belong to session", true
+	case errors.Is(err, conversation.ErrApprovalResolved):
+		return dto.CodeBadRequest, "approval is no longer pending", true
+	case errors.Is(err, conversation.ErrApprovalNotReady):
+		return dto.CodeBadRequest, "approval has no interrupt id", true
+	case errors.Is(err, conversation.ErrCheckpointMissing):
+		return dto.CodeBadRequest, "approval checkpoint not found", true
+	case errors.Is(err, conversation.ErrInvalidDecision):
+		return dto.CodeBadRequest, "decision must be approve or reject", true
+	case errors.Is(err, conversation.ErrCommentTooLong):
+		return dto.CodeBadRequest, "comment is too long", true
 	default:
 		return 0, "", false
 	}

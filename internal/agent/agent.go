@@ -20,7 +20,17 @@ import (
 type Agent struct {
 	runner       *adk.Runner
 	streamRunner *adk.Runner
+	approvals    ApprovalStore
 }
+
+// Options configures resumable approval support for an agent.
+type Options struct {
+	CheckPointStore adk.CheckPointStore
+	ApprovalStore   ApprovalStore
+}
+
+// ErrInterrupted reports that the run stopped for a user approval decision.
+var ErrInterrupted = errors.New("agent run interrupted for approval")
 
 // SubAgent describes a child agent exposed to the main agent as a tool.
 type SubAgent struct {
@@ -54,11 +64,20 @@ func New(ctx context.Context, chatModel model.BaseModel[*schema.Message], instru
 // NewWithSubAgents builds the main agent and exposes each sub-agent as an
 // AgentTool. Sub-agent final text is returned directly to the caller.
 func NewWithSubAgents(ctx context.Context, chatModel model.BaseModel[*schema.Message], instruction string, maxIterations int, tools []einoTool.BaseTool, subAgents ...SubAgent) (*Agent, error) {
+	return NewWithSubAgentsAndOptions(ctx, chatModel, instruction, maxIterations, tools, Options{}, subAgents...)
+}
+
+// NewWithSubAgentsAndOptions builds the main agent with optional persistent
+// checkpoints and terminal approval interrupts.
+func NewWithSubAgentsAndOptions(ctx context.Context, chatModel model.BaseModel[*schema.Message], instruction string, maxIterations int, tools []einoTool.BaseTool, options Options, subAgents ...SubAgent) (*Agent, error) {
 	if chatModel == nil {
 		return nil, errors.New("chat model is required")
 	}
 	if maxIterations <= 0 {
 		return nil, errors.New("max iterations must be positive")
+	}
+	if (options.CheckPointStore == nil) != (options.ApprovalStore == nil) {
+		return nil, errors.New("checkpoint and approval stores must be configured together")
 	}
 
 	allTools := append([]einoTool.BaseTool(nil), tools...)
@@ -110,9 +129,13 @@ func NewWithSubAgents(ctx context.Context, chatModel model.BaseModel[*schema.Mes
 		MaxIterations: maxIterations,
 	}
 	if len(allTools) > 0 {
+		toolsConfig := compose.ToolsNodeConfig{Tools: allTools, ExecuteSequentially: true}
+		if options.ApprovalStore != nil && hasToolNamed(ctx, tools, "terminal_exec") {
+			toolsConfig.ToolCallMiddlewares = []compose.ToolMiddleware{ApprovalMiddleware(options.ApprovalStore)}
+		}
 		config.ToolsConfig = adk.ToolsConfig{
 			// ponytail: serial execution keeps tool events ordered and the sink lock-free.
-			ToolsNodeConfig:    compose.ToolsNodeConfig{Tools: allTools, ExecuteSequentially: true},
+			ToolsNodeConfig:    toolsConfig,
 			ReturnDirectly:     returnDirectly,
 			EmitInternalEvents: len(subAgents) > 0,
 		}
@@ -124,8 +147,9 @@ func NewWithSubAgents(ctx context.Context, chatModel model.BaseModel[*schema.Mes
 	}
 
 	return &Agent{
-		runner:       adk.NewRunner(ctx, adk.RunnerConfig{Agent: mainAgent}),
-		streamRunner: adk.NewRunner(ctx, adk.RunnerConfig{Agent: mainAgent, EnableStreaming: true}),
+		runner:       adk.NewRunner(ctx, adk.RunnerConfig{Agent: mainAgent, CheckPointStore: options.CheckPointStore}),
+		streamRunner: adk.NewRunner(ctx, adk.RunnerConfig{Agent: mainAgent, EnableStreaming: true, CheckPointStore: options.CheckPointStore}),
+		approvals:    options.ApprovalStore,
 	}, nil
 }
 
@@ -166,7 +190,7 @@ func (a *Agent) ChatWithHistory(ctx context.Context, history []*schema.Message, 
 		return "", errors.New("input is required")
 	}
 
-	reply, err := consumeEvents(a.runner.Run(ctx, withUserMessage(history, input)))
+	reply, err := a.consumeEvents(ctx, a.runner.Run(ctx, withUserMessage(history, input), runOptions(ctx)...))
 	if err != nil {
 		return "", err
 	}
@@ -198,10 +222,38 @@ func (a *Agent) StreamWithHistory(ctx context.Context, history []*schema.Message
 		return errors.New("stream runner is not configured")
 	}
 	ctx = worktool.WithEmitter(ctx, onEvent)
+	return a.consumeStream(ctx, a.streamRunner.Run(ctx, withUserMessage(history, input), runOptions(ctx)...), onEvent)
+}
 
+// ResumeStream continues an interrupted run from its persisted checkpoint.
+func (a *Agent) ResumeStream(ctx context.Context, checkpointID, interruptID string, decision worktool.ApprovalDecision, onEvent func(worktool.Event) error) error {
+	if onEvent == nil {
+		return errors.New("event callback is required")
+	}
+	if a.streamRunner == nil {
+		return errors.New("stream runner is not configured")
+	}
+	checkpointID = strings.TrimSpace(checkpointID)
+	interruptID = strings.TrimSpace(interruptID)
+	if checkpointID == "" || interruptID == "" {
+		return errors.New("checkpoint and interrupt ids are required")
+	}
+	ctx = worktool.WithEmitter(ctx, onEvent)
+	iterator, err := a.streamRunner.ResumeWithParams(ctx, checkpointID, &adk.ResumeParams{
+		Targets: map[string]any{interruptID: approvalDecision{
+			Decision: decision.Decision,
+			Comment:  decision.Comment,
+		}},
+	})
+	if err != nil {
+		return fmt.Errorf("resume agent: %w", err)
+	}
+	return a.consumeStream(ctx, iterator, onEvent)
+}
+
+func (a *Agent) consumeStream(ctx context.Context, iterator *adk.AsyncIterator[*adk.AgentEvent], onEvent func(worktool.Event) error) error {
 	streamed := make(map[string]bool)
 	seenCalls := make(map[string]bool)
-	iterator := a.streamRunner.Run(ctx, withUserMessage(history, input))
 	for {
 		event, ok := iterator.Next()
 		if !ok {
@@ -212,6 +264,12 @@ func (a *Agent) StreamWithHistory(ctx context.Context, history []*schema.Message
 		}
 		if event.Err != nil {
 			return fmt.Errorf("agent run: %w", event.Err)
+		}
+		if event.Action != nil && event.Action.Interrupted != nil {
+			if err := a.handleInterrupt(ctx, event.Action.Interrupted); err != nil {
+				return err
+			}
+			return ErrInterrupted
 		}
 		if event.Output == nil || event.Output.MessageOutput == nil {
 			continue
@@ -259,6 +317,64 @@ func (a *Agent) StreamWithHistory(ctx context.Context, history []*schema.Message
 		return err
 	}
 	return nil
+}
+
+func runOptions(ctx context.Context) []adk.AgentRunOption {
+	metadata, ok := worktool.RunMetadataFrom(ctx)
+	if !ok || strings.TrimSpace(metadata.CheckpointID) == "" {
+		return nil
+	}
+	return []adk.AgentRunOption{adk.WithCheckPointID(metadata.CheckpointID)}
+}
+
+func (a *Agent) handleInterrupt(ctx context.Context, info *adk.InterruptInfo) error {
+	if info == nil {
+		return errors.New("approval interrupt is missing")
+	}
+	var root *adk.InterruptCtx
+	roots := 0
+	for _, candidate := range info.InterruptContexts {
+		if candidate != nil && candidate.IsRootCause {
+			root = candidate
+			roots++
+		}
+	}
+	if root == nil {
+		return errors.New("approval interrupt has no root cause")
+	}
+	if roots > 1 {
+		return errors.New("multiple root-cause interrupts are not supported")
+	}
+	approval, ok := approvalInfoOf(root.Info)
+	if !ok {
+		return errors.New("approval interrupt info is invalid")
+	}
+	if a.approvals != nil {
+		if err := a.approvals.SetApprovalInterrupt(ctx, approval.ApprovalID, root.ID); err != nil {
+			return fmt.Errorf("record approval interrupt: %w", err)
+		}
+	}
+	return worktool.Emit(ctx, worktool.Event{
+		Kind:         worktool.EventInterrupt,
+		ApprovalID:   approval.ApprovalID,
+		CheckpointID: approval.CheckpointID,
+		InterruptID:  root.ID,
+		Name:         approval.ToolName,
+		Arguments:    approval.Arguments,
+		Reason:       approval.Reason,
+	})
+}
+
+func approvalInfoOf(value any) (approvalInfo, bool) {
+	switch typed := value.(type) {
+	case approvalInfo:
+		return typed, true
+	case *approvalInfo:
+		if typed != nil {
+			return *typed, true
+		}
+	}
+	return approvalInfo{}, false
 }
 
 func streamDeltas(ctx context.Context, stream *schema.StreamReader[*schema.Message], onChunk func(*schema.Message) error, onDelta func(string) error) error {
@@ -324,12 +440,21 @@ func observeSubAgentCalls(agentName string, calls []schema.ToolCall, seen map[st
 	return nil
 }
 
-func consumeEvents(iterator *adk.AsyncIterator[*adk.AgentEvent]) (string, error) {
+func (a *Agent) consumeEvents(ctx context.Context, iterator *adk.AsyncIterator[*adk.AgentEvent]) (string, error) {
 	var reply string
 	for {
 		event, ok := iterator.Next()
 		if !ok {
 			break
+		}
+		if event == nil {
+			continue
+		}
+		if event.Action != nil && event.Action.Interrupted != nil {
+			if err := a.handleInterrupt(ctx, event.Action.Interrupted); err != nil {
+				return "", err
+			}
+			return "", ErrInterrupted
 		}
 		text, err := eventReply(event)
 		if err != nil {

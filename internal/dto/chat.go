@@ -6,6 +6,14 @@ type ChatRequest struct {
 	Profile   *ProfileRequest `json:"profile"`
 }
 
+// ResumeRequest answers one pending destructive-command approval.
+type ResumeRequest struct {
+	SessionID  string `json:"session_id"`
+	ApprovalID string `json:"approval_id"`
+	Decision   string `json:"decision"`
+	Comment    string `json:"comment"`
+}
+
 type ChatResponse struct {
 	SessionID string `json:"session_id"`
 	MessageID string `json:"message_id"`

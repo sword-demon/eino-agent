@@ -29,6 +29,41 @@ func (h *handler) chatStreamHandler(c *gin.Context) {
 		return
 	}
 
+	h.serveChatStream(c, func(ctx context.Context, emit conversation.StreamSink) error {
+		return h.chat.ChatStream(ctx, conversation.ChatInput{
+			SessionID:   request.SessionID,
+			Content:     request.Content,
+			Profile:     profileInput(request.Profile),
+			ProjectPath: h.workspaceRoot,
+		}, emit)
+	}, "chat stream failed")
+}
+
+func (h *handler) chatResumeHandler(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, h.maxBodyBytes)
+
+	var request dto.ResumeRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
+		h.writeStreamError(c, dto.CodeBadRequest, "invalid request body")
+		return
+	}
+	if h.chat == nil {
+		h.logger.Error("chat service is not configured", "request_id", traceID(c))
+		h.writeStreamError(c, dto.CodeInternal, "internal server error")
+		return
+	}
+
+	h.serveChatStream(c, func(ctx context.Context, emit conversation.StreamSink) error {
+		return h.chat.Resume(ctx, conversation.ResumeInput{
+			SessionID:  request.SessionID,
+			ApprovalID: request.ApprovalID,
+			Decision:   request.Decision,
+			Comment:    request.Comment,
+		}, emit)
+	}, "chat resume failed")
+}
+
+func (h *handler) serveChatStream(c *gin.Context, run func(context.Context, conversation.StreamSink) error, logMessage string) {
 	sse, err := newSSEWriter(c)
 	if err != nil {
 		h.logger.Error("initialize SSE stream", "error", err, "request_id", traceID(c))
@@ -46,16 +81,11 @@ func (h *handler) chatStreamHandler(c *gin.Context) {
 		h.heartbeatLoop(ctx, cancel, stream, traceID(c))
 	}()
 
-	if err := h.chat.ChatStream(ctx, conversation.ChatInput{
-		SessionID:   request.SessionID,
-		Content:     request.Content,
-		Profile:     profileInput(request.Profile),
-		ProjectPath: h.workspaceRoot,
-	}, stream.emit); err != nil && ctx.Err() == nil {
+	if err := run(ctx, stream.emit); err != nil && ctx.Err() == nil {
 		if _, _, ok := clientError(err); ok {
-			h.logger.Info("chat stream rejected", "error", err, "request_id", traceID(c))
+			h.logger.Info("stream rejected", "error", err, "request_id", traceID(c))
 		} else {
-			h.logger.Error("chat stream failed", "error", err, "request_id", traceID(c))
+			h.logger.Error(logMessage, "error", err, "request_id", traceID(c))
 		}
 	}
 	cancel()
@@ -164,21 +194,26 @@ func (w *streamWriter) emit(event conversation.StreamEvent) error {
 		duration = &ms
 	}
 	payload := dto.SSEEvent{
-		Type:       string(event.Type),
-		AgentName:  event.AgentName,
-		Status:     event.Status,
-		SessionID:  event.SessionID,
-		Title:      event.Title,
-		Content:    event.Content,
-		MessageID:  event.MessageID,
-		CallID:     event.CallID,
-		Name:       event.Name,
-		Arguments:  event.Arguments,
-		Result:     event.Result,
-		Error:      event.Error,
-		DurationMS: duration,
-		Truncated:  event.Truncated,
-		Code:       event.Code,
+		Type:         string(event.Type),
+		AgentName:    event.AgentName,
+		Status:       event.Status,
+		SessionID:    event.SessionID,
+		Title:        event.Title,
+		Content:      event.Content,
+		MessageID:    event.MessageID,
+		CallID:       event.CallID,
+		Name:         event.Name,
+		Arguments:    event.Arguments,
+		Result:       event.Result,
+		Error:        event.Error,
+		DurationMS:   duration,
+		Truncated:    event.Truncated,
+		Code:         event.Code,
+		ApprovalID:   event.ApprovalID,
+		CheckpointID: event.CheckpointID,
+		InterruptID:  event.InterruptID,
+		ToolName:     event.ToolName,
+		Reason:       event.Reason,
 	}
 	if event.Type == conversation.EventObserve {
 		payload.Message = event.Content

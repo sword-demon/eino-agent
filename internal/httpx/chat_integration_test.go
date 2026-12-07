@@ -506,6 +506,11 @@ type sseEvent struct {
 	Code       int    `json:"code"`
 	Message    string `json:"message"`
 	AgentName  string `json:"agent_name"`
+	ApprovalID   string `json:"approval_id"`
+	CheckpointID string `json:"checkpoint_id"`
+	InterruptID  string `json:"interrupt_id"`
+	ToolName     string `json:"tool_name"`
+	Reason       string `json:"reason"`
 }
 
 func parseSSE(t *testing.T, body string) []sseEvent {

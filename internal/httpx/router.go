@@ -19,6 +19,7 @@ import (
 type ChatService interface {
 	Chat(ctx context.Context, input conversation.ChatInput) (*conversation.ChatOutput, error)
 	ChatStream(ctx context.Context, input conversation.ChatInput, emit conversation.StreamSink) error
+	Resume(ctx context.Context, input conversation.ResumeInput, emit conversation.StreamSink) error
 }
 
 // SessionService is the application capability behind the session endpoints.
@@ -88,6 +89,7 @@ func NewRouter(deps Deps) http.Handler {
 	router.GET("/api/version", h.versionHandler)
 	router.POST("/api/chat", h.chatHandler)
 	router.POST("/api/chat/stream", h.chatStreamHandler)
+	router.POST("/api/chat/resume", h.chatResumeHandler)
 	router.GET("/api/sessions", h.listSessions)
 	router.GET("/api/sessions/:id", h.getSession)
 	router.GET("/api/sessions/:id/messages", h.listMessages)
