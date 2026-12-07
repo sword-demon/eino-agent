@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"eino-agent/internal/store"
+	worktool "eino-agent/internal/tool"
 )
 
 // DemoUserID is the fixed P1 identity until authentication is introduced.
@@ -36,7 +37,7 @@ type Store interface {
 // Chatter is the agent capability the conversation service needs.
 type Chatter interface {
 	Chat(ctx context.Context, input string) (string, error)
-	Stream(ctx context.Context, input string, onDelta func(string) error) error
+	Stream(ctx context.Context, input string, onEvent func(worktool.Event) error) error
 }
 
 type Service struct {
@@ -74,23 +75,33 @@ type ChatOutput struct {
 type StreamEventType string
 
 const (
-	EventReady   StreamEventType = "ready"
-	EventSession StreamEventType = "session"
-	EventDelta   StreamEventType = "delta"
-	EventDone    StreamEventType = "done"
-	EventError   StreamEventType = "error"
+	EventReady      StreamEventType = "ready"
+	EventSession    StreamEventType = "session"
+	EventToolCall   StreamEventType = "tool_call"
+	EventToolResult StreamEventType = "tool_result"
+	EventDelta      StreamEventType = "delta"
+	EventDone       StreamEventType = "done"
+	EventError      StreamEventType = "error"
 )
 
 // StreamEvent is the transport-neutral view of one SSE event. The HTTP layer
 // maps Type and Err onto the wire contract.
 type StreamEvent struct {
-	Type      StreamEventType
-	Status    string
-	SessionID string
-	Title     string
-	Content   string
-	MessageID string
-	Err       error
+	Type       StreamEventType
+	Status     string
+	SessionID  string
+	Title      string
+	Content    string
+	MessageID  string
+	CallID     string
+	Name       string
+	Arguments  string
+	Result     string
+	Error      string
+	DurationMS int64
+	Truncated  bool
+	Code       int
+	Err        error
 }
 
 // StreamSink writes one event to the client. Returning an error aborts the run.
@@ -189,12 +200,40 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 	defer cancel()
 
 	var reply strings.Builder
-	err = s.chatter.Stream(runCtx, content, func(delta string) error {
-		if delta == "" {
+	var toolEvents []StreamEvent
+	err = s.chatter.Stream(runCtx, content, func(event worktool.Event) error {
+		switch event.Kind {
+		case worktool.EventDelta:
+			if event.Content == "" {
+				return nil
+			}
+			reply.WriteString(event.Content)
+			return emit(StreamEvent{Type: EventDelta, Content: event.Content})
+		case worktool.EventToolCall:
+			mapped := StreamEvent{
+				Type:      EventToolCall,
+				CallID:    event.CallID,
+				Name:      event.Name,
+				Arguments: event.Arguments,
+			}
+			toolEvents = append(toolEvents, mapped)
+			return emit(mapped)
+		case worktool.EventToolResult:
+			mapped := StreamEvent{
+				Type:       EventToolResult,
+				CallID:     event.CallID,
+				Name:       event.Name,
+				Result:     event.Result,
+				Error:      event.Error,
+				DurationMS: event.DurationMS,
+				Truncated:  event.Truncated,
+				Code:       event.Code,
+			}
+			toolEvents = append(toolEvents, mapped)
+			return emit(mapped)
+		default:
 			return nil
 		}
-		reply.WriteString(delta)
-		return emit(StreamEvent{Type: EventDelta, Content: delta})
 	})
 	if err != nil {
 		cancel()
@@ -213,7 +252,7 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 	}
 
 	messageID := uuid.NewString()
-	renderEvents, err := renderEventsFor(input.SessionID, session, messageID)
+	renderEvents, err := renderEventsFor(input.SessionID, session, messageID, toolEvents)
 	if err != nil {
 		return s.streamFailure(emit, err)
 	}
@@ -247,19 +286,45 @@ func (s *Service) streamFailure(emit StreamSink, err error) error {
 }
 
 type replayEvent struct {
-	Type      string `json:"type"`
-	Status    string `json:"status,omitempty"`
-	SessionID string `json:"session_id,omitempty"`
-	Title     string `json:"title,omitempty"`
-	MessageID string `json:"message_id,omitempty"`
+	Type       string `json:"type"`
+	Status     string `json:"status,omitempty"`
+	SessionID  string `json:"session_id,omitempty"`
+	Title      string `json:"title,omitempty"`
+	MessageID  string `json:"message_id,omitempty"`
+	CallID     string `json:"call_id,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Arguments  string `json:"arguments,omitempty"`
+	Result     string `json:"result,omitempty"`
+	Error      string `json:"error,omitempty"`
+	DurationMS *int64 `json:"duration_ms,omitempty"`
+	Truncated  bool   `json:"truncated,omitempty"`
+	Code       int    `json:"code,omitempty"`
 }
 
-func renderEventsFor(requestedSessionID string, session *store.Session, messageID string) (string, error) {
+func renderEventsFor(requestedSessionID string, session *store.Session, messageID string, toolEvents []StreamEvent) (string, error) {
 	events := []replayEvent{
 		{Type: string(EventReady), Status: "connected", SessionID: strings.TrimSpace(requestedSessionID)},
 		{Type: string(EventSession), SessionID: session.ID, Title: session.Title},
-		{Type: string(EventDone), SessionID: session.ID, MessageID: messageID},
 	}
+	for _, event := range toolEvents {
+		var duration *int64
+		if event.Type == EventToolResult {
+			ms := event.DurationMS
+			duration = &ms
+		}
+		events = append(events, replayEvent{
+			Type:       string(event.Type),
+			CallID:     event.CallID,
+			Name:       event.Name,
+			Arguments:  event.Arguments,
+			Result:     event.Result,
+			Error:      event.Error,
+			DurationMS: duration,
+			Truncated:  event.Truncated,
+			Code:       event.Code,
+		})
+	}
+	events = append(events, replayEvent{Type: string(EventDone), SessionID: session.ID, MessageID: messageID})
 	data, err := json.Marshal(events)
 	if err != nil {
 		return "", fmt.Errorf("encode render events: %w", err)

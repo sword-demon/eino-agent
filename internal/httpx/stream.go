@@ -156,13 +156,26 @@ func (w *streamWriter) emit(event conversation.StreamEvent) error {
 	if event.SessionID != "" {
 		w.sessionID = event.SessionID
 	}
+	var duration *int64
+	if event.Type == conversation.EventToolResult {
+		ms := event.DurationMS
+		duration = &ms
+	}
 	payload := dto.SSEEvent{
-		Type:      string(event.Type),
-		Status:    event.Status,
-		SessionID: event.SessionID,
-		Title:     event.Title,
-		Content:   event.Content,
-		MessageID: event.MessageID,
+		Type:       string(event.Type),
+		Status:     event.Status,
+		SessionID:  event.SessionID,
+		Title:      event.Title,
+		Content:    event.Content,
+		MessageID:  event.MessageID,
+		CallID:     event.CallID,
+		Name:       event.Name,
+		Arguments:  event.Arguments,
+		Result:     event.Result,
+		Error:      event.Error,
+		DurationMS: duration,
+		Truncated:  event.Truncated,
+		Code:       event.Code,
 	}
 	if event.Type == conversation.EventError {
 		code, message, ok := clientError(event.Err)

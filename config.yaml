@@ -26,6 +26,15 @@ history:
 agent:
   max_iterations: 30
 
+tools:
+  scan_max_depth: 8
+  scan_max_entries: 350
+  search_max_results: 80
+  search_max_line_chars: 260
+  search_max_file_bytes: 524288
+  read_max_files: 10
+  read_max_chars: 5000
+
 logging:
   level: "info"
   format: "json"

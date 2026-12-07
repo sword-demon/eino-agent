@@ -20,6 +20,7 @@ import (
 	"eino-agent/internal/dto"
 	"eino-agent/internal/httpx"
 	"eino-agent/internal/store"
+	"eino-agent/internal/tool"
 )
 
 var (
@@ -69,7 +70,20 @@ func run() error {
 		return fmt.Errorf("build deepseek chat model: %w", err)
 	}
 
-	mainAgent, err := agent.New(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations)
+	workspaceTools, err := tool.NewWorkspaceTools(cfg.Workspace.Root, tool.Limits{
+		ScanMaxDepth:       cfg.Tools.ScanMaxDepth,
+		ScanMaxEntries:     cfg.Tools.ScanMaxEntries,
+		SearchMaxResults:   cfg.Tools.SearchMaxResults,
+		SearchMaxLineRunes: cfg.Tools.SearchMaxLineChars,
+		SearchMaxFileBytes: cfg.Tools.SearchMaxFileBytes,
+		ReadMaxFiles:       cfg.Tools.ReadMaxFiles,
+		ReadMaxRunes:       cfg.Tools.ReadMaxChars,
+	})
+	if err != nil {
+		return fmt.Errorf("build workspace tools: %w", err)
+	}
+
+	mainAgent, err := agent.New(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations, workspaceTools...)
 	if err != nil {
 		return err
 	}

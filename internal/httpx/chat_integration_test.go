@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/cloudwego/eino/components/model"
+	einoTool "github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/gin-gonic/gin"
 
@@ -102,7 +103,7 @@ func newTestRouter(t *testing.T, chatModel model.BaseModel[*schema.Message]) (ht
 	return newTestRouterWithHeartbeat(t, chatModel, 0)
 }
 
-func newTestRouterWithHeartbeat(t *testing.T, chatModel model.BaseModel[*schema.Message], heartbeat time.Duration) (http.Handler, *store.Store) {
+func newTestRouterWithHeartbeat(t *testing.T, chatModel model.BaseModel[*schema.Message], heartbeat time.Duration, tools ...einoTool.BaseTool) (http.Handler, *store.Store) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
@@ -116,7 +117,7 @@ func newTestRouterWithHeartbeat(t *testing.T, chatModel model.BaseModel[*schema.
 		}
 	})
 
-	assistant, err := agent.New(context.Background(), chatModel, "You are a test assistant.", 4)
+	assistant, err := agent.New(context.Background(), chatModel, "You are a test assistant.", 4, tools...)
 	if err != nil {
 		t.Fatalf("build agent: %v", err)
 	}
@@ -479,14 +480,21 @@ func TestRequestIDIsEchoedAsTraceID(t *testing.T) {
 }
 
 type sseEvent struct {
-	Type      string `json:"type"`
-	Status    string `json:"status"`
-	SessionID string `json:"session_id"`
-	Title     string `json:"title"`
-	Content   string `json:"content"`
-	MessageID string `json:"message_id"`
-	Code      int    `json:"code"`
-	Message   string `json:"message"`
+	Type       string `json:"type"`
+	Status     string `json:"status"`
+	SessionID  string `json:"session_id"`
+	Title      string `json:"title"`
+	Content    string `json:"content"`
+	MessageID  string `json:"message_id"`
+	CallID     string `json:"call_id"`
+	Name       string `json:"name"`
+	Arguments  string `json:"arguments"`
+	Result     string `json:"result"`
+	Error      string `json:"error"`
+	DurationMS *int64 `json:"duration_ms"`
+	Truncated  bool   `json:"truncated"`
+	Code       int    `json:"code"`
+	Message    string `json:"message"`
 }
 
 func parseSSE(t *testing.T, body string) []sseEvent {

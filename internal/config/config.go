@@ -28,6 +28,7 @@ type Config struct {
 	Workspace WorkspaceConfig `mapstructure:"workspace"`
 	History   HistoryConfig   `mapstructure:"history"`
 	Agent     AgentConfig     `mapstructure:"agent"`
+	Tools     ToolsConfig     `mapstructure:"tools"`
 	Logging   LoggingConfig   `mapstructure:"logging"`
 }
 
@@ -65,6 +66,18 @@ type HistoryConfig struct {
 type AgentConfig struct {
 	SystemPrompt  string `mapstructure:"system_prompt"`
 	MaxIterations int    `mapstructure:"max_iterations"`
+}
+
+// ToolsConfig holds the read-only tool limits. Zero values use the built-in
+// defaults; values above hard ceilings are rejected when tools are built.
+type ToolsConfig struct {
+	ScanMaxDepth       int   `mapstructure:"scan_max_depth"`
+	ScanMaxEntries     int   `mapstructure:"scan_max_entries"`
+	SearchMaxResults   int   `mapstructure:"search_max_results"`
+	SearchMaxLineChars int   `mapstructure:"search_max_line_chars"`
+	SearchMaxFileBytes int64 `mapstructure:"search_max_file_bytes"`
+	ReadMaxFiles       int   `mapstructure:"read_max_files"`
+	ReadMaxChars       int   `mapstructure:"read_max_chars"`
 }
 
 type LoggingConfig struct {
@@ -127,6 +140,13 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("history.max_messages", 20)
 	v.SetDefault("agent.system_prompt", defaultSystemPrompt)
 	v.SetDefault("agent.max_iterations", 30)
+	v.SetDefault("tools.scan_max_depth", 8)
+	v.SetDefault("tools.scan_max_entries", 350)
+	v.SetDefault("tools.search_max_results", 80)
+	v.SetDefault("tools.search_max_line_chars", 260)
+	v.SetDefault("tools.search_max_file_bytes", int64(512<<10))
+	v.SetDefault("tools.read_max_files", 10)
+	v.SetDefault("tools.read_max_chars", 5000)
 	v.SetDefault("logging.level", "info")
 	v.SetDefault("logging.format", "json")
 }
@@ -296,6 +316,27 @@ func (c *Config) Validate() error {
 	}
 	if c.Agent.MaxIterations <= 0 {
 		return errors.New("agent max_iterations must be positive")
+	}
+	if c.Tools.ScanMaxDepth <= 0 {
+		return errors.New("tools scan_max_depth must be positive")
+	}
+	if c.Tools.ScanMaxEntries <= 0 {
+		return errors.New("tools scan_max_entries must be positive")
+	}
+	if c.Tools.SearchMaxResults <= 0 {
+		return errors.New("tools search_max_results must be positive")
+	}
+	if c.Tools.SearchMaxLineChars <= 0 {
+		return errors.New("tools search_max_line_chars must be positive")
+	}
+	if c.Tools.SearchMaxFileBytes <= 0 {
+		return errors.New("tools search_max_file_bytes must be positive")
+	}
+	if c.Tools.ReadMaxFiles <= 0 {
+		return errors.New("tools read_max_files must be positive")
+	}
+	if c.Tools.ReadMaxChars <= 0 {
+		return errors.New("tools read_max_chars must be positive")
 	}
 	if c.History.MaxMessages < 0 {
 		return errors.New("history max_messages must not be negative")

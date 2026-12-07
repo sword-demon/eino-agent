@@ -245,6 +245,31 @@ sqlite:
 `, workspace, filepath.Join(dir, "data", "agent.db")))
 }
 
+func TestLoadRejectsZeroToolLimits(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	workspace := filepath.Join(dir, "workspace")
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatalf("create workspace: %v", err)
+	}
+	t.Setenv("CONFIG_PATH", writeConfig(t, dir, fmt.Sprintf(`
+deepseek:
+  model: deepseek-flash
+workspace:
+  root: %s
+sqlite:
+  path: %s
+tools:
+  scan_max_depth: 0
+`, workspace, filepath.Join(dir, "data", "agent.db"))))
+	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+
+	_, err := config.Load()
+	if err == nil || !strings.Contains(err.Error(), "scan_max_depth") {
+		t.Fatalf("expected scan_max_depth error, got %v", err)
+	}
+}
+
 func TestLoadRejectsEmptyModel(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -294,6 +319,31 @@ func TestLoadRejectsInvalidEnvironmentValues(t *testing.T) {
 				t.Fatalf("expected error containing %q, got %v", tt.want, err)
 			}
 		})
+	}
+}
+
+func TestLoadRejectsNonPositiveToolLimits(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	workspace := filepath.Join(dir, "workspace")
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatalf("create workspace: %v", err)
+	}
+	t.Setenv("CONFIG_PATH", writeConfig(t, dir, fmt.Sprintf(`
+deepseek:
+  model: deepseek-flash
+workspace:
+  root: %s
+sqlite:
+  path: %s
+tools:
+  scan_max_depth: 0
+`, workspace, filepath.Join(dir, "data", "agent.db"))))
+	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+
+	_, err := config.Load()
+	if err == nil || !strings.Contains(err.Error(), "scan_max_depth must be positive") {
+		t.Fatalf("expected a positive scan_max_depth error, got %v", err)
 	}
 }
 
