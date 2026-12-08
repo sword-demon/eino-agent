@@ -13,6 +13,7 @@ import (
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
 
+	"eino-agent/internal/telemetry"
 	worktool "eino-agent/internal/tool"
 )
 
@@ -253,7 +254,7 @@ func (a *Agent) ResumeStream(ctx context.Context, checkpointID, interruptID stri
 			Decision: decision.Decision,
 			Comment:  decision.Comment,
 		}},
-	})
+	}, callbackOptions(ctx)...)
 	if err != nil {
 		return fmt.Errorf("resume agent: %w", err)
 	}
@@ -329,11 +330,20 @@ func (a *Agent) consumeStream(ctx context.Context, iterator *adk.AsyncIterator[*
 }
 
 func runOptions(ctx context.Context) []adk.AgentRunOption {
-	metadata, ok := worktool.RunMetadataFrom(ctx)
-	if !ok || strings.TrimSpace(metadata.CheckpointID) == "" {
-		return nil
+	var options []adk.AgentRunOption
+	if metadata, ok := worktool.RunMetadataFrom(ctx); ok && strings.TrimSpace(metadata.CheckpointID) != "" {
+		options = append(options, adk.WithCheckPointID(metadata.CheckpointID))
 	}
-	return []adk.AgentRunOption{adk.WithCheckPointID(metadata.CheckpointID)}
+	return append(options, callbackOptions(ctx)...)
+}
+
+// callbackOptions injects telemetry callbacks; resumes reuse the same path so
+// the second half of an interrupted turn is traced too.
+func callbackOptions(ctx context.Context) []adk.AgentRunOption {
+	if handlers := telemetry.CallbacksFrom(ctx); len(handlers) > 0 {
+		return []adk.AgentRunOption{adk.WithCallbacks(handlers...)}
+	}
+	return nil
 }
 
 func (a *Agent) handleInterrupt(ctx context.Context, info *adk.InterruptInfo) error {

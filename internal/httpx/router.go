@@ -13,6 +13,7 @@ import (
 	"eino-agent/internal/conversation"
 	"eino-agent/internal/dto"
 	"eino-agent/internal/store"
+	"eino-agent/internal/telemetry"
 	"eino-agent/internal/tool"
 )
 
@@ -49,6 +50,8 @@ type Deps struct {
 	SSEHeartbeat time.Duration
 	RateLimit    RateLimitOptions
 	CORS         CORSOptions
+	// Recorder is optional; when nil the server still runs, just without traces.
+	Recorder *telemetry.Recorder
 }
 
 type handler struct {
@@ -77,7 +80,7 @@ func NewRouter(deps Deps) http.Handler {
 	}
 
 	router := gin.New()
-	router.Use(requestIDMiddleware(), recoveryMiddleware(logger), accessLogMiddleware(logger))
+	router.Use(requestIDMiddleware(deps.Recorder), recoveryMiddleware(logger), accessLogMiddleware(logger))
 	if len(deps.CORS.AllowedOrigins) > 0 {
 		router.Use(corsMiddleware(deps.CORS))
 	}

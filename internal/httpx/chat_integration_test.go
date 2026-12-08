@@ -30,6 +30,7 @@ import (
 
 type fakeModel struct {
 	reply        string
+	usage        *schema.TokenUsage
 	err          error
 	streamErr    error
 	streamMidErr error
@@ -46,7 +47,11 @@ func (f *fakeModel) Generate(_ context.Context, input []*schema.Message, _ ...mo
 	if f.err != nil {
 		return nil, f.err
 	}
-	return schema.AssistantMessage(f.reply, nil), nil
+	message := schema.AssistantMessage(f.reply, nil)
+	if f.usage != nil {
+		message.ResponseMeta = &schema.ResponseMeta{FinishReason: "stop", Usage: f.usage}
+	}
+	return message, nil
 }
 
 func (f *fakeModel) Stream(ctx context.Context, input []*schema.Message, _ ...model.Option) (*schema.StreamReader[*schema.Message], error) {
@@ -75,7 +80,13 @@ func (f *fakeModel) Stream(ctx context.Context, input []*schema.Message, _ ...mo
 				if f.ctxObserved != nil {
 					f.ctxOnce.Do(func() { close(f.ctxObserved) })
 				}
+				return
 			}
+		}
+		if f.usage != nil {
+			last := schema.AssistantMessage("", nil)
+			last.ResponseMeta = &schema.ResponseMeta{FinishReason: "stop", Usage: f.usage}
+			writer.Send(last, nil)
 		}
 	}()
 	return reader, nil

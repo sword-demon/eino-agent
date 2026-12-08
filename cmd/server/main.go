@@ -21,6 +21,7 @@ import (
 	"eino-agent/internal/dto"
 	"eino-agent/internal/httpx"
 	"eino-agent/internal/store"
+	"eino-agent/internal/telemetry"
 	"eino-agent/internal/tool"
 )
 
@@ -62,6 +63,40 @@ func run() error {
 	defer func() {
 		if err := st.Close(); err != nil {
 			logger.Error("close store", "error", err)
+		}
+	}()
+
+	var prices *telemetry.PriceTable
+	if len(cfg.Pricing.Models) > 0 {
+		entries := make([]telemetry.PriceEntry, 0, len(cfg.Pricing.Models))
+		for _, model := range cfg.Pricing.Models {
+			entries = append(entries, telemetry.PriceEntry{
+				Name:           model.Name,
+				InputCacheHit:  model.InputCacheHit,
+				InputCacheMiss: model.InputCacheMiss,
+				Output:         model.Output,
+			})
+		}
+		prices, err = telemetry.NewPriceTable(cfg.Pricing.Currency, cfg.Pricing.Version, entries)
+		if err != nil {
+			return fmt.Errorf("build price table: %w", err)
+		}
+	} else {
+		logger.Warn("no pricing configured; model calls will be recorded as unpriced")
+	}
+
+	recorder, err := telemetry.New(context.Background(), telemetry.Config{
+		ServiceName:       cfg.Telemetry.ServiceName,
+		ModelName:         cfg.DeepSeek.Model,
+		Prices:            prices,
+		OTLPTraceEndpoint: cfg.Telemetry.OTLPTraceEndpoint,
+	}, st, logger)
+	if err != nil {
+		return fmt.Errorf("build telemetry recorder: %w", err)
+	}
+	defer func() {
+		if err := recorder.Close(context.Background()); err != nil {
+			logger.Error("close telemetry", "error", err)
 		}
 	}()
 
@@ -161,6 +196,7 @@ func run() error {
 			AllowCredentials: cfg.CORS.AllowCredentials,
 			MaxAge:           cfg.CORS.MaxAge,
 		},
+		Recorder: recorder,
 	})
 
 	server := &http.Server{

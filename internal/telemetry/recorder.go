@@ -1,0 +1,309 @@
+package telemetry
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/cloudwego/eino/callbacks"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
+
+	"eino-agent/internal/store"
+)
+
+const (
+	defaultServiceName = "eino-agent"
+	flushTimeout       = 5 * time.Second
+)
+
+// Store is the persistence capability the recorder needs. It is satisfied by
+// *store.Store and deliberately narrow so tests can capture one flush.
+type Store interface {
+	SaveTelemetry(ctx context.Context, calls []store.ModelCall, spans []store.Span) error
+}
+
+// Config configures one recorder.
+type Config struct {
+	// ServiceName is the OTel resource service name.
+	ServiceName string
+	// ModelName is the model recorded when the callback carries no model name.
+	ModelName string
+	// Prices converts usage into cost; nil leaves every call unpriced.
+	Prices *PriceTable
+	// OTLPTraceEndpoint, when set, also ships spans to an OTLP collector.
+	OTLPTraceEndpoint string
+}
+
+// Recorder owns tracing, cost and span buffering for one process. A nil
+// recorder is valid and does nothing, so callers never need a nil check.
+type Recorder struct {
+	cfg      Config
+	store    Store
+	logger   *slog.Logger
+	provider *sdktrace.TracerProvider
+	tracer   trace.Tracer
+	spans    *spanBuffer
+	now      func() time.Time
+}
+
+// TurnAttrs identifies the turn being traced.
+type TurnAttrs struct {
+	SessionID   string
+	TurnID      string
+	ProjectPath string
+}
+
+// Summary is the usage and cost of one flushed turn.
+type Summary struct {
+	Usage      Usage
+	ModelCalls int
+	CostMicros int64
+	Currency   string
+	Priced     bool
+	Unpriced   bool
+}
+
+// New builds a recorder with a SQLite span processor and, when configured, an
+// OTLP exporter. Observability is always on; a bad OTLP endpoint degrades to
+// local-only instead of failing startup.
+func New(ctx context.Context, cfg Config, st Store, logger *slog.Logger) (*Recorder, error) {
+	if st == nil {
+		return nil, errors.New("telemetry store is required")
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	cfg.ServiceName = strings.TrimSpace(cfg.ServiceName)
+	if cfg.ServiceName == "" {
+		cfg.ServiceName = defaultServiceName
+	}
+	cfg.ModelName = strings.TrimSpace(cfg.ModelName)
+
+	buffer := newSpanBuffer()
+	options := []sdktrace.TracerProviderOption{
+		sdktrace.WithSpanProcessor(buffer),
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithResource(resource.NewSchemaless(
+			attribute.String("service.name", cfg.ServiceName),
+		)),
+	}
+	if endpoint := strings.TrimSpace(cfg.OTLPTraceEndpoint); endpoint != "" {
+		exporter, err := otlptracehttp.New(ctx, otlptracehttp.WithEndpointURL(endpoint))
+		if err != nil {
+			logger.Warn("otlp trace exporter unavailable; spans stay local", "error", err, "endpoint", endpoint)
+		} else {
+			options = append(options, sdktrace.WithBatcher(exporter))
+		}
+	}
+
+	provider := sdktrace.NewTracerProvider(options...)
+	return &Recorder{
+		cfg:      cfg,
+		store:    st,
+		logger:   logger,
+		provider: provider,
+		tracer:   provider.Tracer("eino-agent/internal/telemetry"),
+		spans:    buffer,
+		now:      time.Now,
+	}, nil
+}
+
+// Close flushes and shuts down the tracer provider.
+func (r *Recorder) Close(ctx context.Context) error {
+	if r == nil || r.provider == nil {
+		return nil
+	}
+	return r.provider.Shutdown(ctx)
+}
+
+// StartTurn opens the turn span. The trace ID is the request ID (or a generated
+// one when the caller has none), and any existing span becomes the parent so a
+// future HTTP span nests naturally.
+func (r *Recorder) StartTurn(ctx context.Context, attrs TurnAttrs) (context.Context, *Turn) {
+	if r == nil {
+		return ctx, nil
+	}
+	if existing := turnFrom(ctx); existing != nil {
+		return ctx, existing
+	}
+
+	spanCtx := ctx
+	if !trace.SpanFromContext(ctx).SpanContext().IsValid() {
+		traceID := newTraceID()
+		if requestID := TraceIDFrom(ctx); requestID != "" {
+			traceID = traceIDFor(requestID)
+		}
+		// A valid remote parent keeps the chosen trace ID; the fabricated span
+		// id is dropped again when its parent is missing from the trace batch.
+		spanCtx = trace.ContextWithRemoteSpanContext(ctx, trace.NewSpanContext(trace.SpanContextConfig{
+			TraceID:    traceID,
+			SpanID:     newSpanID(),
+			TraceFlags: trace.FlagsSampled,
+			Remote:     true,
+		}))
+	}
+
+	spanCtx, span := r.tracer.Start(spanCtx, "turn", trace.WithAttributes(
+		attribute.String(attrSessionID, attrs.SessionID),
+		attribute.String(attrTurnID, attrs.TurnID),
+		attribute.String("eino.project_path", attrs.ProjectPath),
+	))
+	turn := &Turn{
+		recorder:  r,
+		traceID:   span.SpanContext().TraceID().String(),
+		turnID:    attrs.TurnID,
+		sessionID: attrs.SessionID,
+		span:      span,
+	}
+	return context.WithValue(spanCtx, turnKey{}, turn), turn
+}
+
+// FlushTurn closes the turn span, then writes its spans and model calls in one
+// batch. A cancelled request still flushes what already happened. A save error
+// is returned for logging only; it never changes the chat result.
+func (r *Recorder) FlushTurn(ctx context.Context, messageID string, runErr error) (Summary, error) {
+	if r == nil {
+		return Summary{}, nil
+	}
+	turn := turnFrom(ctx)
+	if turn == nil {
+		return Summary{}, nil
+	}
+
+	status := "ok"
+	if runErr != nil {
+		status = "error"
+		if ctx.Err() != nil {
+			status = "cancelled"
+		}
+	}
+	turn.finish(status, runErr)
+	spans := r.spans.take(turn.traceID)
+	normalizeRootParents(spans)
+	calls := turn.callsSnapshot(messageID)
+
+	// The client may have disconnected, so persist independently of ctx.
+	flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), flushTimeout)
+	defer cancel()
+	if err := r.store.SaveTelemetry(flushCtx, calls, spans); err != nil {
+		return turn.summary(), fmt.Errorf("flush telemetry: %w", err)
+	}
+	return turn.summary(), nil
+}
+
+// CallbacksFrom returns the callback handler installed by StartTurn, or nil
+// when telemetry is not active for this context.
+func CallbacksFrom(ctx context.Context) []callbacks.Handler {
+	turn := turnFrom(ctx)
+	if turn == nil {
+		return nil
+	}
+	return []callbacks.Handler{newCallbackHandler(turn)}
+}
+
+type recorderKey struct{}
+type turnKey struct{}
+
+// WithRecorder attaches the process recorder to an HTTP request context.
+func WithRecorder(ctx context.Context, recorder *Recorder) context.Context {
+	if recorder == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, recorderKey{}, recorder)
+}
+
+// RecorderFrom returns the recorder attached to the context, if any.
+func RecorderFrom(ctx context.Context) *Recorder {
+	recorder, _ := ctx.Value(recorderKey{}).(*Recorder)
+	return recorder
+}
+
+func turnFrom(ctx context.Context) *Turn {
+	turn, _ := ctx.Value(turnKey{}).(*Turn)
+	return turn
+}
+
+// Turn accumulates one turn's calls until FlushTurn. Callbacks may arrive from
+// concurrent goroutines, so every mutation takes the lock.
+type Turn struct {
+	recorder  *Recorder
+	traceID   string
+	turnID    string
+	sessionID string
+	span      trace.Span
+
+	mu    sync.Mutex
+	calls []store.ModelCall
+}
+
+func (t *Turn) recordCall(call store.ModelCall) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.calls = append(t.calls, call)
+}
+
+func (t *Turn) finish(status string, runErr error) {
+	if t.span == nil {
+		return
+	}
+	t.span.SetAttributes(attribute.String(attrStatus, status))
+	if runErr != nil {
+		t.span.SetAttributes(attribute.String(attrError, truncateError(runErr.Error())))
+		t.span.SetStatus(codes.Error, truncateError(runErr.Error()))
+	}
+	t.span.End()
+}
+
+func (t *Turn) callsSnapshot(messageID string) []store.ModelCall {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	calls := make([]store.ModelCall, len(t.calls))
+	copy(calls, t.calls)
+	if messageID != "" {
+		for i := range calls {
+			id := messageID
+			calls[i].MessageID = &id
+		}
+	}
+	return calls
+}
+
+func (t *Turn) summary() Summary {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	summary := Summary{ModelCalls: len(t.calls)}
+	for _, call := range t.calls {
+		summary.Usage.Prompt += call.PromptTokens
+		summary.Usage.Cached += call.CachedTokens
+		summary.Usage.Completion += call.CompletionTokens
+		summary.Usage.Total += call.TotalTokens
+		if call.CostMicros == nil {
+			summary.Unpriced = true
+			continue
+		}
+		summary.CostMicros += *call.CostMicros
+		summary.Priced = true
+	}
+	if summary.Priced {
+		summary.Currency = t.recorder.cfg.Prices.Currency()
+	}
+	return summary
+}
+
+func truncateError(message string) string {
+	const limit = 500
+	runes := []rune(strings.TrimSpace(message))
+	if len(runes) <= limit {
+		return string(runes)
+	}
+	return string(runes[:limit]) + "…"
+}

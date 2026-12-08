@@ -19,6 +19,7 @@ import (
 
 type scriptedModel struct {
 	mu     sync.Mutex
+	usage  *schema.TokenUsage
 	steps  []*schema.Message
 	reply  func(call int, tools []string) *schema.Message
 	inputs [][]*schema.Message
@@ -26,11 +27,11 @@ type scriptedModel struct {
 }
 
 func (m *scriptedModel) Generate(_ context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
-	return m.next(input, opts...), nil
+	return m.withUsage(m.next(input, opts...)), nil
 }
 
 func (m *scriptedModel) Stream(_ context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
-	message := m.next(input, opts...)
+	message := m.withUsage(m.next(input, opts...))
 	reader, writer := schema.Pipe[*schema.Message](1)
 	go func() {
 		defer writer.Close()
@@ -39,6 +40,16 @@ func (m *scriptedModel) Stream(_ context.Context, input []*schema.Message, opts 
 		}
 	}()
 	return reader, nil
+}
+
+func (m *scriptedModel) withUsage(message *schema.Message) *schema.Message {
+	if message != nil && m.usage != nil {
+		if message.ResponseMeta == nil {
+			message.ResponseMeta = &schema.ResponseMeta{}
+		}
+		message.ResponseMeta.Usage = m.usage
+	}
+	return message
 }
 
 func (m *scriptedModel) next(input []*schema.Message, opts ...model.Option) *schema.Message {

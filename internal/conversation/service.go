@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"eino-agent/internal/store"
+	"eino-agent/internal/telemetry"
 	worktool "eino-agent/internal/tool"
 )
 
@@ -180,7 +181,7 @@ type StreamSink func(StreamEvent) error
 // Chat runs one non-streaming turn and returns the reply together with the
 // replayable event timeline. It uses the streaming runner so the turn records
 // tool events and can stop for approval like a streamed turn does.
-func (s *Service) Chat(ctx context.Context, input ChatInput) (*ChatOutput, error) {
+func (s *Service) Chat(ctx context.Context, input ChatInput) (result *ChatOutput, retErr error) {
 	release, replay, err := s.beginTurn(ctx, input)
 	if err != nil {
 		return nil, err
@@ -195,10 +196,19 @@ func (s *Service) Chat(ctx context.Context, input ChatInput) (*ChatOutput, error
 		return nil, err
 	}
 
+	turnID := uuid.NewString()
 	runCtx := worktool.WithRunMetadata(ctx, worktool.RunMetadata{
 		SessionID:    session.ID,
-		CheckpointID: uuid.NewString(),
+		CheckpointID: turnID,
 	})
+	runCtx, _ = telemetry.RecorderFrom(ctx).StartTurn(runCtx, telemetry.TurnAttrs{
+		SessionID:   session.ID,
+		TurnID:      turnID,
+		ProjectPath: session.ProjectPath,
+	})
+	messageID := ""
+	defer func() { s.flushTurn(runCtx, messageID, retErr) }()
+
 	collector := &streamCollector{}
 	collector.record(StreamEvent{Type: EventProgress, SessionID: session.ID, Stage: "prepare", Content: "已加载会话上下文"})
 	collector.record(StreamEvent{Type: EventProgress, SessionID: session.ID, Stage: "run", Content: "正在生成回复"})
@@ -221,7 +231,7 @@ func (s *Service) Chat(ctx context.Context, input ChatInput) (*ChatOutput, error
 	if strings.TrimSpace(reply) == "" {
 		return nil, errors.New("agent returned an empty response")
 	}
-	messageID := uuid.NewString()
+	messageID = uuid.NewString()
 	renderEvents, err := renderEventsFor(strings.TrimSpace(input.SessionID), session, messageID, collector.events)
 	if err != nil {
 		return nil, err
@@ -417,7 +427,7 @@ func (s *Service) applyProjectPath(ctx context.Context, session *store.Session, 
 // ChatStream persists the user turn, forwards model deltas, then persists the
 // assistant turn and a replayable event timeline. A failed or cancelled run
 // keeps the user message and creates no assistant message.
-func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSink) error {
+func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSink) (retErr error) {
 	if emit == nil {
 		return errors.New("stream sink is required")
 	}
@@ -459,15 +469,23 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 		return err
 	}
 
+	turnID := uuid.NewString()
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	runCtx = worktool.WithRunMetadata(runCtx, worktool.RunMetadata{
 		SessionID:    session.ID,
-		CheckpointID: uuid.NewString(),
+		CheckpointID: turnID,
 	})
 	if err := s.progress(emit, collector, session.ID, "run", "正在生成回复"); err != nil {
 		return err
 	}
+	runCtx, _ = telemetry.RecorderFrom(ctx).StartTurn(runCtx, telemetry.TurnAttrs{
+		SessionID:   session.ID,
+		TurnID:      turnID,
+		ProjectPath: session.ProjectPath,
+	})
+	messageID := ""
+	defer func() { s.flushTurn(runCtx, messageID, retErr) }()
 	err = s.chatter.StreamWithHistory(runCtx, history, input.Content, collector.emit(func(event StreamEvent) error {
 		if event.SessionID == "" {
 			event.SessionID = session.ID
@@ -494,7 +512,7 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 		return s.streamFailure(emit, errors.New("agent returned an empty response"))
 	}
 
-	messageID := uuid.NewString()
+	messageID = uuid.NewString()
 	renderEvents, err := renderEventsFor(input.SessionID, session, messageID, collector.events)
 	if err != nil {
 		return s.streamFailure(emit, err)
@@ -687,7 +705,7 @@ const maxCommentRunes = 500
 
 // Resume approves or rejects an interrupted terminal command and continues the
 // checkpointed run. Only a matching pending approval can be resumed once.
-func (s *Service) Resume(ctx context.Context, input ResumeInput, emit StreamSink) error {
+func (s *Service) Resume(ctx context.Context, input ResumeInput, emit StreamSink) (retErr error) {
 	if emit == nil {
 		return errors.New("stream sink is required")
 	}
@@ -782,6 +800,13 @@ func (s *Service) Resume(ctx context.Context, input ResumeInput, emit StreamSink
 		SessionID:    session.ID,
 		CheckpointID: approval.CheckpointID,
 	})
+	runCtx, _ = telemetry.RecorderFrom(ctx).StartTurn(runCtx, telemetry.TurnAttrs{
+		SessionID:   session.ID,
+		TurnID:      approval.CheckpointID,
+		ProjectPath: session.ProjectPath,
+	})
+	messageID := ""
+	defer func() { s.flushTurn(runCtx, messageID, retErr) }()
 	err = s.chatter.ResumeStream(runCtx, approval.CheckpointID, approval.InterruptID, worktool.ApprovalDecision{
 		Decision: decision,
 		Comment:  comment,
@@ -805,7 +830,7 @@ func (s *Service) Resume(ctx context.Context, input ResumeInput, emit StreamSink
 		return s.streamFailure(emit, errors.New("agent returned an empty response"))
 	}
 
-	messageID := uuid.NewString()
+	messageID = uuid.NewString()
 	renderEvents, err := renderEventsFor(session.ID, session, messageID, collector.events)
 	if err != nil {
 		return s.streamFailure(emit, err)
@@ -1003,6 +1028,18 @@ func (s *Service) streamFailure(emit StreamSink, err error) error {
 
 // progress records one stage marker and forwards it to the client so the UI can
 // tell "thinking" apart from "waiting on the model".
+// flushTurn persists the turn's telemetry. Failure is logged only: observability
+// must never change what the user sees.
+func (s *Service) flushTurn(ctx context.Context, messageID string, runErr error) {
+	recorder := telemetry.RecorderFrom(ctx)
+	if recorder == nil {
+		return
+	}
+	if _, err := recorder.FlushTurn(ctx, messageID, runErr); err != nil {
+		s.logger.Warn("flush telemetry", "error", err)
+	}
+}
+
 func (s *Service) progress(emit StreamSink, collector *streamCollector, sessionID, stage, message string) error {
 	event := collector.record(StreamEvent{
 		Type:      EventProgress,

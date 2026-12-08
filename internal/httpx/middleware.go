@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"eino-agent/internal/dto"
+	"eino-agent/internal/telemetry"
 )
 
 const (
@@ -17,7 +18,7 @@ const (
 	requestIDKey    = "request_id"
 )
 
-func requestIDMiddleware() gin.HandlerFunc {
+func requestIDMiddleware(recorder *telemetry.Recorder) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		requestID := strings.TrimSpace(c.GetHeader(requestIDHeader))
 		if requestID == "" {
@@ -25,6 +26,12 @@ func requestIDMiddleware() gin.HandlerFunc {
 		}
 		c.Set(requestIDKey, requestID)
 		c.Header(requestIDHeader, requestID)
+
+		// The request ID is also the trace ID; the recorder and trace context
+		// travel with the request so every layer below joins the same trace.
+		ctx := telemetry.WithTraceID(c.Request.Context(), requestID)
+		ctx = telemetry.WithRecorder(ctx, recorder)
+		c.Request = c.Request.WithContext(ctx)
 		c.Next()
 	}
 }
