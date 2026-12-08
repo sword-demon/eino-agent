@@ -66,7 +66,8 @@ type AggregateQuery struct {
 	SessionID string
 }
 
-// AggregateRow is one group of aggregated usage and cost.
+// AggregateRow is one group of aggregated usage and cost. Currency is the
+// currency seen in the group; it is empty when none of its calls was priced.
 type AggregateRow struct {
 	Key              string `gorm:"column:group_key"`
 	ModelCalls       int64  `gorm:"column:model_calls"`
@@ -76,14 +77,37 @@ type AggregateRow struct {
 	TotalTokens      int64  `gorm:"column:total_tokens"`
 	CostMicros       int64  `gorm:"column:cost_micros"`
 	UnpricedCalls    int64  `gorm:"column:unpriced_calls"`
+	Currency         string `gorm:"column:currency"`
+}
+
+// TraceRow is one trace of a session: the span envelope plus the cost its model
+// calls added up to. A turn stopped for approval and later resumed has two
+// traces sharing one turn id.
+type TraceRow struct {
+	TraceID       string    `gorm:"column:trace_id"`
+	TurnID        string    `gorm:"column:turn_id"`
+	SessionID     string    `gorm:"column:session_id"`
+	StartedAt     time.Time `gorm:"column:started_at"`
+	EndedAt       time.Time `gorm:"column:ended_at"`
+	DurationMS    int64     `gorm:"column:duration_ms"`
+	Status        string    `gorm:"column:status"`
+	ModelCalls    int64     `gorm:"column:model_calls"`
+	CostMicros    int64     `gorm:"column:cost_micros"`
+	UnpricedCalls int64     `gorm:"column:unpriced_calls"`
+	Currency      string    `gorm:"column:currency"`
 }
 
 const telemetryBatchSize = 50
 
+// aggregateColumns maps a group name to its column. "turn" and "trace" are
+// internal groupings used by the usage and trace endpoints; the public
+// group_by whitelist lives in the HTTP layer.
 var aggregateColumns = map[string]string{
 	"model":   "model",
 	"agent":   "agent",
 	"session": "session_id",
+	"turn":    "turn_id",
+	"trace":   "trace_id",
 }
 
 // SaveTelemetry persists one turn's model calls and spans in a single
@@ -247,7 +271,8 @@ func (s *Store) AggregateModelCalls(ctx context.Context, query AggregateQuery) (
 			"COALESCE(SUM(completion_tokens), 0) AS completion_tokens, " +
 			"COALESCE(SUM(total_tokens), 0) AS total_tokens, " +
 			"COALESCE(SUM(cost_micros), 0) AS cost_micros, " +
-			"COUNT(*) - COUNT(cost_micros) AS unpriced_calls").
+			"COUNT(*) - COUNT(cost_micros) AS unpriced_calls, " +
+			"COALESCE(MAX(currency), '') AS currency").
 		Group(column).
 		Order("group_key ASC")
 	if !query.From.IsZero() {
@@ -265,6 +290,89 @@ func (s *Store) AggregateModelCalls(ctx context.Context, query AggregateQuery) (
 		return nil, fmt.Errorf("aggregate model calls: %w", err)
 	}
 	return rows, nil
+}
+
+// ListModelCallsByMessageIDs returns the calls of several assistant messages,
+// keyed by message id. The message list uses it to attach usage in one query
+// instead of one lookup per message.
+func (s *Store) ListModelCallsByMessageIDs(ctx context.Context, messageIDs []string) (map[string][]ModelCall, error) {
+	ids := make([]string, 0, len(messageIDs))
+	for _, id := range messageIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return map[string][]ModelCall{}, nil
+	}
+	var calls []ModelCall
+	if err := s.db.WithContext(ctx).
+		Where("message_id IN ?", ids).
+		Order("started_at ASC, id ASC").
+		Find(&calls).Error; err != nil {
+		return nil, fmt.Errorf("list model calls by message: %w", err)
+	}
+	grouped := make(map[string][]ModelCall, len(ids))
+	for _, call := range calls {
+		if call.MessageID == nil {
+			continue
+		}
+		grouped[*call.MessageID] = append(grouped[*call.MessageID], call)
+	}
+	return grouped, nil
+}
+
+// ListTracesBySession returns a session's traces newest first, each with the
+// cost its model calls added up to. A resumed turn contributes two traces that
+// share one turn id.
+func (s *Store) ListTracesBySession(ctx context.Context, sessionID string, limit int) ([]TraceRow, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, errors.New("session id is required")
+	}
+	if limit <= 0 {
+		return nil, errors.New("limit must be positive")
+	}
+
+	var roots []Span
+	if err := s.db.WithContext(ctx).
+		Where("session_id = ? AND parent_span_id IS NULL", sessionID).
+		Order("started_at DESC, id DESC").
+		Limit(limit).
+		Find(&roots).Error; err != nil {
+		return nil, fmt.Errorf("list traces by session: %w", err)
+	}
+	if len(roots) == 0 {
+		return []TraceRow{}, nil
+	}
+
+	costs, err := s.AggregateModelCalls(ctx, AggregateQuery{GroupBy: "trace", SessionID: sessionID})
+	if err != nil {
+		return nil, err
+	}
+	byTrace := make(map[string]AggregateRow, len(costs))
+	for _, row := range costs {
+		byTrace[row.Key] = row
+	}
+
+	traces := make([]TraceRow, 0, len(roots))
+	for _, root := range roots {
+		cost := byTrace[root.TraceID]
+		traces = append(traces, TraceRow{
+			TraceID:       root.TraceID,
+			TurnID:        root.TurnID,
+			SessionID:     root.SessionID,
+			StartedAt:     root.StartedAt,
+			EndedAt:       root.StartedAt.Add(time.Duration(root.DurationMS) * time.Millisecond),
+			DurationMS:    root.DurationMS,
+			Status:        root.Status,
+			ModelCalls:    cost.ModelCalls,
+			CostMicros:    cost.CostMicros,
+			UnpricedCalls: cost.UnpricedCalls,
+			Currency:      cost.Currency,
+		})
+	}
+	return traces, nil
 }
 
 // DeleteTelemetryBefore removes model calls and spans older than the cutoff and

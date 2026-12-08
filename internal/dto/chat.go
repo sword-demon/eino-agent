@@ -36,6 +36,10 @@ type ChatResponse struct {
 	ToolName     string          `json:"tool_name,omitempty"`
 	Arguments    string          `json:"arguments,omitempty"`
 	Reason       string          `json:"reason,omitempty"`
+	// Usage and cost are always present; they stay zero when the turn was not
+	// recorded. An interrupted turn reports what it used so far.
+	Usage Usage `json:"usage"`
+	Cost  Cost  `json:"cost"`
 }
 
 type BuildInfo struct {

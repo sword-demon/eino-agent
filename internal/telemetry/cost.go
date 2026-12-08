@@ -81,6 +81,10 @@ func NewPriceTable(currency, version string, entries []PriceEntry) (*PriceTable,
 	return &PriceTable{currency: currency, version: version, prices: prices}, nil
 }
 
+// DefaultCurrency is reported when no price table is configured. It matches the
+// config default so a response always names a currency.
+const DefaultCurrency = "CNY"
+
 // Currency is the billing currency of the table, e.g. "CNY".
 func (t *PriceTable) Currency() string {
 	if t == nil {

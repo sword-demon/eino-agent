@@ -236,5 +236,47 @@ run_approval() { # decision expected-marker label
 run_approval approve missing "场景 C 批准"
 run_approval reject kept "场景 C 拒绝"
 
+echo "== 可观测性：用量、trace 与指标 =="
+curl -fsS "http://127.0.0.1:$PORT/api/traces?session_id=$SESSION_A&limit=10" >"$TMP/traces.json" ||
+  fail "可观测性: /api/traces 请求失败"
+python3 - "$TMP/a.sse" "$TMP/traces.json" <<'PY' || fail "可观测性断言失败"
+import json, sys
+
+events = []
+with open(sys.argv[1], encoding="utf-8") as fh:
+    for line in fh:
+        if line.startswith("data: "):
+            try:
+                events.append(json.loads(line[6:]))
+            except json.JSONDecodeError:
+                continue
+done = next((e for e in events if e.get("type") == "done"), None)
+if done is None:
+    sys.exit("no done event")
+usage, cost = done.get("usage") or {}, done.get("cost") or {}
+missing = [k for k in ("prompt_tokens", "cached_tokens", "completion_tokens", "total_tokens") if k not in usage]
+if missing:
+    sys.exit("done usage missing %s: %r" % (missing, usage))
+if usage["total_tokens"] <= 0:
+    sys.exit("done usage is empty: %r" % usage)
+missing = [k for k in ("amount_micros", "currency", "unpriced") if k not in cost]
+if missing:
+    sys.exit("done cost missing %s: %r" % (missing, cost))
+if not cost["currency"]:
+    sys.exit("done cost has no currency: %r" % cost)
+
+trace = json.load(open(sys.argv[2], encoding="utf-8"))
+if trace.get("code") != 0:
+    sys.exit("traces code = %r: %r" % (trace.get("code"), trace.get("message")))
+items = (trace.get("data") or {}).get("items") or []
+if not items:
+    sys.exit("no trace recorded for the session")
+for item in items:
+    if not item.get("trace_id") or not item.get("turn_id") or item.get("status") != "ok":
+        sys.exit("trace item is incomplete: %r" % item)
+PY
+curl -fsS "http://127.0.0.1:$PORT/metrics" >"$TMP/metrics.txt" || fail "可观测性: /metrics 请求失败"
+grep -q '^agent_turns_total' "$TMP/metrics.txt" || fail "可观测性: /metrics 未暴露 agent_turns_total"
+
 echo
-echo "PASS: 三个验收场景通过"
+echo "PASS: 三个验收场景与可观测性断言通过"

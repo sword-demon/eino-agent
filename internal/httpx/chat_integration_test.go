@@ -157,9 +157,11 @@ type chatEnvelope struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 	Data    struct {
-		SessionID string `json:"session_id"`
-		MessageID string `json:"message_id"`
-		Content   string `json:"content"`
+		SessionID string    `json:"session_id"`
+		MessageID string    `json:"message_id"`
+		Content   string    `json:"content"`
+		Usage     dto.Usage `json:"usage"`
+		Cost      dto.Cost  `json:"cost"`
 	} `json:"data"`
 	TraceID string `json:"trace_id"`
 }
@@ -558,28 +560,30 @@ func TestRequestIDIsEchoedAsTraceID(t *testing.T) {
 }
 
 type sseEvent struct {
-	Type         string `json:"type"`
-	Status       string `json:"status"`
-	Stage        string `json:"stage"`
-	SessionID    string `json:"session_id"`
-	Title        string `json:"title"`
-	Content      string `json:"content"`
-	MessageID    string `json:"message_id"`
-	CallID       string `json:"call_id"`
-	Name         string `json:"name"`
-	Arguments    string `json:"arguments"`
-	Result       string `json:"result"`
-	Error        string `json:"error"`
-	DurationMS   *int64 `json:"duration_ms"`
-	Truncated    bool   `json:"truncated"`
-	Code         int    `json:"code"`
-	Message      string `json:"message"`
-	AgentName    string `json:"agent_name"`
-	ApprovalID   string `json:"approval_id"`
-	CheckpointID string `json:"checkpoint_id"`
-	InterruptID  string `json:"interrupt_id"`
-	ToolName     string `json:"tool_name"`
-	Reason       string `json:"reason"`
+	Type         string     `json:"type"`
+	Status       string     `json:"status"`
+	Stage        string     `json:"stage"`
+	SessionID    string     `json:"session_id"`
+	Title        string     `json:"title"`
+	Content      string     `json:"content"`
+	MessageID    string     `json:"message_id"`
+	CallID       string     `json:"call_id"`
+	Name         string     `json:"name"`
+	Arguments    string     `json:"arguments"`
+	Result       string     `json:"result"`
+	Error        string     `json:"error"`
+	DurationMS   *int64     `json:"duration_ms"`
+	Truncated    bool       `json:"truncated"`
+	Code         int        `json:"code"`
+	Message      string     `json:"message"`
+	AgentName    string     `json:"agent_name"`
+	ApprovalID   string     `json:"approval_id"`
+	CheckpointID string     `json:"checkpoint_id"`
+	InterruptID  string     `json:"interrupt_id"`
+	ToolName     string     `json:"tool_name"`
+	Reason       string     `json:"reason"`
+	Usage        *dto.Usage `json:"usage"`
+	Cost         *dto.Cost  `json:"cost"`
 }
 
 func parseSSE(t *testing.T, body string) []sseEvent {

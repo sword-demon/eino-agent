@@ -62,6 +62,7 @@ func (h *handler) chatHandler(c *gin.Context) {
 		return
 	}
 
+	usage, cost := usageCost(output.Usage)
 	c.JSON(http.StatusOK, dto.OK(dto.ChatResponse{
 		SessionID:    output.SessionID,
 		MessageID:    output.MessageID,
@@ -74,6 +75,8 @@ func (h *handler) chatHandler(c *gin.Context) {
 		ToolName:     output.ToolName,
 		Arguments:    output.Arguments,
 		Reason:       output.Reason,
+		Usage:        usage,
+		Cost:         cost,
 	}, traceID(c)))
 }
 

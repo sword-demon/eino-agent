@@ -52,6 +52,9 @@ type Deps struct {
 	CORS         CORSOptions
 	// Recorder is optional; when nil the server still runs, just without traces.
 	Recorder *telemetry.Recorder
+	// Telemetry serves the usage, cost and trace queries. It is optional; when
+	// nil those endpoints report an internal error.
+	Telemetry *store.Store
 }
 
 type handler struct {
@@ -63,6 +66,7 @@ type handler struct {
 	build         dto.BuildInfo
 	maxBodyBytes  int64
 	sseHeartbeat  time.Duration
+	telemetry     *store.Store
 }
 
 func NewRouter(deps Deps) http.Handler {
@@ -118,6 +122,7 @@ func NewRouter(deps Deps) http.Handler {
 		},
 		maxBodyBytes: maxBodyBytes,
 		sseHeartbeat: sseHeartbeat,
+		telemetry:    deps.Telemetry,
 	}
 	router.GET("/healthz", h.health)
 	router.GET("/api/version", h.versionHandler)
@@ -130,7 +135,11 @@ func NewRouter(deps Deps) http.Handler {
 	router.GET("/api/sessions", h.listSessions)
 	router.GET("/api/sessions/:id", h.getSession)
 	router.GET("/api/sessions/:id/messages", h.listMessages)
+	router.GET("/api/sessions/:id/usage", h.sessionUsage)
 	router.DELETE("/api/sessions/:id", h.deleteSession)
+	router.GET("/api/cost/summary", h.costSummary)
+	router.GET("/api/traces", h.listTraces)
+	router.GET("/api/traces/:trace_id", h.traceDetail)
 	return router
 }
 

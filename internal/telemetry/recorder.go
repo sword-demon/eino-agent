@@ -240,6 +240,16 @@ func (r *Recorder) FlushTurn(ctx context.Context, messageID string, runErr error
 	return turn.summary(), nil
 }
 
+// TurnSummary reports the usage accumulated so far without ending the turn. A
+// streamed interrupt needs the partial usage before the turn is flushed.
+func TurnSummary(ctx context.Context) Summary {
+	turn := turnFrom(ctx)
+	if turn == nil {
+		return Summary{}
+	}
+	return turn.summary()
+}
+
 // CallbacksFrom returns the callback handler installed by StartTurn, or nil
 // when telemetry is not active for this context.
 func CallbacksFrom(ctx context.Context) []callbacks.Handler {
@@ -354,8 +364,12 @@ func (t *Turn) summary() Summary {
 		summary.CostMicros += *call.CostMicros
 		summary.Priced = true
 	}
-	if summary.Priced {
+	// An unpriced turn still names the currency it would have been billed in.
+	if summary.Currency == "" {
 		summary.Currency = t.recorder.cfg.Prices.Currency()
+	}
+	if summary.Currency == "" {
+		summary.Currency = DefaultCurrency
 	}
 	return summary
 }

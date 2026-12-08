@@ -279,6 +279,8 @@ func TestChatStopsForApprovalWithoutSavingReply(t *testing.T) {
 		ToolName:     "terminal_exec",
 		Arguments:    `{"command":"rm -rf marker.txt"}`,
 		Reason:       "命令会删除文件",
+		// A request without telemetry still names the currency it would bill in.
+		Usage: TurnUsage{Currency: "CNY"},
 	}
 	if *out != want {
 		t.Fatalf("output = %+v, want %+v", *out, want)

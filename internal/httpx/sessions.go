@@ -71,19 +71,27 @@ func (h *handler) listMessages(c *gin.Context) {
 		h.sessionFailure(c, "list messages", err)
 		return
 	}
+	usage := h.messageUsage(c.Request.Context(), page.Items)
 	items := make([]dto.MessageItem, 0, len(page.Items))
 	for _, message := range page.Items {
 		events := json.RawMessage(message.RenderEvents)
 		if len(events) == 0 || !json.Valid(events) {
 			events = json.RawMessage("[]")
 		}
-		items = append(items, dto.MessageItem{
+		item := dto.MessageItem{
 			ID:           message.ID,
 			Role:         string(message.Role),
 			Content:      message.Content,
 			RenderEvents: events,
 			CreatedAt:    message.CreatedAt,
-		})
+		}
+		// Only assistant messages carry usage; a user turn has no model calls.
+		if recorded, ok := usage[message.ID]; ok && message.Role == store.RoleAssistant {
+			usageValue, cost := recorded.Usage, recorded.Cost
+			item.Usage = &usageValue
+			item.Cost = &cost
+		}
+		items = append(items, item)
 	}
 	c.JSON(http.StatusOK, dto.OK(dto.MessageListData{
 		Items:      items,

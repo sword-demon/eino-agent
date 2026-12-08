@@ -25,4 +25,7 @@ type SSEEvent struct {
 	InterruptID  string `json:"interrupt_id,omitempty"`
 	ToolName     string `json:"tool_name,omitempty"`
 	Reason       string `json:"reason,omitempty"`
+	// Usage and cost ride on done and interrupt; other event types omit them.
+	Usage *Usage `json:"usage,omitempty"`
+	Cost  *Cost  `json:"cost,omitempty"`
 }

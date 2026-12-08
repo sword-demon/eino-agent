@@ -390,3 +390,114 @@ func TestSaveTelemetryKeepsRecordsWithMissingOptionalFields(t *testing.T) {
 		t.Fatalf("ListModelCallsByTurn = %+v, %v", calls, err)
 	}
 }
+
+func TestListModelCallsByMessageIDs(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	first := newModelCall("call-1", "turn-1", "session-1", "compose", "m", base)
+	first.MessageID = strPtr("message-1")
+	second := newModelCall("call-2", "turn-1", "session-1", "repo_analyzer", "m", base.Add(time.Second))
+	second.MessageID = strPtr("message-1")
+	third := newModelCall("call-3", "turn-2", "session-1", "compose", "m", base.Add(2*time.Second))
+	third.MessageID = strPtr("message-2")
+	orphan := newModelCall("call-4", "turn-3", "session-1", "compose", "m", base.Add(3*time.Second))
+	if err := st.SaveTelemetry(ctx, []ModelCall{first, second, third, orphan}, nil); err != nil {
+		t.Fatalf("SaveTelemetry: %v", err)
+	}
+
+	grouped, err := st.ListModelCallsByMessageIDs(ctx, []string{"message-1", "message-2", " ", "missing"})
+	if err != nil {
+		t.Fatalf("ListModelCallsByMessageIDs: %v", err)
+	}
+	if len(grouped) != 2 {
+		t.Fatalf("groups = %+v, want two messages", grouped)
+	}
+	if got := grouped["message-1"]; len(got) != 2 || got[0].ID != "call-1" || got[1].ID != "call-2" {
+		t.Fatalf("message-1 calls = %+v", got)
+	}
+	if got := grouped["message-2"]; len(got) != 1 || got[0].ID != "call-3" {
+		t.Fatalf("message-2 calls = %+v", got)
+	}
+
+	empty, err := st.ListModelCallsByMessageIDs(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListModelCallsByMessageIDs nil: %v", err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("nil ids = %+v, want empty map", empty)
+	}
+}
+
+func TestListTracesBySession(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	// turn-1 ran twice (interrupted, then resumed): two traces, one turn id.
+	first := newModelCall("call-1", "turn-1", "session-1", "compose", "m", base)
+	first.TraceID = "trace-a"
+	second := newModelCall("call-2", "turn-1", "session-1", "compose", "m", base.Add(2*time.Minute))
+	second.TraceID = "trace-b"
+	other := newModelCall("call-3", "turn-2", "session-1", "compose", "m", base.Add(time.Minute))
+	other.TraceID = "trace-c"
+	other.CostMicros = nil
+	other.Currency = ""
+	elsewhere := newModelCall("call-4", "turn-3", "session-2", "compose", "m", base)
+	elsewhere.TraceID = "trace-d"
+	if err := st.SaveTelemetry(ctx, []ModelCall{first, second, other, elsewhere}, nil); err != nil {
+		t.Fatalf("SaveTelemetry: %v", err)
+	}
+
+	rootA := newSpan("span-a", "trace-a", "turn-1", "session-1", "turn", base)
+	rootA.DurationMS = 900
+	childA := newSpan("span-a-child", "trace-a", "turn-1", "session-1", "model.call", base)
+	childA.ParentSpanID = strPtr("span-a")
+	rootB := newSpan("span-b", "trace-b", "turn-1", "session-1", "turn", base.Add(2*time.Minute))
+	rootC := newSpan("span-c", "trace-c", "turn-2", "session-1", "turn", base.Add(time.Minute))
+	rootC.Status = "error"
+	rootD := newSpan("span-d", "trace-d", "turn-3", "session-2", "turn", base)
+	if err := st.SaveTelemetry(ctx, nil, []Span{rootA, childA, rootB, rootC, rootD}); err != nil {
+		t.Fatalf("SaveTelemetry spans: %v", err)
+	}
+
+	traces, err := st.ListTracesBySession(ctx, "session-1", 10)
+	if err != nil {
+		t.Fatalf("ListTracesBySession: %v", err)
+	}
+	if len(traces) != 3 {
+		t.Fatalf("traces = %+v, want three roots of session-1", traces)
+	}
+	// Newest first.
+	if traces[0].TraceID != "trace-b" || traces[1].TraceID != "trace-c" || traces[2].TraceID != "trace-a" {
+		t.Fatalf("order = %+v, want trace-b, trace-c, trace-a", traces)
+	}
+	if traces[0].TurnID != "turn-1" || traces[2].TurnID != "turn-1" {
+		t.Fatalf("turn ids = %+v, want turn-1 on both segments", traces)
+	}
+	if traces[2].DurationMS != 900 || !traces[2].EndedAt.Equal(base.Add(900*time.Millisecond)) {
+		t.Fatalf("trace-a envelope = %+v", traces[2])
+	}
+	if traces[2].CostMicros != 160 || traces[2].UnpricedCalls != 0 || traces[2].Currency != "CNY" {
+		t.Fatalf("trace-a cost = %+v", traces[2])
+	}
+	if traces[1].UnpricedCalls != 1 || traces[1].CostMicros != 0 || traces[1].Status != "error" {
+		t.Fatalf("trace-c = %+v, want one unpriced call and error status", traces[1])
+	}
+
+	limited, err := st.ListTracesBySession(ctx, "session-1", 1)
+	if err != nil {
+		t.Fatalf("ListTracesBySession limit: %v", err)
+	}
+	if len(limited) != 1 || limited[0].TraceID != "trace-b" {
+		t.Fatalf("limited = %+v, want the newest trace only", limited)
+	}
+
+	if _, err := st.ListTracesBySession(ctx, " ", 10); err == nil {
+		t.Fatal("ListTracesBySession accepted an empty session id")
+	}
+	if _, err := st.ListTracesBySession(ctx, "session-1", 0); err == nil {
+		t.Fatal("ListTracesBySession accepted a non-positive limit")
+	}
+}

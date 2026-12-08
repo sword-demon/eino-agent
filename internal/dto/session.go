@@ -31,12 +31,16 @@ type SessionListData struct {
 }
 
 // MessageItem is one persisted chat message, including its replay timeline.
+// Assistant messages carry the usage and cost of the turn that produced them;
+// user messages leave both empty.
 type MessageItem struct {
 	ID           string          `json:"id"`
 	Role         string          `json:"role"`
 	Content      string          `json:"content"`
 	RenderEvents json.RawMessage `json:"render_events"`
 	CreatedAt    time.Time       `json:"created_at"`
+	Usage        *Usage          `json:"usage,omitempty"`
+	Cost         *Cost           `json:"cost,omitempty"`
 }
 
 type MessageListData struct {

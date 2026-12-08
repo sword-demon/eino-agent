@@ -116,20 +116,34 @@ type ChatInput struct {
 	IdempotencyKey string
 }
 
+// TurnUsage is the usage and cost of one turn as reported to clients. It is
+// stored with the idempotency record so a replayed turn reports the same
+// numbers instead of zeros.
+type TurnUsage struct {
+	PromptTokens     int    `json:"prompt_tokens"`
+	CachedTokens     int    `json:"cached_tokens"`
+	CompletionTokens int    `json:"completion_tokens"`
+	TotalTokens      int    `json:"total_tokens"`
+	CostMicros       int64  `json:"amount_micros"`
+	Currency         string `json:"currency"`
+	Unpriced         bool   `json:"unpriced"`
+}
+
 // ChatOutput is one completed non-streaming turn. An interrupted turn has no
 // assistant message and carries the approval the client must resume.
 type ChatOutput struct {
-	SessionID    string
-	MessageID    string
-	Content      string
-	RenderEvents string
-	Interrupted  bool
-	ApprovalID   string
-	CheckpointID string
-	InterruptID  string
-	ToolName     string
-	Arguments    string
-	Reason       string
+	SessionID    string    `json:"session_id"`
+	MessageID    string    `json:"message_id,omitempty"`
+	Content      string    `json:"content,omitempty"`
+	RenderEvents string    `json:"render_events,omitempty"`
+	Interrupted  bool      `json:"interrupted,omitempty"`
+	ApprovalID   string    `json:"approval_id,omitempty"`
+	CheckpointID string    `json:"checkpoint_id,omitempty"`
+	InterruptID  string    `json:"interrupt_id,omitempty"`
+	ToolName     string    `json:"tool_name,omitempty"`
+	Arguments    string    `json:"arguments,omitempty"`
+	Reason       string    `json:"reason,omitempty"`
+	Usage        TurnUsage `json:"usage"`
 }
 
 // StreamEventType identifies one event in a streamed chat turn.
@@ -172,7 +186,9 @@ type StreamEvent struct {
 	InterruptID  string
 	ToolName     string
 	Reason       string
-	Err          error
+	// Usage rides on done and interrupt only; it is nil everywhere else.
+	Usage *TurnUsage
+	Err   error
 }
 
 // StreamSink writes one event to the client. Returning an error aborts the run.
@@ -201,9 +217,9 @@ func (s *Service) Chat(ctx context.Context, input ChatInput) (_ *ChatOutput, ret
 		SessionID:    session.ID,
 		CheckpointID: turnID,
 	})
-	runCtx, flush := s.startTurn(ctx, runCtx, session, turnID)
+	runCtx, flusher := s.startTurn(ctx, runCtx, session, turnID)
 	messageID := ""
-	defer func() { flush(messageID, retErr) }()
+	defer func() { flusher.flush(messageID, retErr) }()
 
 	collector := &streamCollector{}
 	collector.record(StreamEvent{Type: EventProgress, SessionID: session.ID, Stage: "prepare", Content: "已加载会话上下文"})
@@ -212,7 +228,8 @@ func (s *Service) Chat(ctx context.Context, input ChatInput) (_ *ChatOutput, ret
 	// and interrupt event is still collected for the replay timeline.
 	err = s.chatter.StreamWithHistory(runCtx, history, input.Content, collector.emit(func(StreamEvent) error { return nil }))
 	if collector.interrupted && ctx.Err() == nil {
-		output := collector.interruptedOutput(session.ID)
+		usage := usageOf(flusher.flush("", nil))
+		output := collector.interruptedOutput(session.ID, &usage)
 		s.rememberTurn(ctx, input, output)
 		return output, nil
 	}
@@ -247,6 +264,7 @@ func (s *Service) Chat(ctx context.Context, input ChatInput) (_ *ChatOutput, ret
 		MessageID:    assistant.ID,
 		Content:      reply,
 		RenderEvents: renderEvents,
+		Usage:        usageOf(flusher.flush(assistant.ID, nil)),
 	}
 	s.rememberTurn(ctx, input, output)
 	return output, nil
@@ -475,17 +493,24 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 	if err := s.progress(emit, collector, session.ID, "run", "正在生成回复"); err != nil {
 		return err
 	}
-	runCtx, flush := s.startTurn(ctx, runCtx, session, turnID)
+	runCtx, flusher := s.startTurn(ctx, runCtx, session, turnID)
 	messageID := ""
-	defer func() { flush(messageID, retErr) }()
+	defer func() { flusher.flush(messageID, retErr) }()
 	err = s.chatter.StreamWithHistory(runCtx, history, input.Content, collector.emit(func(event StreamEvent) error {
 		if event.SessionID == "" {
 			event.SessionID = session.ID
 		}
+		// The interrupt leaves the stream before the turn is flushed, so it
+		// reports the usage accumulated so far straight from the recorder.
+		if event.Type == EventInterrupt {
+			usage := usageOf(telemetry.TurnSummary(runCtx))
+			event.Usage = &usage
+		}
 		return emit(event)
 	}))
 	if collector.interrupted && ctx.Err() == nil {
-		s.rememberTurn(ctx, input, collector.interruptedOutput(session.ID))
+		usage := usageOf(flusher.flush("", nil))
+		s.rememberTurn(ctx, input, collector.interruptedOutput(session.ID, &usage))
 		return nil
 	}
 	if err != nil {
@@ -516,16 +541,19 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 		return s.streamFailure(emit, wrapped)
 	}
 
+	usage := usageOf(flusher.flush(assistant.ID, nil))
 	s.rememberTurn(ctx, input, &ChatOutput{
 		SessionID:    session.ID,
 		MessageID:    assistant.ID,
 		Content:      collector.reply.String(),
 		RenderEvents: renderEvents,
+		Usage:        usage,
 	})
 	if err := emit(StreamEvent{
 		Type:      EventDone,
 		SessionID: session.ID,
 		MessageID: assistant.ID,
+		Usage:     &usage,
 	}); err != nil {
 		return fmt.Errorf("emit done event: %w", err)
 	}
@@ -569,6 +597,7 @@ func (s *Service) replayStream(ctx context.Context, output *ChatOutput, emit Str
 			ToolName:     output.ToolName,
 			Arguments:    output.Arguments,
 			Reason:       output.Reason,
+			Usage:        &output.Usage,
 		})
 	}
 	if output.Content != "" {
@@ -580,6 +609,7 @@ func (s *Service) replayStream(ctx context.Context, output *ChatOutput, emit Str
 		Type:      EventDone,
 		SessionID: output.SessionID,
 		MessageID: output.MessageID,
+		Usage:     &output.Usage,
 	})
 }
 
@@ -603,11 +633,14 @@ func (c *streamCollector) record(event StreamEvent) StreamEvent {
 }
 
 // interruptedOutput is the non-streaming response for a turn stopped by the
-// approval gate.
-func (c *streamCollector) interruptedOutput(sessionID string) *ChatOutput {
+// approval gate. usage is the partial usage of the turn so far.
+func (c *streamCollector) interruptedOutput(sessionID string, usage *TurnUsage) *ChatOutput {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	out := &ChatOutput{SessionID: sessionID, Interrupted: true}
+	if usage != nil {
+		out.Usage = *usage
+	}
 	if c.interrupt == nil {
 		return out
 	}
@@ -792,15 +825,19 @@ func (s *Service) Resume(ctx context.Context, input ResumeInput, emit StreamSink
 		SessionID:    session.ID,
 		CheckpointID: approval.CheckpointID,
 	})
-	runCtx, flush := s.startTurn(ctx, runCtx, session, approval.CheckpointID)
+	runCtx, flusher := s.startTurn(ctx, runCtx, session, approval.CheckpointID)
 	messageID := ""
-	defer func() { flush(messageID, retErr) }()
+	defer func() { flusher.flush(messageID, retErr) }()
 	err = s.chatter.ResumeStream(runCtx, approval.CheckpointID, approval.InterruptID, worktool.ApprovalDecision{
 		Decision: decision,
 		Comment:  comment,
 	}, collector.emit(func(event StreamEvent) error {
 		if event.SessionID == "" {
 			event.SessionID = session.ID
+		}
+		if event.Type == EventInterrupt {
+			usage := usageOf(telemetry.TurnSummary(runCtx))
+			event.Usage = &usage
 		}
 		return emit(event)
 	}))
@@ -834,10 +871,12 @@ func (s *Service) Resume(ctx context.Context, input ResumeInput, emit StreamSink
 		s.logger.Warn("delete checkpoint", "error", err, "checkpoint_id", approval.CheckpointID)
 	}
 
+	usage := usageOf(flusher.flush(assistant.ID, nil))
 	if err := emit(StreamEvent{
 		Type:      EventDone,
 		SessionID: session.ID,
 		MessageID: assistant.ID,
+		Usage:     &usage,
 	}); err != nil {
 		return fmt.Errorf("emit done event: %w", err)
 	}
@@ -1016,27 +1055,62 @@ func (s *Service) streamFailure(emit StreamSink, err error) error {
 
 // flushTurn persists the turn's telemetry. Failure is logged only: observability
 // must never change what the user sees.
-func (s *Service) flushTurn(ctx context.Context, messageID string, runErr error) {
+func (s *Service) flushTurn(ctx context.Context, messageID string, runErr error) telemetry.Summary {
 	recorder := telemetry.RecorderFrom(ctx)
 	if recorder == nil {
-		return
+		return telemetry.Summary{}
 	}
-	if _, err := recorder.FlushTurn(ctx, messageID, runErr); err != nil {
+	summary, err := recorder.FlushTurn(ctx, messageID, runErr)
+	if err != nil {
 		s.logger.Warn("flush telemetry", "error", err)
+	}
+	return summary
+}
+
+// turnFlusher persists one turn exactly once. Handlers flush explicitly before
+// emitting done or interrupt so the event carries the usage; the deferred call
+// then finds the work already done. Flushing twice would write the batch twice.
+type turnFlusher struct {
+	service *Service
+	ctx     context.Context
+	once    sync.Once
+	summary telemetry.Summary
+}
+
+func (f *turnFlusher) flush(messageID string, runErr error) telemetry.Summary {
+	f.once.Do(func() {
+		f.summary = f.service.flushTurn(f.ctx, messageID, runErr)
+	})
+	return f.summary
+}
+
+// usageOf converts the recorder summary into the shape clients receive. A
+// request without telemetry still names the currency so the field is never blank.
+func usageOf(summary telemetry.Summary) TurnUsage {
+	currency := summary.Currency
+	if currency == "" {
+		currency = telemetry.DefaultCurrency
+	}
+	return TurnUsage{
+		PromptTokens:     summary.Usage.Prompt,
+		CachedTokens:     summary.Usage.Cached,
+		CompletionTokens: summary.Usage.Completion,
+		TotalTokens:      summary.Usage.Total,
+		CostMicros:       summary.CostMicros,
+		Currency:         currency,
+		Unpriced:         summary.Unpriced,
 	}
 }
 
-// startTurn opens the telemetry turn and returns a finalizer that flushes it.
-// Both are no-ops when the request carries no recorder.
-func (s *Service) startTurn(ctx context.Context, runCtx context.Context, session *store.Session, turnID string) (context.Context, func(string, error)) {
+// startTurn opens the telemetry turn and returns a flusher for it. Both are
+// no-ops when the request carries no recorder.
+func (s *Service) startTurn(ctx context.Context, runCtx context.Context, session *store.Session, turnID string) (context.Context, *turnFlusher) {
 	runCtx, _ = telemetry.RecorderFrom(ctx).StartTurn(runCtx, telemetry.TurnAttrs{
 		SessionID:   session.ID,
 		TurnID:      turnID,
 		ProjectPath: session.ProjectPath,
 	})
-	return runCtx, func(messageID string, runErr error) {
-		s.flushTurn(runCtx, messageID, runErr)
-	}
+	return runCtx, &turnFlusher{service: s, ctx: runCtx}
 }
 
 // progress records one stage marker and forwards it to the client so the UI can

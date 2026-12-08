@@ -37,6 +37,8 @@ type telemetryRouterSpec struct {
 	tools     []einoTool.BaseTool
 	subAgents []agent.SubAgent
 	approval  bool
+	// noPrices leaves the price table empty so every call is unpriced.
+	noPrices bool
 }
 
 func newTelemetryRouter(t *testing.T, chatModel model.BaseModel[*schema.Message], spec telemetryRouterSpec) (http.Handler, *store.Store) {
@@ -65,9 +67,13 @@ func newTelemetryRouter(t *testing.T, chatModel model.BaseModel[*schema.Message]
 		t.Fatalf("build conversation service: %v", err)
 	}
 
-	prices, err := telemetry.NewPriceTable("CNY", "v1", []telemetry.PriceEntry{{
+	entries := []telemetry.PriceEntry{{
 		Name: "test-model", InputCacheHit: 0.025, InputCacheMiss: 0.15, Output: 0.6,
-	}})
+	}}
+	if spec.noPrices {
+		entries = nil
+	}
+	prices, err := telemetry.NewPriceTable("CNY", "v1", entries)
 	if err != nil {
 		t.Fatalf("build price table: %v", err)
 	}
@@ -88,6 +94,7 @@ func newTelemetryRouter(t *testing.T, chatModel model.BaseModel[*schema.Message]
 		Logger:        testLogger(),
 		MaxBodyBytes:  1 << 20,
 		Recorder:      recorder,
+		Telemetry:     st,
 		Build:         dto.BuildInfo{Version: "test-version", Commit: "test-commit", BuiltAt: "2026-12-07T00:00:00Z"},
 	}), st
 }

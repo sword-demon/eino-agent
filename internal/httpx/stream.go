@@ -231,6 +231,11 @@ func (w *streamWriter) emit(event conversation.StreamEvent) error {
 	if event.Type == conversation.EventObserve || event.Type == conversation.EventProgress {
 		payload.Message = event.Content
 	}
+	if event.Usage != nil {
+		usage, cost := usageCost(*event.Usage)
+		payload.Usage = &usage
+		payload.Cost = &cost
+	}
 	if event.Type == conversation.EventError {
 		code, message, ok := clientError(event.Err)
 		if !ok {

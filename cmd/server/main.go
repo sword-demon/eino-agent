@@ -196,7 +196,8 @@ func run() error {
 			AllowCredentials: cfg.CORS.AllowCredentials,
 			MaxAge:           cfg.CORS.MaxAge,
 		},
-		Recorder: recorder,
+		Recorder:  recorder,
+		Telemetry: st,
 	})
 
 	server := &http.Server{
