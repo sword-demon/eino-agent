@@ -130,20 +130,22 @@ type TurnUsage struct {
 }
 
 // ChatOutput is one completed non-streaming turn. An interrupted turn has no
-// assistant message and carries the approval the client must resume.
+// assistant message and carries the approval the client must resume. It is
+// persisted verbatim in the idempotency record, so it carries no JSON tags:
+// the wire shape lives in dto.ChatResponse.
 type ChatOutput struct {
-	SessionID    string    `json:"session_id"`
-	MessageID    string    `json:"message_id,omitempty"`
-	Content      string    `json:"content,omitempty"`
-	RenderEvents string    `json:"render_events,omitempty"`
-	Interrupted  bool      `json:"interrupted,omitempty"`
-	ApprovalID   string    `json:"approval_id,omitempty"`
-	CheckpointID string    `json:"checkpoint_id,omitempty"`
-	InterruptID  string    `json:"interrupt_id,omitempty"`
-	ToolName     string    `json:"tool_name,omitempty"`
-	Arguments    string    `json:"arguments,omitempty"`
-	Reason       string    `json:"reason,omitempty"`
-	Usage        TurnUsage `json:"usage"`
+	SessionID    string
+	MessageID    string
+	Content      string
+	RenderEvents string
+	Interrupted  bool
+	ApprovalID   string
+	CheckpointID string
+	InterruptID  string
+	ToolName     string
+	Arguments    string
+	Reason       string
+	Usage        TurnUsage
 }
 
 // StreamEventType identifies one event in a streamed chat turn.

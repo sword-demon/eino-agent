@@ -62,6 +62,12 @@ func traceIDFor(requestID string) trace.TraceID {
 	return id
 }
 
+// TraceIDFor normalizes a request ID to the trace ID it is stored under, so a
+// client holding either form addresses the same trace.
+func TraceIDFor(requestID string) string {
+	return traceIDFor(requestID).String()
+}
+
 func newTraceID() trace.TraceID {
 	id, err := trace.TraceIDFromHex(strings.ReplaceAll(uuid.NewString(), "-", ""))
 	if err != nil {

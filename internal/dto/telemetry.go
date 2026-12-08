@@ -61,10 +61,11 @@ type CostGroupRow struct {
 
 // CostSummaryData is the grouped cost over a time range.
 type CostSummaryData struct {
-	From       string `json:"from,omitempty"`
-	To         string `json:"to,omitempty"`
-	GroupBy    string `json:"group_by"`
-	ModelCalls int64  `json:"model_calls"`
+	From          string `json:"from,omitempty"`
+	To            string `json:"to,omitempty"`
+	GroupBy       string `json:"group_by"`
+	ModelCalls    int64  `json:"model_calls"`
+	UnpricedCalls int64  `json:"unpriced_calls"`
 	UsageCost
 	Groups []CostGroupRow `json:"groups"`
 }
@@ -90,7 +91,7 @@ type TraceListData struct {
 // SpanItem is one node of a trace's span tree.
 type SpanItem struct {
 	SpanID       string          `json:"span_id"`
-	ParentSpanID string          `json:"parent_span_id,omitempty"`
+	ParentSpanID string          `json:"parent_span_id"`
 	Name         string          `json:"name"`
 	Kind         string          `json:"kind"`
 	Agent        string          `json:"agent,omitempty"`

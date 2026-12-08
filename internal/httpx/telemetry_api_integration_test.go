@@ -263,6 +263,30 @@ func TestTraceListAndSpanTree(t *testing.T) {
 		t.Fatalf("model span = %+v", model)
 	}
 
+	// The envelope's trace_id is the raw request ID, so a client holding either
+	// form must reach the same trace.
+	for _, id := range []string{traceID, requestID} {
+		byRaw := getAPI[dto.TraceDetailData](t, handler, "/api/traces/"+url.QueryEscape(id))
+		if byRaw.Code != 0 || byRaw.Data.TraceID != traceID || len(byRaw.Data.Spans) != 1 {
+			t.Fatalf("trace detail by %q = code %d data %+v", id, byRaw.Code, byRaw.Data)
+		}
+	}
+
+	// parent_span_id is part of the span shape even when a root has no parent.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/traces/"+traceID, nil))
+	var raw struct {
+		Data struct {
+			Spans []map[string]json.RawMessage `json:"spans"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode raw trace detail: %v", err)
+	}
+	if _, ok := raw.Data.Spans[0]["parent_span_id"]; !ok {
+		t.Fatalf("root span JSON has no parent_span_id: %s", rec.Body.String())
+	}
+
 	for _, path := range []string{
 		"/api/traces/00000000000000000000000000000000",
 		"/api/traces?session_id=" + url.QueryEscape(sessionID) + "&limit=0",
@@ -315,6 +339,9 @@ func TestUnpricedModelReportsZeroAndFlag(t *testing.T) {
 	}
 	if len(summary.Data.Groups) != 1 || summary.Data.Groups[0].UnpricedCalls != 1 {
 		t.Fatalf("summary groups = %+v", summary.Data.Groups)
+	}
+	if summary.Data.UnpricedCalls != 1 {
+		t.Fatalf("summary totals unpriced_calls = %d, want 1", summary.Data.UnpricedCalls)
 	}
 	requireCost(t, summary.Data.Groups[0].Cost, 0, true)
 }

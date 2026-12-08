@@ -217,12 +217,13 @@ func (h *handler) costSummary(c *gin.Context) {
 
 	totals, groups := sumRows(rows)
 	c.JSON(http.StatusOK, dto.OK(dto.CostSummaryData{
-		From:       strings.TrimSpace(c.Query("from")),
-		To:         strings.TrimSpace(c.Query("to")),
-		GroupBy:    groupBy,
-		ModelCalls: totals.ModelCalls,
-		UsageCost:  aggregateUsageCost(totals),
-		Groups:     groups,
+		From:          strings.TrimSpace(c.Query("from")),
+		To:            strings.TrimSpace(c.Query("to")),
+		GroupBy:       groupBy,
+		ModelCalls:    totals.ModelCalls,
+		UnpricedCalls: totals.UnpricedCalls,
+		UsageCost:     aggregateUsageCost(totals),
+		Groups:        groups,
 	}, traceID(c)))
 }
 
@@ -289,7 +290,10 @@ func (h *handler) traceDetail(c *gin.Context) {
 		c.JSON(http.StatusOK, dto.Error(dto.CodeBadRequest, "trace id is required", traceID(c)))
 		return
 	}
-	spans, err := h.telemetry.ListSpansByTrace(c.Request.Context(), traceIDParam)
+	// Spans are stored under the derived trace ID, which differs from the raw
+	// request ID for any ID that is not already 32 hex characters.
+	storedID := telemetry.TraceIDFor(traceIDParam)
+	spans, err := h.telemetry.ListSpansByTrace(c.Request.Context(), storedID)
 	if err != nil {
 		h.sessionFailure(c, "list spans", err)
 		return
@@ -299,7 +303,7 @@ func (h *handler) traceDetail(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, dto.OK(dto.TraceDetailData{
-		TraceID:   traceIDParam,
+		TraceID:   storedID,
 		TurnID:    spans[0].TurnID,
 		SessionID: spans[0].SessionID,
 		Spans:     buildSpanTree(spans),

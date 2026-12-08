@@ -239,7 +239,7 @@ run_approval reject kept "场景 C 拒绝"
 echo "== 可观测性：用量、trace 与指标 =="
 curl -fsS "http://127.0.0.1:$PORT/api/traces?session_id=$SESSION_A&limit=10" >"$TMP/traces.json" ||
   fail "可观测性: /api/traces 请求失败"
-python3 - "$TMP/a.sse" "$TMP/traces.json" <<'PY' || fail "可观测性断言失败"
+TRACE_ID=$(python3 - "$TMP/a.sse" "$TMP/traces.json" <<'PY'
 import json, sys
 
 events = []
@@ -274,6 +274,26 @@ if not items:
 for item in items:
     if not item.get("trace_id") or not item.get("turn_id") or item.get("status") != "ok":
         sys.exit("trace item is incomplete: %r" % item)
+started = [item["started_at"] for item in items]
+if started != sorted(started, reverse=True):
+    sys.exit("traces are not newest-first: %r" % started)
+print(items[0]["trace_id"])
+PY
+) || fail "可观测性断言失败"
+curl -fsS "http://127.0.0.1:$PORT/api/traces/$TRACE_ID" >"$TMP/detail.json" ||
+  fail "可观测性: /api/traces/:trace_id 请求失败"
+python3 - "$TMP/detail.json" <<'PY' || fail "可观测性: span 树断言失败"
+import json, sys
+detail = json.load(open(sys.argv[1], encoding="utf-8"))
+if detail.get("code") != 0:
+    sys.exit("trace detail code = %r: %r" % (detail.get("code"), detail.get("message")))
+spans = (detail.get("data") or {}).get("spans") or []
+if not spans:
+    sys.exit("trace detail has no spans")
+if "parent_span_id" not in spans[0]:
+    sys.exit("root span has no parent_span_id: %r" % spans[0])
+if not spans[0].get("span_id") or not spans[0].get("name"):
+    sys.exit("root span is incomplete: %r" % spans[0])
 PY
 curl -fsS "http://127.0.0.1:$PORT/metrics" >"$TMP/metrics.txt" || fail "可观测性: /metrics 请求失败"
 grep -q '^agent_turns_total' "$TMP/metrics.txt" || fail "可观测性: /metrics 未暴露 agent_turns_total"

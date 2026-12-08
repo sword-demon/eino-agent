@@ -18,6 +18,7 @@ CORE = {
     "eino-agent/internal/conversation",
     "eino-agent/internal/egress",
     "eino-agent/internal/store",
+    "eino-agent/internal/telemetry",
     "eino-agent/internal/tool",
     "eino-agent/internal/httpx",
 }
