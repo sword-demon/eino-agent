@@ -40,6 +40,10 @@ _Avoid_: User, persona
 从一次用户输入到最终回答的完整过程，其间可包含多次**工具**调用。
 _Avoid_: Request, step
 
+**Turn ID（回合标识）**:
+标识一次**回合**的稳定 ID；**中断**与**恢复**前后保持不变，因此一次回合可以跨越多个请求。
+_Avoid_: Request ID, trace ID
+
 **SSE Event（事件）**:
 **Agent** 运行时产生、经 SSE 推送给客户端的结构化消息，例如工具调用、文本增量、中断。
 _Avoid_: Chunk, message
@@ -73,3 +77,37 @@ _Avoid_: Fallback, cutoff
 **Return Directly（直达返回）**:
 **子 Agent** 的结果不再交回父 **Agent** 改写、直接作为最终回答返回给用户的模式。
 _Avoid_: Early return, short-circuit
+
+### Observability & Cost
+
+**Telemetry（遥测）**:
+**Agent** 运行过程中产生、用于观测与计费的记录，包括**追踪**、指标与**成本**。
+_Avoid_: Monitoring, logging
+
+**Trace（追踪）**:
+一次请求引发的完整执行链路，由一组有父子关系的 **Span** 组成。
+_Avoid_: Call chain, request log
+
+**Span（跨度）**:
+**追踪**中一段有起止时间和结果的执行片段，例如一次**回合**、一次 **Agent** 运行、一次模型调用或**工具**调用。
+_Avoid_: Step, stage
+
+**Trace ID（追踪标识）**:
+一次**追踪**的唯一标识，与发起该请求的请求 ID 同值。
+_Avoid_: Request ID（当指追踪标识时）, Correlation ID
+
+**Model Call Record（模型调用记录）**:
+一次实际模型调用的元数据：所用模型、所属 **Agent**、token 用量、耗时与结果状态。
+_Avoid_: LLM log, inference log
+
+**Price Table（价格表）**:
+按模型声明的 token 单价，用于把 token 用量折算成**成本**。
+_Avoid_: Rate card, pricing config
+
+**Cost（成本）**:
+一次模型调用的 token 用量按**价格表**折算出的金额。
+_Avoid_: Price, expense
+
+**Unpriced（未定价）**:
+**价格表**中没有对应模型时，用量被记录、**成本**未知的状态。
+_Avoid_: Free, unknown
