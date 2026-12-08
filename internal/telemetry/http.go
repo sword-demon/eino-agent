@@ -78,7 +78,7 @@ func (r *Recorder) Middleware() gin.HandlerFunc {
 		c.Next()
 
 		status := c.Writer.Status()
-		r.metrics.recordHTTP(ctx, method, route, status, secondsSince(started, r.now()))
+		r.metrics.recordHTTP(ctx, methodLabel(method), route, status, secondsSince(started, r.now()))
 		if span != nil {
 			span.SetAttributes(
 				attribute.Int("http.response.status_code", status),

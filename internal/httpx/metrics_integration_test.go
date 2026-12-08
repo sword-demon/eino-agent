@@ -84,6 +84,23 @@ func TestMetricsServeHTTPAndAgentSeries(t *testing.T) {
 	}
 }
 
+func TestMetricsBoundMethodLabel(t *testing.T) {
+	handler, _ := newTelemetryRouter(t, &fakeModel{reply: "unused"}, telemetryRouterSpec{})
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("BREW", "/api/nope", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unmatched status = %d, want 404", rec.Code)
+	}
+
+	body := scrapeMetrics(t, handler)
+
+	requireMetricValue(t, body, `http_requests_total{method="other",route="unmatched",status="404"}`, "1")
+	if strings.Contains(body, `method="BREW"`) {
+		t.Fatalf("metrics echo a client-controlled method\n%s", body)
+	}
+}
+
 func TestMetricsRecordToolCallsAndRouteTemplates(t *testing.T) {
 	root := t.TempDir()
 	writeWorkspaceFile(t, root, "README.md", "hello")

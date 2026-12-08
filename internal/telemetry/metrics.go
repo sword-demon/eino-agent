@@ -213,6 +213,18 @@ func httpStatusLabel(status int) string {
 	return strconv.Itoa(status)
 }
 
+// methodLabel bounds the method label. Go accepts arbitrary RFC 7230 method
+// tokens, including on requests that never match a route, so echoing the raw
+// method would let any client grow http_requests_total without limit.
+func methodLabel(method string) string {
+	switch method {
+	case "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS":
+		return method
+	default:
+		return "other"
+	}
+}
+
 // newMetricsProvider builds the Prometheus-backed meter provider. Every
 // recorder owns a private registry so parallel tests cannot collide on the
 // global default one, and Go/process collectors are registered explicitly
