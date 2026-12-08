@@ -185,7 +185,7 @@ func (r *Recorder) StartTurn(ctx context.Context, attrs TurnAttrs) (context.Cont
 		turnID:    attrs.TurnID,
 		sessionID: attrs.SessionID,
 		span:      span,
-		httpSpan:  httpSpanFrom(ctx),
+		httpState: httpStateFrom(ctx),
 		started:   r.now(),
 	}
 	return context.WithValue(spanCtx, turnKey{}, turn), turn
@@ -215,12 +215,15 @@ func (r *Recorder) FlushTurn(ctx context.Context, messageID string, runErr error
 		}
 	}
 	turn.finish(status, runErr)
-	// The HTTP span belongs to this turn's batch: stamp the identifiers the
-	// spans table requires, then close it before taking the buffer so the root
-	// span is persisted with its children.
-	turn.finishHTTPSpan(status)
+	// The HTTP root span cannot be ended here: handlers flush before writing the
+	// response, so the middleware ends it once the final status is known and
+	// persists it separately. Stamping the identifiers now keeps the turn span's
+	// parent valid across the two writes.
+	turn.stampHTTPSpan(status)
 	spans := r.spans.take(turn.traceID)
-	normalizeRootParents(spans)
+	if turn.httpState == nil {
+		normalizeRootParents(spans)
+	}
 	calls := turn.callsSnapshot(messageID)
 	r.metrics.recordTurn(ctx, status, secondsSince(turn.started, r.now()))
 
@@ -229,6 +232,10 @@ func (r *Recorder) FlushTurn(ctx context.Context, messageID string, runErr error
 	defer cancel()
 	if err := r.store.SaveTelemetry(flushCtx, calls, spans); err != nil {
 		return turn.summary(), fmt.Errorf("flush telemetry: %w", err)
+	}
+	if turn.httpState != nil {
+		// Only a persisted turn batch makes the orphan root span worth saving.
+		turn.httpState.flushed.Store(true)
 	}
 	return turn.summary(), nil
 }
@@ -273,10 +280,11 @@ type Turn struct {
 	turnID    string
 	sessionID string
 	span      trace.Span
-	// httpSpan is the request's root span; FlushTurn closes it so it lands in
-	// the same batch. It is nil for non-HTTP runs and tests.
-	httpSpan trace.Span
-	started  time.Time
+	// httpState is the request's root span; the middleware ends and persists it
+	// after the response, once the final status is known. Nil for non-HTTP runs
+	// and tests.
+	httpState *httpSpanState
+	started   time.Time
 
 	streams sync.WaitGroup
 

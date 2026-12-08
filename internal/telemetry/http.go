@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
 	"go.opentelemetry.io/otel/attribute"
@@ -27,25 +28,63 @@ var metricsExemptRoutes = map[string]struct{}{
 
 type httpSpanKey struct{}
 
-// httpSpanFrom returns the request root span carried by ctx, if any.
-func httpSpanFrom(ctx context.Context) trace.Span {
-	span, _ := ctx.Value(httpSpanKey{}).(trace.Span)
-	return span
+// httpSpanState is the request root span shared by the middleware and the turn.
+// The turn stamps the identifiers the spans table requires; the middleware ends
+// the span after c.Next so the final response status is recorded. flushed says
+// the turn batch already reached the store, so the root span still needs its
+// own write.
+type httpSpanState struct {
+	span    trace.Span
+	traceID string
+	spanID  string
+	flushed atomic.Bool
 }
 
-// finishHTTPSpan stamps the turn identifiers onto the request root span and
-// ends it. Ending here, before the buffer is taken, is what makes the HTTP span
-// part of the persisted batch; the middleware's later End is a no-op.
-func (t *Turn) finishHTTPSpan(status string) {
-	if t == nil || t.httpSpan == nil {
+// httpStateFrom returns the request root span carried by ctx, if any.
+func httpStateFrom(ctx context.Context) *httpSpanState {
+	state, _ := ctx.Value(httpSpanKey{}).(*httpSpanState)
+	return state
+}
+
+// stampHTTPSpan puts the identifiers the spans table requires on the request
+// root span. It deliberately does not end the span: handlers flush before they
+// write the response, so the middleware ends it after c.Next when the final
+// status is known.
+func (t *Turn) stampHTTPSpan(status string) {
+	if t == nil || t.httpState == nil {
 		return
 	}
-	t.httpSpan.SetAttributes(
+	t.httpState.span.SetAttributes(
 		attribute.String(attrTurnID, t.turnID),
 		attribute.String(attrSessionID, t.sessionID),
 		attribute.String(attrStatus, status),
 	)
-	t.httpSpan.End()
+}
+
+// saveHTTPRoot persists the request root span after the response completed. The
+// turn batch was written earlier; this small second write is what lets the root
+// carry the final HTTP status without holding the turn open.
+func (r *Recorder) saveHTTPRoot(ctx context.Context, state *httpSpanState) {
+	spans := r.spans.take(state.traceID)
+	root := -1
+	for i := range spans {
+		if spans[i].ID == state.spanID {
+			root = i
+			break
+		}
+	}
+	if root < 0 {
+		r.logger.Warn("http root span missing from buffer", "trace_id", state.traceID)
+		return
+	}
+	// The root's parent is the fabricated remote span from startHTTPSpan.
+	spans[root].ParentSpanID = nil
+
+	flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), flushTimeout)
+	defer cancel()
+	if err := r.store.SaveTelemetry(flushCtx, nil, spans); err != nil {
+		r.logger.Warn("flush http span", "error", err, "trace_id", state.traceID)
+	}
 }
 
 // Middleware records HTTP metrics for every route and a server span for chat
@@ -68,39 +107,45 @@ func (r *Recorder) Middleware() gin.HandlerFunc {
 		}
 
 		started := r.now()
-		var span trace.Span
+		var state *httpSpanState
 		if _, traced := tracedRoutes[route]; traced {
 			var spanCtx context.Context
+			var span trace.Span
 			spanCtx, span = r.startHTTPSpan(ctx, method, route)
-			c.Request = c.Request.WithContext(context.WithValue(spanCtx, httpSpanKey{}, span))
+			state = &httpSpanState{
+				span:    span,
+				traceID: span.SpanContext().TraceID().String(),
+				spanID:  span.SpanContext().SpanID().String(),
+			}
+			c.Request = c.Request.WithContext(context.WithValue(spanCtx, httpSpanKey{}, state))
 		}
 
 		c.Next()
 
 		status := c.Writer.Status()
 		r.metrics.recordHTTP(ctx, methodLabel(method), route, status, secondsSince(started, r.now()))
-		if span != nil {
-			span.SetAttributes(
-				attribute.Int("http.response.status_code", status),
-				attribute.String(attrStatus, httpMetricStatus(status)),
-			)
-			if status >= http.StatusInternalServerError {
-				span.SetStatus(codes.Error, http.StatusText(status))
-			}
-			span.End()
+		if state == nil {
+			return
 		}
-		// A request that never started a turn leaves its root span buffered.
-		if span != nil {
-			if requestID := TraceIDFrom(ctx); requestID != "" {
-				r.spans.discard(traceIDFor(requestID).String())
-			}
+		state.span.SetAttributes(attribute.Int("http.response.status_code", status))
+		if status >= http.StatusInternalServerError {
+			// Keep the turn status for 2xx/4xx responses; a server error wins.
+			state.span.SetAttributes(attribute.String(attrStatus, "error"))
+			state.span.SetStatus(codes.Error, http.StatusText(status))
 		}
+		state.span.End()
+		if state.flushed.Load() {
+			r.saveHTTPRoot(ctx, state)
+			return
+		}
+		// A request that never flushed a turn leaves its root span buffered.
+		r.spans.discard(state.traceID)
 	}
 }
 
 // startHTTPSpan opens the request root span. The fabricated remote parent fixes
-// the trace ID to the request ID; normalizeRootParents drops the dangling
-// parent id when the batch is persisted.
+// the trace ID to the request ID; saveHTTPRoot drops the dangling parent id when
+// the root is persisted.
 func (r *Recorder) startHTTPSpan(ctx context.Context, method, route string) (context.Context, trace.Span) {
 	if !trace.SpanFromContext(ctx).SpanContext().IsValid() {
 		if requestID := TraceIDFrom(ctx); requestID != "" {
@@ -118,11 +163,4 @@ func (r *Recorder) startHTTPSpan(ctx context.Context, method, route string) (con
 			attribute.String("http.request.method", method),
 			attribute.String("http.route", route),
 		))
-}
-
-func httpMetricStatus(status int) string {
-	if status >= http.StatusInternalServerError {
-		return "error"
-	}
-	return "ok"
 }

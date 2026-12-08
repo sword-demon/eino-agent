@@ -208,6 +208,9 @@ func TestTelemetryRecordsStreamedTurnAsTrace(t *testing.T) {
 	if root.ID == "" || root.ParentSpanID != nil || root.Kind != "server" {
 		t.Fatalf("http span = %+v", root)
 	}
+	if root.Status != "ok" || !strings.Contains(root.Attributes, `"http.response.status_code":200`) {
+		t.Fatalf("http span status = %+v, attributes = %s", root, root.Attributes)
+	}
 	turn := byName["turn"]
 	if turn.ID == "" || turn.ParentSpanID == nil || *turn.ParentSpanID != root.ID ||
 		turn.TurnID != call.TurnID || turn.SessionID != sessionID {
@@ -247,6 +250,9 @@ func TestTelemetryRecordsNonStreamingTurn(t *testing.T) {
 	root, ok := byName["HTTP POST /api/chat"]
 	if !ok || root.ParentSpanID != nil {
 		t.Fatalf("http span = %+v", root)
+	}
+	if root.Status != "ok" || !strings.Contains(root.Attributes, `"http.response.status_code":200`) {
+		t.Fatalf("http span status = %+v, attributes = %s", root, root.Attributes)
 	}
 	requireChild(t, byName, "turn", "HTTP POST /api/chat")
 }
