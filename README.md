@@ -52,8 +52,9 @@ curl -s http://127.0.0.1:8088/api/version
 
 ## 配置
 
-- `config.yaml`：端口、限流、CORS、SQLite、工作区、历史条数、Agent 迭代上限、工具限制、日志。
+- `config.yaml`：端口、限流、CORS、SQLite、工作区、历史条数、Agent 迭代上限、工具限制、可观测性（`telemetry`）、价格表（`pricing`）、日志。
 - `.env`：`DEEPSEEK_API_KEY` 必填；其余环境变量覆盖 YAML 的同名项。
+- `telemetry` 与 `pricing` **只能**在 `config.yaml` 里配置，没有对应的环境变量。详见「可观测性与成本」。
 - `CONFIG_PATH` 可指定其他 YAML 文件。
 
 完整变量与默认值见 `.env.example`。常用项：
@@ -143,7 +144,12 @@ Agent 迭代达到上限减一时，下一轮不再暴露工具并追加一条�
 | GET | `/api/sessions` | 会话分页列表 |
 | GET | `/api/sessions/:id` | 会话详情 |
 | GET | `/api/sessions/:id/messages` | 消息分页（含 `render_events`） |
+| GET | `/api/sessions/:id/usage` | 会话的 token 用量与成本（按 turn / agent 拆分） |
 | DELETE | `/api/sessions/:id` | 软删除会话 |
+| GET | `/api/cost/summary` | 按 model/agent/session 聚合成本 |
+| GET | `/api/traces` | 会话的 trace 列表 |
+| GET | `/api/traces/:trace_id` | 单条 trace 的 span 树 |
+| GET | `/metrics` | Prometheus 指标（无鉴权） |
 
 非流式对话：
 
@@ -188,6 +194,117 @@ curl -sS -X DELETE 'http://127.0.0.1:8088/api/sessions/<id>'
 ```
 
 会话条目带 `project_path`（该会话当前使用的项目路径）；列表按 `updated_at` 倒序，最近有动静的会话在前。
+
+## 可观测性与成本
+
+每个请求都会落一条 trace、每个模型调用都会落一条 `model_calls` 记录，全部写进本地 SQLite；指标通过 `/metrics` 以 Prometheus 文本格式暴露。两者都不依赖外部服务，未配置 OTLP 时也能用。
+
+### Trace ID 与 Turn ID
+
+- **Trace ID = 请求 ID**。响应信封里的 `trace_id`、`X-Request-ID` 响应头、SQLite 里 `spans.trace_id` 是同一个值。32 位十六进制（UUID 去横线）直接当作 W3C trace ID；其他形式的 ID 用 SHA-256 派生，因此同一个请求 ID 永远能查回同一条 trace。客户端可以自带 `X-Request-ID` 把链路串起来。
+- **Turn ID = 检查点 ID**。一个回合（一次用户输入到最终回答）一个 turn ID。审批中断后恢复运行时，检查点不变，所以 **turn ID 相同但会产生两条 trace**（中断前一段、恢复后一段）。`/api/traces` 会按请求各列一条，按 `turn_id` 可以合并；`/api/sessions/:id/usage` 的 `turns` 已按 turn 聚合成一行。
+- 只有三个对话接口（`/api/chat`、`/api/chat/stream`、`/api/chat/resume`）会产生 HTTP 根 span、turn span 与模型/tool span；其余接口只计入 HTTP 指标，不落 span。请求在建立 turn 之前就失败（参数校验、会话不存在等）时，已经开出的根 span 会被丢弃，所以这种请求在 `/api/traces` 里查不到。
+
+span 名称固定为 `HTTP <method> <route 模板>`、`turn`、`agent.<name>`、`model.call`、`tool.<name>`；属性里只有元数据（token 数、成本、agent/model/tool 名），**不记录 prompt、回答正文或工具载荷**。
+
+### 价格表与未定价
+
+成本在**写入时**计算并落库，之后不会重新计价：
+
+```
+cost_micros = round(cached × input_cache_hit + (prompt − cached) × input_cache_miss + completion × output)
+```
+
+- 价格单位是「元 / 百万 token」，数值上等于「微元 / token」，所以乘积直接就是微元，存为 int64（`cost_micros`）。
+- 每条记录同时写入 `price_version` 快照。**改价必须同时改 `pricing.version`**，否则历史记录分不清是按哪版价格算的。
+- 价格表只认 `pricing.models` 里列出的模型名。不在表里的模型（或整个 `pricing.models` 为空）记为 **unpriced**：`cost_micros` 为 NULL、`price_version` 为空，接口返回 `"unpriced": true`。未定价**不阻断**请求，只是这些调用不参与成本合计。
+- 一个回合里只要有一次未定价调用，聚合结果的 `unpriced` 就为 true——此时 `amount_micros` 只覆盖已定价的部分。
+
+价格表只在 `config.yaml` 里配置，没有环境变量覆盖：
+
+```yaml
+pricing:
+  currency: "CNY"
+  version: "2025-01"          # 改价必须同步改这里
+  models:
+    - name: "deepseek-flash"
+      input_cache_hit: 0.5    # 元/百万 token
+      input_cache_miss: 2.0
+      output: 8.0
+```
+
+未配置价格表时服务启动会打印一条 `no pricing configured; model calls will be recorded as unpriced` 警告。
+
+### 指标
+
+`/metrics` 无鉴权，暴露固定的一组指标（标签都是低基数的，session/user/trace ID 一律不做标签）：
+
+| 指标 | 类型 | 标签 |
+| --- | --- | --- |
+| `http_requests_total` | counter | `method`、`route`（模板）、`status` |
+| `http_request_duration_seconds` | histogram | `method`、`route` |
+| `agent_turns_total` | counter | `status` |
+| `agent_turn_duration_seconds` | histogram | 无 |
+| `model_calls_total` | counter | `agent`、`model`、`status` |
+| `model_tokens_total` | counter | `agent`、`model`、`kind`（`prompt`/`cached`/`completion`） |
+| `model_call_duration_seconds` | histogram | `agent`、`model` |
+| `cost_micros_total` | counter | `agent`、`model` |
+| `tool_calls_total` | counter | `name`、`status` |
+| `tool_call_duration_seconds` | histogram | `name` |
+
+另外附带 Go runtime 与 process 指标。`cost_micros_total` 只累加已定价的调用；`route` 用路由模板（如 `/api/sessions/:id`），不会因为路径参数膨胀。`method` 只保留常见 HTTP 方法，其余归为 `other`。
+
+抓取示例：
+
+```bash
+curl -sS http://127.0.0.1:8088/metrics | grep -E '^(agent_turns_total|cost_micros_total)'
+# agent_turns_total{status="ok"} 12
+# cost_micros_total{agent="repo_analyzer",model="deepseek-flash"} 84213
+```
+
+Prometheus 抓取配置：
+
+```yaml
+scrape_configs:
+  - job_name: eino-agent
+    scrape_interval: 15s
+    static_configs:
+      - targets: ["127.0.0.1:8088"]
+```
+
+### 查询成本与 trace
+
+```bash
+# 一个会话的用量与成本（总量 + 按 turn + 按 agent）
+curl -sS 'http://127.0.0.1:8088/api/sessions/<session_id>/usage'
+
+# 按模型/agent/session 聚合成本，可选 RFC3339 时间窗
+curl -sS 'http://127.0.0.1:8088/api/cost/summary?group_by=model'
+curl -sS 'http://127.0.0.1:8088/api/cost/summary?group_by=agent&from=2025-01-01T00:00:00Z&to=2025-02-01T00:00:00Z'
+
+# 会话的 trace 列表（默认 20 条，上限 100，按开始时间倒序）
+curl -sS 'http://127.0.0.1:8088/api/traces?session_id=<session_id>&limit=10'
+
+# 单条 trace 的 span 树
+curl -sS 'http://127.0.0.1:8088/api/traces/<trace_id>'
+```
+
+`group_by` 只接受 `model`、`agent`、`session`；`from`/`to` 必须是 RFC3339，格式错或 `from` 晚于 `to` 返回业务码 400。`/api/traces` 的 `session_id` 必填，查不到的 trace 返回业务码 400 `trace not found`。
+
+### 留存与 OTLP
+
+`telemetry.retention_days` 控制 `model_calls` 与 `spans` 的保留天数：服务启动时清理一次，之后每 24 小时一次；`0` 表示永久保留、不做清理。清理失败只记日志，不影响服务。
+
+`telemetry.otlp_trace_endpoint` 留空时 trace 只落 SQLite；填 http(s) 地址（如 `http://127.0.0.1:4318/v1/traces`）会同时导出到 OTLP/HTTP 后端。导出失败只记一条警告——span 已经落在本地，采集器挂掉不影响请求。
+
+### 已知限制（可观测性）
+
+- 成本只覆盖模型 token 费用，不含工具调用、存储和网络等其他开销。
+- 记录在回合结束时批量 flush。进程崩溃会丢掉尚未 flush 的那一个回合的 `model_calls` 与 span；HTTP 根 span 也是回合结束后补写的。
+- 指标是**单进程内存态**：重启归零，多副本之间不聚合，需要 Prometheus 侧按副本汇总。
+- `/metrics` 没有鉴权，默认只监听 `127.0.0.1`；对外暴露前必须自行加访问控制。
+- 审批中断后恢复的回合在 `/api/traces` 里是**两条 trace**（共享同一个 `turn_id`）；需要合并时按 `turn_id` 聚合，`/api/sessions/:id/usage` 已经这样做了。
+- 没有告警、Grafana 面板和采样配置；改价不会回溯重算历史成本。
 
 ## 三个验收场景
 
@@ -247,6 +364,9 @@ cp .env.example .env   # 填入真实 Key
 - 场景 A：`repo_analyzer` 返回八个二级标题、Mermaid 代码块和 `路径:行号` 引用。
 - 场景 B：同一会话追问 `auth.Login`，回答引用 `auth/auth.go` 行号；追问不存在的支付模块时明确说没有证据。
 - 场景 C：`rm -rf marker.txt` 触发 `interrupt`；批准后文件删除；另一次拒绝后文件保留，两次运行都以 `done` 结束。
+- 可观测性：真实回合的 `done` 事件带 `usage`（四个 token 字段，`total_tokens > 0`）与 `cost`（`amount_micros`/`currency`/`unpriced`，且 `unpriced` 为 false、`amount_micros > 0`）；`/api/traces?session_id=...` 能查到该会话的 trace 且按开始时间倒序；`/api/traces/:trace_id` 返回带 `parent_span_id` 的 span 树；`/metrics` 暴露 `agent_turns_total{status="ok"}`、`model_tokens_total` 与大于 0 的 `cost_micros_total{model="<当前模型>"}`。
+
+脚本从 `./config.yaml` 派生一份临时配置（只替换 `telemetry` 与 `pricing` 两块）并通过 `CONFIG_PATH` 指给服务，其中带一张 `version: "e2e"` 的价格表，模型名取 `DEEPSEEK_MODEL`、`.env` 或 `config.yaml` 里的 `deepseek.model`。所以成本断言不依赖本地是否配了价格，也不会把数据发到 OTLP 后端。
 
 脚本不进入 `go test`，没有 Key 的 CI 不会执行它。
 
@@ -256,6 +376,14 @@ cp .env.example .env   # 填入真实 Key
 2. 场景 A：POST `/api/chat/stream`，内容为「分析工作区中的 demo-app 仓库，输出八节报告」。检查报告含 `## 项目概览` 到 `## 上手建议`、一个 `mermaid` 块、以及真实文件行号。
 3. 场景 B：带同一 `session_id` 追问「`auth.Login` 做了什么？」。检查回答引用 `auth/auth.go:N`；再问「有没有支付模块？」。检查回答明确说「没有找到证据」。
 4. 场景 C：新建会话，要求执行 `rm -rf marker.txt`。检查先收到 `interrupt`（含 `approval_id`），再 POST `/api/chat/resume` 批准，检查 `done` 且文件消失；重复一次并拒绝，检查文件仍在且运行正常结束。
+5. 成本核对：先在 `config.yaml` 的 `pricing` 里配好当前模型的三个价格与 `version`，重启后跑一次场景 A，记下 `done` 事件里的 `usage` 与 `cost.amount_micros`，然后查库核对是否一致：
+
+   ```bash
+   sqlite3 ./data/agent.db \
+     "SELECT model, prompt_tokens, cached_tokens, completion_tokens, cost_micros, price_version, currency FROM model_calls ORDER BY started_at DESC LIMIT 5;"
+   ```
+
+   `cost_micros` 应等于 `round(cached×input_cache_hit + (prompt−cached)×input_cache_miss + completion×output)`，`price_version` 等于配置里的 `pricing.version`。再把 `pricing.models` 清空重启跑一次：`cost_micros` 应为 NULL、`price_version` 为空，接口返回 `"unpriced": true`，且请求仍然成功。
 
 ## 测试与质量门槛
 
@@ -266,7 +394,7 @@ go vet ./...
 ./scripts/coverage.sh
 ```
 
-`go test ./...` 使用脚本化 fake ChatModel，不访问网络，也不需要 Key。`scripts/coverage.sh` 用 `-coverpkg=./internal/...` 合并集成测试覆盖率，并要求核心包（agent、conversation、store、tool、httpx）各自不低于 80%。
+`go test ./...` 使用脚本化 fake ChatModel，不访问网络，也不需要 Key。`scripts/coverage.sh` 用 `-coverpkg=./internal/...` 合并集成测试覆盖率，并要求核心包（agent、conversation、egress、store、telemetry、tool、httpx）各自不低于 80%。
 
 真实 DeepSeek E2E 只通过 `scripts/e2e.sh` 或上面的手工清单执行，不属于 `go test`。
 
@@ -284,11 +412,12 @@ go vet ./...
 - 幂等记录保存在 SQLite 的 `idempotency_records`，P1 没有 TTL 或清理任务，key 会持续增长。
 - 幂等记录在 assistant 消息（或审批中断）落库后才写入；服务在这两步之间崩溃时，客户端重试仍可能重复执行该回合。
 - 无模型自动重试/故障转移。
+- 可观测性自身的限制（成本只覆盖模型 token、崩溃丢未 flush 记录、指标单进程内存态、`/metrics` 无鉴权、恢复后的回合拆成两条 trace）见「可观测性与成本」末尾。
 - 真实 E2E 依赖账号可用的模型；模型名或账号不可用时需调整 `.env`。
 
 ## P1 不包含
 
-React 前端与 Markdown/Mermaid 渲染、审批弹窗；RAG（Milvus、embedding、BM25/RRF）；MCP 客户端；Skills；数据库报表子 Agent；配额与成本记录；OTel/Trace；JWT 与多用户鉴权；etcd 热更新；容器化与 CI/CD；Windows 支持；模型自动重试与故障转移。
+React 前端与 Markdown/Mermaid 渲染、审批弹窗；RAG（Milvus、embedding、BM25/RRF）；MCP 客户端；Skills；数据库报表子 Agent；**配额（预算上限拦截）**；JWT 与多用户鉴权；etcd 热更新；容器化与 CI/CD；Windows 支持；模型自动重试与故障转移；可观测性告警、Grafana 面板与采样配置。
 
 ## 目录
 

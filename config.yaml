@@ -55,6 +55,31 @@ tools:
   # 空列表表示允许任意公网域名；生产环境建议配置白名单。
   http_allowed_hosts: []
 
+telemetry:
+  # 出现在 span 的 service.name 属性里，便于在 OTLP 后端区分实例。
+  service_name: "eino-agent"
+  # 模型调用记录与 span 的保留天数：启动时清理一次，之后每 24 小时一次。
+  # 0 表示永久保留（不做清理）。
+  retention_days: 30
+  # 留空表示只把 trace 落到本地 SQLite；填 http(s) 地址则同时导出到 OTLP/HTTP。
+  # 例：http://127.0.0.1:4318/v1/traces
+  otlp_trace_endpoint: ""
+
+pricing:
+  # 价格单位是「元 / 百万 token」；计算时数值直接当作「微元 / token」使用。
+  currency: "CNY"
+  # 价格表版本快照，写进每条 model_calls 记录。改价必须同时改这个版本号，
+  # 否则历史记录无法区分是按哪版价格算的。留空表示不配置价格表。
+  version: ""
+  # 只有列在这里的模型才会计价；未列出的模型记为 unpriced（cost_micros 为 NULL），
+  # 不阻断请求。默认留空，即全部记为 unpriced。取消注释后请按官方价格页填数。
+  models: []
+  # models:
+  #   - name: "deepseek-flash"
+  #     input_cache_hit: 0.5    # 元/百万 token：命中前缀缓存
+  #     input_cache_miss: 2.0   # 元/百万 token：未命中缓存
+  #     output: 8.0             # 元/百万 token：输出
+
 logging:
   level: "info"
   format: "json"

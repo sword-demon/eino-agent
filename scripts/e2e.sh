@@ -7,7 +7,10 @@
 #
 # It starts an isolated server (temporary SQLite DB and workspace), runs the
 # three acceptance scenarios from the ticket, and asserts the observable
-# results. The server log is printed on failure.
+# results — including usage, cost, traces and Prometheus metrics. The server
+# reads a temporary config derived from ./config.yaml that carries an e2e price
+# table, so cost assertions do not depend on the developer's local pricing.
+# The server log is printed on failure.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -31,6 +34,42 @@ export SERVER_ADDR="127.0.0.1:$PORT"
 export SQLITE_PATH="$TMP/agent.db"
 export WORKSPACE_ROOT="$TMP/workspace"
 export LOG_LEVEL=${LOG_LEVEL:-warn}
+
+# 可观测性断言要求价格表非空（未定价的调用不会产生 cost_micros_total 序列）。
+# 把仓库的 config.yaml 复制到临时目录，换掉其中的 telemetry / pricing 两块，
+# 其余配置原样保留，并让服务从这个临时文件读配置。
+E2E_MODEL=${DEEPSEEK_MODEL:-}
+if [[ -z "$E2E_MODEL" && -f .env ]]; then
+  E2E_MODEL=$(sed -n 's/^[[:space:]]*DEEPSEEK_MODEL[[:space:]]*=[[:space:]]*//p' .env | tail -1 | tr -d '"'"'"' ')
+fi
+if [[ -z "$E2E_MODEL" && -f config.yaml ]]; then
+  E2E_MODEL=$(awk '/^deepseek:/ { d = 1; next } /^[A-Za-z_]/ { d = 0 } d && $1 == "model:" { gsub(/"/, "", $2); print $2; exit }' config.yaml)
+fi
+E2E_MODEL=${E2E_MODEL:-deepseek-flash}
+export CONFIG_PATH="$TMP/config.yaml"
+{
+  if [[ -f config.yaml ]]; then
+    awk '
+      /^[A-Za-z_][A-Za-z0-9_]*:/ { skip = ($1 == "telemetry:" || $1 == "pricing:") }
+      !skip
+    ' config.yaml
+  fi
+  cat <<YAML
+telemetry:
+  service_name: "eino-agent"
+  retention_days: 30
+  # e2e 只落本地 SQLite，不往外部 OTLP 后端发数据。
+  otlp_trace_endpoint: ""
+pricing:
+  currency: "CNY"
+  version: "e2e"
+  models:
+    - name: "$E2E_MODEL"
+      input_cache_hit: 0.5
+      input_cache_miss: 2.0
+      output: 8.0
+YAML
+} >"$CONFIG_PATH"
 
 mkdir -p "$WORKSPACE_ROOT/demo-app/auth"
 
@@ -264,6 +303,11 @@ if missing:
     sys.exit("done cost missing %s: %r" % (missing, cost))
 if not cost["currency"]:
     sys.exit("done cost has no currency: %r" % cost)
+# e2e 的临时配置里一定带价格表，所以这一回合必须计价成功。
+if cost["unpriced"]:
+    sys.exit("done cost is unpriced despite a configured price table: %r" % cost)
+if cost["amount_micros"] <= 0:
+    sys.exit("done cost amount_micros is not positive: %r" % cost)
 
 trace = json.load(open(sys.argv[2], encoding="utf-8"))
 if trace.get("code") != 0:
@@ -296,7 +340,40 @@ if not spans[0].get("span_id") or not spans[0].get("name"):
     sys.exit("root span is incomplete: %r" % spans[0])
 PY
 curl -fsS "http://127.0.0.1:$PORT/metrics" >"$TMP/metrics.txt" || fail "可观测性: /metrics 请求失败"
-grep -q '^agent_turns_total' "$TMP/metrics.txt" || fail "可观测性: /metrics 未暴露 agent_turns_total"
+python3 - "$TMP/metrics.txt" "$E2E_MODEL" <<'PY' || fail "可观测性: /metrics 指标断言失败"
+import sys
+
+path, model = sys.argv[1], sys.argv[2]
+samples = {}
+for line in open(path, encoding="utf-8"):
+    line = line.strip()
+    if not line or line.startswith("#"):
+        continue
+    name, _, value = line.rpartition(" ")
+    try:
+        samples[name] = float(value)
+    except ValueError:
+        continue
+
+
+def total(prefix):
+    return sum(v for k, v in samples.items() if k == prefix or k.startswith(prefix + "{"))
+
+
+turns = total("agent_turns_total")
+if turns < 1:
+    sys.exit("agent_turns_total missing or zero: %r" % turns)
+if not any(k.startswith('agent_turns_total{') and 'status="ok"' in k for k in samples):
+    sys.exit("agent_turns_total has no status=ok series")
+cost = total("cost_micros_total")
+if cost <= 0:
+    sys.exit("cost_micros_total missing or zero: %r" % cost)
+series = [k for k in samples if k.startswith("cost_micros_total{")]
+if not any('model="%s"' % model in k for k in series):
+    sys.exit("cost_micros_total has no series for model %r: %r" % (model, series))
+if not any(k.startswith("model_tokens_total{") for k in samples):
+    sys.exit("model_tokens_total missing")
+PY
 
 echo
 echo "PASS: 三个验收场景与可观测性断言通过"
