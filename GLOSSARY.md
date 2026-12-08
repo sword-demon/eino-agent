@@ -93,7 +93,7 @@ _Avoid_: Call chain, request log
 _Avoid_: Step, stage
 
 **Trace ID（追踪标识）**:
-一次**追踪**的唯一标识，与发起该请求的请求 ID 同值。
+一次**追踪**的唯一标识，由发起该请求的请求 ID 决定：32 位十六进制的请求 ID（典型是 UUID 去横线）原样同值，其他形式取请求 ID 的 SHA-256 前 16 字节派生。
 _Avoid_: Request ID（当指追踪标识时）, Correlation ID
 
 **Model Call Record（模型调用记录）**:

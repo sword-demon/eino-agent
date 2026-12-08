@@ -163,13 +163,8 @@ fail() {
 }
 
 post_stream() { # path body output [headers-output]
-  if [[ -n "${4:-}" ]]; then
-    curl -sS -N -H 'Content-Type: application/json' -X POST \
-      -D "$4" "http://127.0.0.1:$PORT$1" -d "$2" >"$3"
-  else
-    curl -sS -N -H 'Content-Type: application/json' -X POST \
-      "http://127.0.0.1:$PORT$1" -d "$2" >"$3"
-  fi
+  curl -sS -N -H 'Content-Type: application/json' -X POST \
+    -D "${4:-/dev/null}" "http://127.0.0.1:$PORT$1" -d "$2" >"$3"
 }
 
 request_id_from() { # headers-file

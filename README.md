@@ -197,11 +197,11 @@ curl -sS -X DELETE 'http://127.0.0.1:8088/api/sessions/<id>'
 
 ## 可观测性与成本
 
-三个对话接口（`/api/chat`、`/api/chat/stream`、`/api/chat/resume`）会各落一条 trace，每个模型调用都会落一条 `model_calls` 记录，全部写进本地 SQLite；指标通过 `/metrics` 以 Prometheus 文本格式暴露。两者都不依赖外部服务，未配置 OTLP 时也能用。
+三个对话接口（`/api/chat`、`/api/chat/stream`、`/api/chat/resume`）会各落一条 trace（幂等重放除外——命中已存储结果时直接回放，不产生 trace），每个模型调用都会落一条 `model_calls` 记录，全部写进本地 SQLite；指标通过 `/metrics` 以 Prometheus 文本格式暴露。两者都不依赖外部服务，未配置 OTLP 时也能用。
 
 ### Trace ID 与 Turn ID
 
-- **Trace ID = 请求 ID**。响应信封里的 `trace_id` 和 `X-Request-ID` 响应头都是**原始请求 ID**（没带就由服务端生成 UUID）；32 位十六进制（UUID 去横线）原样当作 W3C trace ID，其他形式用 SHA-256 派生后再落库。所以只有 UUID 形式的请求 ID 才满足「信封里的值 == `spans.trace_id`」；派生过的请求 ID 两者不同，但 `GET /api/traces/:trace_id` 两种形式都接受，查询时按同一条规则归一。客户端可以自带 `X-Request-ID` 把链路串起来。
+- **Trace ID = 请求 ID**。响应信封里的 `trace_id` 和 `X-Request-ID` 响应头都是**原始请求 ID**（没带就由服务端生成 UUID）；32 位十六进制（UUID 去横线）原样当作 W3C trace ID，其他形式用 SHA-256 派生后再落库。所以只有 32 位十六进制的请求 ID 才满足「信封里的值 == `spans.trace_id`」（不要求是合法 UUID；只有全零会被判为非法、转而走派生）；派生过的请求 ID 两者不同，但 `GET /api/traces/:trace_id` 两种形式都接受，查询时按同一条规则归一。客户端可以自带 `X-Request-ID` 把链路串起来。
 - **Turn ID = 检查点 ID**。一个回合（一次用户输入到最终回答）一个 turn ID。审批中断后恢复运行时，检查点不变，所以 **turn ID 相同但会产生两条 trace**（中断前一段、恢复后一段）。`/api/traces` 会按请求各列一条，按 `turn_id` 可以合并；`/api/sessions/:id/usage` 的 `turns` 已按 turn 聚合成一行。
 - 只有三个对话接口（`/api/chat`、`/api/chat/stream`、`/api/chat/resume`）会产生 HTTP 根 span、turn span 与模型/tool span；其他接口只计入 HTTP 指标，不落 span——`/metrics` 与 `/healthz` 例外，这两个既不计指标也不落 span（否则抓取和探活会淹没真实流量）。请求在建立 turn 之前就失败（参数校验、会话不存在等）时，已经开出的根 span 会被丢弃，所以这种请求在 `/api/traces` 里查不到。
 
@@ -291,13 +291,13 @@ curl -sS 'http://127.0.0.1:8088/api/traces?session_id=<session_id>&limit=10'
 curl -sS 'http://127.0.0.1:8088/api/traces/<trace_id>'
 ```
 
-`group_by` 只接受 `model`、`agent`、`session`；`from`/`to` 必须是 RFC3339，格式错或 `from` 晚于 `to` 返回业务码 400。`/api/traces` 的 `session_id` 必填，查不到的 trace 返回业务码 400 `trace not found`。
+`group_by` 只接受 `model`、`agent`、`session`；`from`/`to` 必须是 RFC3339，格式错或 `from` 晚于 `to` 返回业务码 400。`/api/cost/summary` 的总计与每一行都带 `model_calls` 与 `unpriced_calls`——后者说明该组里有多少次调用没配到价格、因此不计入 `cost_micros`。`/api/traces` 的 `session_id` 必填，查不到的 trace 返回业务码 400 `trace not found`。
 
 ### 留存与 OTLP
 
 `telemetry.retention_days` 控制 `model_calls` 与 `spans` 的保留天数：服务启动时清理一次，之后每 24 小时一次；`0` 表示永久保留、不做清理。清理失败只记日志，不影响服务。
 
-`telemetry.otlp_trace_endpoint` 留空时 trace 只落 SQLite；填 http(s) 地址（如 `http://127.0.0.1:4318/v1/traces`）会同时导出到 OTLP/HTTP 后端。导出失败只记一条警告——span 已经落在本地，采集器挂掉不影响请求。
+`telemetry.otlp_trace_endpoint` 留空时 trace 只落 SQLite；填 http(s) 地址（如 `http://127.0.0.1:4318/v1/traces`）会同时导出到 OTLP/HTTP 后端。导出失败按批次各记一条 `otlp trace export failed` 警告（批次由 OTel batch processor 决定，不是整个进程只记一条）——span 已经落在本地，采集器挂掉不影响请求。
 
 ### 已知限制（可观测性）
 
@@ -430,6 +430,7 @@ internal/conversation/ 会话编排、事件映射、历史与画像
 internal/httpx/       Gin 路由、SSE、会话接口、中间件
 internal/egress/      HTTP 出站域名白名单
 internal/store/       SQLite 持久化（会话、消息、审批、检查点）
+internal/telemetry/   OTel 追踪、Prometheus 指标、成本计价、HTTP 中间件
 internal/tool/        工作区、终端、HTTP 工具与安全限制
 scripts/              e2e.sh（真实 Key）、coverage.sh（覆盖率门槛）
 config.yaml           结构化默认配置
