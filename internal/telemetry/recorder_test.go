@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -387,5 +388,65 @@ func TestAgentSpanIsCancelledWhenRunContextEnds(t *testing.T) {
 	}
 	if statuses["turn"] != "cancelled" {
 		t.Fatalf("turn status = %q, want cancelled", statuses["turn"])
+	}
+}
+
+// failingStore rejects every write, simulating an unwritable telemetry sink.
+type failingStore struct{ err error }
+
+func (s *failingStore) SaveTelemetry(context.Context, []store.ModelCall, []store.Span) error {
+	return s.err
+}
+
+func TestFlushTurnReportsSaveFailureButKeepsSummary(t *testing.T) {
+	captured := &failingStore{err: errors.New("disk full")}
+	recorder, err := New(context.Background(), Config{ServiceName: "test-agent", ModelName: "test-model"}, captured, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = recorder.Close(context.Background()) })
+
+	ctx, _ := recorder.StartTurn(WithTraceID(context.Background(), requestID), TurnAttrs{SessionID: "s", TurnID: "t"})
+	h := handler(ctx, t)
+	modelCtx := h.OnStart(ctx, modelInfo, []*schema.Message{schema.UserMessage("hi")})
+	h.OnEnd(modelCtx, modelInfo, messageWithUsage("ok"))
+
+	summary, err := recorder.FlushTurn(ctx, "", nil)
+	if err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("FlushTurn error = %v, want the save failure", err)
+	}
+	if summary.ModelCalls != 1 || summary.Usage.Total != 1100 {
+		t.Fatalf("summary = %+v, want the usage even when the write failed", summary)
+	}
+}
+
+func TestUnreachableOTLPEndpointStillRecordsLocally(t *testing.T) {
+	captured := &captureStore{}
+	recorder, err := New(context.Background(), Config{
+		ServiceName:       "test-agent",
+		ModelName:         "test-model",
+		OTLPTraceEndpoint: "http://127.0.0.1:1/v1/traces",
+	}, captured, nil)
+	if err != nil {
+		t.Fatalf("New with an unreachable collector: %v", err)
+	}
+	// The batch exporter waits on the dead collector at shutdown; bound it so the
+	// test does not pay the full exporter timeout.
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		_ = recorder.Close(ctx)
+	})
+
+	ctx, _ := recorder.StartTurn(WithTraceID(context.Background(), requestID), TurnAttrs{SessionID: "s", TurnID: "t"})
+	h := handler(ctx, t)
+	modelCtx := h.OnStart(ctx, modelInfo, []*schema.Message{schema.UserMessage("hi")})
+	h.OnEnd(modelCtx, modelInfo, messageWithUsage("ok"))
+
+	if _, err := recorder.FlushTurn(ctx, "", nil); err != nil {
+		t.Fatalf("FlushTurn with an unreachable collector: %v", err)
+	}
+	if len(captured.calls) != 1 || len(captured.spans) == 0 {
+		t.Fatalf("local persistence = %d calls, %d spans", len(captured.calls), len(captured.spans))
 	}
 }

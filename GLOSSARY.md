@@ -111,3 +111,7 @@ _Avoid_: Price, expense
 **Unpriced（未定价）**:
 **价格表**中没有对应模型时，用量被记录、**成本**未知的状态。
 _Avoid_: Free, unknown
+
+**Retention（留存清理）**:
+按 `retention_days` 删除过期**模型调用记录**与 **Span** 的后台任务；`0` 表示永久保留。
+_Avoid_: Cleanup, purge job

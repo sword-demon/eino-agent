@@ -113,7 +113,11 @@ func New(ctx context.Context, cfg Config, st Store, logger *slog.Logger) (*Recor
 		if err != nil {
 			logger.Warn("otlp trace exporter unavailable; spans stay local", "error", err, "endpoint", endpoint)
 		} else {
-			options = append(options, sdktrace.WithBatcher(exporter))
+			options = append(options, sdktrace.WithBatcher(loggingExporter{
+				inner:    exporter,
+				logger:   logger,
+				endpoint: endpoint,
+			}))
 		}
 	}
 

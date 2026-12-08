@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/cloudwego/eino-ext/components/model/openai"
 	einoTool "github.com/cloudwego/eino/components/tool"
@@ -219,6 +220,24 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// Retention prunes once at startup and every 24h. Shutdown cancels the
+	// ticker and waits at most a second for an in-flight delete, so a slow prune
+	// can never hold the process open or outlive the store.
+	retentionCtx, stopRetention := context.WithCancel(ctx)
+	retentionDone := make(chan struct{})
+	go func() {
+		defer close(retentionDone)
+		telemetry.NewRetention(st, cfg.Telemetry.RetentionDays, logger).Run(retentionCtx)
+	}()
+	defer func() {
+		stopRetention()
+		select {
+		case <-retentionDone:
+		case <-time.After(time.Second):
+			logger.Warn("retention cleaner did not stop in time")
+		}
+	}()
 
 	select {
 	case err := <-serverErr:

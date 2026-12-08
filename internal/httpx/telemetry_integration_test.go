@@ -1,12 +1,17 @@
 package httpx_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -39,6 +44,45 @@ type telemetryRouterSpec struct {
 	approval  bool
 	// noPrices leaves the price table empty so every call is unpriced.
 	noPrices bool
+	// failingFlush makes the recorder's writes fail while the query endpoints
+	// still see the real store.
+	failingFlush bool
+	// logSink, when set, collects the server-side log so a test can prove a
+	// swallowed failure was still reported there.
+	logSink io.Writer
+}
+
+// brokenTelemetryStore rejects every write, simulating an unwritable sink.
+type brokenTelemetryStore struct{ err error }
+
+func (s brokenTelemetryStore) SaveTelemetry(context.Context, []store.ModelCall, []store.Span) error {
+	return s.err
+}
+
+// logBuffer collects server logs so a test can assert that a failure swallowed
+// on the wire was still reported to the operator.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func specLogger(spec telemetryRouterSpec) *slog.Logger {
+	if spec.logSink == nil {
+		return testLogger()
+	}
+	return slog.New(slog.NewTextHandler(spec.logSink, nil))
 }
 
 func newTelemetryRouter(t *testing.T, chatModel model.BaseModel[*schema.Message], spec telemetryRouterSpec) (http.Handler, *store.Store) {
@@ -62,7 +106,7 @@ func newTelemetryRouter(t *testing.T, chatModel model.BaseModel[*schema.Message]
 	if err != nil {
 		t.Fatalf("build agent: %v", err)
 	}
-	service, err := conversation.New(st, assistant, testLogger())
+	service, err := conversation.New(st, assistant, specLogger(spec))
 	if err != nil {
 		t.Fatalf("build conversation service: %v", err)
 	}
@@ -77,11 +121,15 @@ func newTelemetryRouter(t *testing.T, chatModel model.BaseModel[*schema.Message]
 	if err != nil {
 		t.Fatalf("build price table: %v", err)
 	}
+	var recorderStore telemetry.Store = st
+	if spec.failingFlush {
+		recorderStore = brokenTelemetryStore{err: errors.New("telemetry sink is down")}
+	}
 	recorder, err := telemetry.New(context.Background(), telemetry.Config{
 		ServiceName: "test-agent",
 		ModelName:   "test-model",
 		Prices:      prices,
-	}, st, testLogger())
+	}, recorderStore, specLogger(spec))
 	if err != nil {
 		t.Fatalf("build telemetry: %v", err)
 	}
@@ -91,7 +139,7 @@ func newTelemetryRouter(t *testing.T, chatModel model.BaseModel[*schema.Message]
 		Chat:          service,
 		Sessions:      service,
 		WorkspaceRoot: spec.root,
-		Logger:        testLogger(),
+		Logger:        specLogger(spec),
 		MaxBodyBytes:  1 << 20,
 		Recorder:      recorder,
 		Telemetry:     st,
@@ -499,5 +547,54 @@ func TestTelemetryFlushesCancelledStream(t *testing.T) {
 	}
 	if calls[0].CostMicros == nil {
 		t.Fatal("cancelled model call should still be priced")
+	}
+}
+
+func TestTelemetryFlushFailureDoesNotChangeChatResult(t *testing.T) {
+	fake := &fakeModel{reply: "plain reply", usage: schemaUsage()}
+	var logs logBuffer
+	handler, st := newTelemetryRouter(t, fake, telemetryRouterSpec{failingFlush: true, logSink: &logs})
+
+	envelope := decodeEnvelope(t, postChatAs(t, handler, `{"content":"hello"}`, "12345678-1234-1234-1234-123456789abc", ""))
+	if envelope.Code != 0 {
+		t.Fatalf("chat code = %d: %s", envelope.Code, envelope.Message)
+	}
+	if envelope.Data.Content != "plain reply" || envelope.Data.MessageID == "" {
+		t.Fatalf("chat data = %+v", envelope.Data)
+	}
+	if envelope.Data.Usage.TotalTokens != 1100 || envelope.Data.Cost.AmountMicros != 160 {
+		t.Fatalf("usage/cost = %+v / %+v", envelope.Data.Usage, envelope.Data.Cost)
+	}
+	if calls, err := st.ListModelCallsBySession(context.Background(), envelope.Data.SessionID); err != nil || len(calls) != 0 {
+		t.Fatalf("failed flush still wrote calls: %+v, err = %v", calls, err)
+	}
+	if got := logs.String(); !strings.Contains(got, "telemetry sink is down") {
+		t.Fatalf("flush failure was not logged: %s", got)
+	}
+}
+
+func TestTelemetryFlushFailureDoesNotChangeStream(t *testing.T) {
+	fake := &fakeModel{reply: "streamed reply", usage: schemaUsage()}
+	var logs logBuffer
+	handler, _ := newTelemetryRouter(t, fake, telemetryRouterSpec{failingFlush: true, logSink: &logs})
+
+	events := parseSSE(t, postStreamAs(t, handler, `{"content":"hello"}`, "abcdef01-2345-6789-abcd-ef0123456789").Body.String())
+	done := doneEvent(t, events)
+	if done.MessageID == "" {
+		t.Fatalf("done event = %+v", done)
+	}
+	if done.Usage == nil || done.Usage.TotalTokens != 1100 {
+		t.Fatalf("done usage = %+v", done.Usage)
+	}
+	if done.Cost == nil || done.Cost.AmountMicros != 160 {
+		t.Fatalf("done cost = %+v", done.Cost)
+	}
+	for _, event := range events {
+		if event.Type == "error" {
+			t.Fatalf("stream reported an error event: %+v", event)
+		}
+	}
+	if got := logs.String(); !strings.Contains(got, "telemetry sink is down") {
+		t.Fatalf("flush failure was not logged: %s", got)
 	}
 }
