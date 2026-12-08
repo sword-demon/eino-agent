@@ -1,6 +1,6 @@
 # 追踪以请求为单位、落在本地 SQLite
 
-一个 HTTP 请求就是一次 **Trace**，请求 ID 直接复用为 W3C Trace ID（UUID 去掉横线正好 32 个 hex 字符）；「回合」是跨请求的业务单位，中断与恢复共用同一个 `turn_id`（即检查点 ID），因此一个回合可能对应两条 trace。追踪用 OTel SDK 产生 span，默认经自定义 SpanProcessor 落 SQLite，OTLP 导出到 Jaeger 是可选配置、默认关闭。
+一个 HTTP 请求就是一次 **Trace**，请求 ID 直接复用为 W3C Trace ID（UUID 去掉横线正好 32 个 hex 字符；非 UUID 的客户端请求 ID 用其 SHA-256 前 16 字节派生，保证任意请求 ID 都能查回同一条 trace）；「回合」是跨请求的业务单位，中断与恢复共用同一个 `turn_id`（即检查点 ID），因此一个回合可能对应两条 trace。追踪用 OTel SDK 产生 span，默认经自定义 SpanProcessor 落 SQLite，OTLP 导出到 Jaeger 是可选配置、默认关闭。
 
 ## Considered Options
 

@@ -23,9 +23,18 @@ import (
 type callStateKey struct{}
 type agentNameKey struct{}
 
+// kind identifies which Eino component a callback belongs to.
+type kind string
+
+const (
+	kindModel kind = "model"
+	kindTool  kind = "tool"
+	kindAgent kind = "agent"
+)
+
 // callState carries one callback's span between its start and end timing.
 type callState struct {
-	kind    string
+	kind    kind
 	span    trace.Span
 	started time.Time
 	agent   string
@@ -73,7 +82,7 @@ func (t *Turn) onStart(ctx context.Context, info *callbacks.RunInfo, input callb
 			attribute.String(attrModel, name),
 		))
 		return context.WithValue(ctx, callStateKey{}, &callState{
-			kind: "model", span: span, started: t.recorder.now(), agent: agent, model: name,
+			kind: kindModel, span: span, started: t.recorder.now(), agent: agent, model: name,
 		})
 
 	case components.ComponentOfTool:
@@ -89,7 +98,7 @@ func (t *Turn) onStart(ctx context.Context, info *callbacks.RunInfo, input callb
 			attribute.String(attrTool, name),
 		))
 		return context.WithValue(ctx, callStateKey{}, &callState{
-			kind: "tool", span: span, started: t.recorder.now(), agent: agent, tool: name,
+			kind: kindTool, span: span, started: t.recorder.now(), agent: agent, tool: name,
 		})
 
 	case adk.ComponentOfAgent:
@@ -105,7 +114,7 @@ func (t *Turn) onStart(ctx context.Context, info *callbacks.RunInfo, input callb
 			attribute.String(attrAgent, name),
 		))
 		return context.WithValue(ctx, callStateKey{}, &callState{
-			kind: "agent", span: span, started: t.recorder.now(), agent: name,
+			kind: kindAgent, span: span, started: t.recorder.now(), agent: name,
 		})
 	}
 	return ctx
@@ -117,14 +126,13 @@ func (t *Turn) onEnd(ctx context.Context, info *callbacks.RunInfo, output callba
 		return ctx
 	}
 	switch state.kind {
-	case "model":
+	case kindModel:
 		usage, _ := usageFromOutput(output)
 		t.finishModelCall(state, usage, nil)
-	case "tool":
+	case kindTool:
 		t.finishSpan(state, nil)
-	case "agent":
-		drainAgentEvents(output)
-		t.finishSpan(state, nil)
+	case kindAgent:
+		t.endAgentSpan(ctx, state, output)
 	}
 	return ctx
 }
@@ -134,7 +142,7 @@ func (t *Turn) onError(ctx context.Context, info *callbacks.RunInfo, err error) 
 	if t == nil || state == nil || !state.matches(info) {
 		return ctx
 	}
-	if state.kind == "model" {
+	if state.kind == kindModel {
 		t.finishModelCall(state, Usage{}, err)
 		return ctx
 	}
@@ -151,41 +159,50 @@ func (t *Turn) onStartWithStreamInput(ctx context.Context, _ *callbacks.RunInfo,
 	return ctx
 }
 
-// onEndWithStreamOutput closes a streaming model call, taking usage from the
-// final chunk (the OpenAI-compatible models send it as an empty last message).
+// onEndWithStreamOutput records a streaming model call. The private stream copy
+// must not be read inline: callback handlers run synchronously before the model
+// stream is handed to the agent, so draining here would delay every delta until
+// generation finishes. The turn waits for these readers before it flushes.
 func (t *Turn) onEndWithStreamOutput(ctx context.Context, info *callbacks.RunInfo, output *schema.StreamReader[callbacks.CallbackOutput]) context.Context {
 	state := stateFrom(ctx)
-	if output != nil {
-		defer output.Close()
-	}
-	if t == nil || state == nil || output == nil || !state.matches(info) {
+	if output == nil {
 		return ctx
 	}
-	if state.kind != "model" {
-		for {
-			if _, err := output.Recv(); err != nil {
-				break
-			}
-		}
-		t.finishSpan(state, nil)
+	if t == nil || state == nil || !state.matches(info) {
+		output.Close()
 		return ctx
 	}
 
-	var usage Usage
-	for {
-		out, err := output.Recv()
-		if errors.Is(err, io.EOF) {
-			break
+	t.streams.Add(1)
+	go func() {
+		defer t.streams.Done()
+		defer output.Close()
+		if state.kind != kindModel {
+			for {
+				if _, err := output.Recv(); err != nil {
+					break
+				}
+			}
+			t.finishSpan(state, nil)
+			return
 		}
-		if err != nil {
-			t.finishModelCall(state, Usage{}, err)
-			return ctx
+
+		var usage Usage
+		for {
+			out, err := output.Recv()
+			if errors.Is(err, io.EOF) {
+				t.finishModelCall(state, usage, nil)
+				return
+			}
+			if err != nil {
+				t.finishModelCall(state, Usage{}, err)
+				return
+			}
+			if parsed, ok := usageFromOutput(out); ok {
+				usage = parsed
+			}
 		}
-		if parsed, ok := usageFromOutput(out); ok {
-			usage = parsed
-		}
-	}
-	t.finishModelCall(state, usage, nil)
+	}()
 	return ctx
 }
 
@@ -228,8 +245,8 @@ func (t *Turn) finishModelCall(state *callState, usage Usage, runErr error) {
 			call.Currency = t.recorder.cfg.Prices.Currency()
 			call.PriceVersion = t.recorder.cfg.Prices.Version()
 			attrs = append(attrs,
-				attribute.Int64("eino.cost_micros", micros),
-				attribute.String("eino.currency", call.Currency),
+				attribute.Int64(attrCostMicros, micros),
+				attribute.String(attrCurrency, call.Currency),
 			)
 		}
 	}
@@ -242,13 +259,16 @@ func (t *Turn) finishSpan(state *callState, runErr error) {
 		return
 	}
 	state.ended = true
-	status := "ok"
-	message := ""
-	if runErr != nil {
-		status = "error"
-		message = truncateError(runErr.Error())
-	}
+	status, message := failure(runErr)
 	t.endSpan(state, status, message, nil)
+}
+
+func (t *Turn) finishSpanCancelled(state *callState) {
+	if state.ended {
+		return
+	}
+	state.ended = true
+	t.endSpan(state, "cancelled", "", nil)
 }
 
 func (t *Turn) endSpan(state *callState, status, message string, attrs []attribute.KeyValue) {
@@ -300,11 +320,11 @@ func componentOf(info *callbacks.RunInfo) components.Component {
 
 func (s *callState) matches(info *callbacks.RunInfo) bool {
 	switch s.kind {
-	case "model":
+	case kindModel:
 		return componentOf(info) == components.ComponentOfChatModel
-	case "tool":
+	case kindTool:
 		return componentOf(info) == components.ComponentOfTool
-	case "agent":
+	case kindAgent:
 		return componentOf(info) == adk.ComponentOfAgent
 	default:
 		return false
@@ -326,20 +346,37 @@ func modelAgentName(ctx context.Context, info *callbacks.RunInfo) string {
 	return ""
 }
 
-// drainAgentEvents consumes the per-handler copy of an agent's event stream.
-// Leaving it unread would keep the copying goroutine and its buffer alive.
-func drainAgentEvents(output callbacks.CallbackOutput) {
+// endAgentSpan closes an agent span when its run really ends. Eino fires the
+// agent's OnEnd as soon as it hands over the event iterator, so the span must
+// follow the iterator to exhaustion; otherwise every agent span would be ~0ms.
+func (t *Turn) endAgentSpan(ctx context.Context, state *callState, output callbacks.CallbackOutput) {
 	out := adk.ConvAgentCallbackOutput(output)
 	if out == nil || out.Events == nil {
+		t.finishSpan(state, nil)
 		return
 	}
+	t.streams.Add(1)
 	go func() {
+		defer t.streams.Done()
 		for {
 			if _, ok := out.Events.Next(); !ok {
-				return
+				break
 			}
 		}
+		if ctx.Err() != nil {
+			t.finishSpanCancelled(state)
+			return
+		}
+		t.finishSpan(state, nil)
 	}()
+}
+
+// failure maps a run error to a span/call status and a truncated message.
+func failure(runErr error) (string, string) {
+	if runErr == nil {
+		return "ok", ""
+	}
+	return "error", truncateError(runErr.Error())
 }
 
 func durationMillis(start, end time.Time) int64 {

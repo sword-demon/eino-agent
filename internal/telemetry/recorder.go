@@ -23,6 +23,9 @@ import (
 const (
 	defaultServiceName = "eino-agent"
 	flushTimeout       = 5 * time.Second
+	// streamDrainTimeout bounds how long a flush waits for a model stream copy
+	// to finish; a stuck provider must not hold the turn open.
+	streamDrainTimeout = 2 * time.Second
 )
 
 // Store is the persistence capability the recorder needs. It is satisfied by
@@ -155,7 +158,7 @@ func (r *Recorder) StartTurn(ctx context.Context, attrs TurnAttrs) (context.Cont
 	spanCtx, span := r.tracer.Start(spanCtx, "turn", trace.WithAttributes(
 		attribute.String(attrSessionID, attrs.SessionID),
 		attribute.String(attrTurnID, attrs.TurnID),
-		attribute.String("eino.project_path", attrs.ProjectPath),
+		attribute.String(attrProjectPath, attrs.ProjectPath),
 	))
 	turn := &Turn{
 		recorder:  r,
@@ -178,6 +181,10 @@ func (r *Recorder) FlushTurn(ctx context.Context, messageID string, runErr error
 	if turn == nil {
 		return Summary{}, nil
 	}
+
+	// Streaming callbacks record from their own goroutine; finish them first so
+	// their spans and model calls are part of this flush.
+	turn.waitForStreams(streamDrainTimeout)
 
 	status := "ok"
 	if runErr != nil {
@@ -241,8 +248,24 @@ type Turn struct {
 	sessionID string
 	span      trace.Span
 
+	streams sync.WaitGroup
+
 	mu    sync.Mutex
 	calls []store.ModelCall
+}
+
+// waitForStreams blocks until the streaming callback readers finish or the
+// timeout expires; a timed-out reader is abandoned rather than deadlocking.
+func (t *Turn) waitForStreams(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		t.streams.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
 }
 
 func (t *Turn) recordCall(call store.ModelCall) {

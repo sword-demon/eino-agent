@@ -460,6 +460,9 @@ func TestTelemetryFlushesCancelledStream(t *testing.T) {
 	if turn.Status != "cancelled" {
 		t.Fatalf("turn status = %q, want cancelled", turn.Status)
 	}
+	if agent, ok := byName["agent.compose"]; !ok || agent.Status != "cancelled" {
+		t.Fatalf("agent span status = %+v, want cancelled", agent)
+	}
 	if turn.SessionID == "" {
 		t.Fatal("turn span missing session id")
 	}

@@ -181,7 +181,7 @@ type StreamSink func(StreamEvent) error
 // Chat runs one non-streaming turn and returns the reply together with the
 // replayable event timeline. It uses the streaming runner so the turn records
 // tool events and can stop for approval like a streamed turn does.
-func (s *Service) Chat(ctx context.Context, input ChatInput) (result *ChatOutput, retErr error) {
+func (s *Service) Chat(ctx context.Context, input ChatInput) (_ *ChatOutput, retErr error) {
 	release, replay, err := s.beginTurn(ctx, input)
 	if err != nil {
 		return nil, err
@@ -201,13 +201,9 @@ func (s *Service) Chat(ctx context.Context, input ChatInput) (result *ChatOutput
 		SessionID:    session.ID,
 		CheckpointID: turnID,
 	})
-	runCtx, _ = telemetry.RecorderFrom(ctx).StartTurn(runCtx, telemetry.TurnAttrs{
-		SessionID:   session.ID,
-		TurnID:      turnID,
-		ProjectPath: session.ProjectPath,
-	})
+	runCtx, flush := s.startTurn(ctx, runCtx, session, turnID)
 	messageID := ""
-	defer func() { s.flushTurn(runCtx, messageID, retErr) }()
+	defer func() { flush(messageID, retErr) }()
 
 	collector := &streamCollector{}
 	collector.record(StreamEvent{Type: EventProgress, SessionID: session.ID, Stage: "prepare", Content: "已加载会话上下文"})
@@ -479,13 +475,9 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 	if err := s.progress(emit, collector, session.ID, "run", "正在生成回复"); err != nil {
 		return err
 	}
-	runCtx, _ = telemetry.RecorderFrom(ctx).StartTurn(runCtx, telemetry.TurnAttrs{
-		SessionID:   session.ID,
-		TurnID:      turnID,
-		ProjectPath: session.ProjectPath,
-	})
+	runCtx, flush := s.startTurn(ctx, runCtx, session, turnID)
 	messageID := ""
-	defer func() { s.flushTurn(runCtx, messageID, retErr) }()
+	defer func() { flush(messageID, retErr) }()
 	err = s.chatter.StreamWithHistory(runCtx, history, input.Content, collector.emit(func(event StreamEvent) error {
 		if event.SessionID == "" {
 			event.SessionID = session.ID
@@ -800,13 +792,9 @@ func (s *Service) Resume(ctx context.Context, input ResumeInput, emit StreamSink
 		SessionID:    session.ID,
 		CheckpointID: approval.CheckpointID,
 	})
-	runCtx, _ = telemetry.RecorderFrom(ctx).StartTurn(runCtx, telemetry.TurnAttrs{
-		SessionID:   session.ID,
-		TurnID:      approval.CheckpointID,
-		ProjectPath: session.ProjectPath,
-	})
+	runCtx, flush := s.startTurn(ctx, runCtx, session, approval.CheckpointID)
 	messageID := ""
-	defer func() { s.flushTurn(runCtx, messageID, retErr) }()
+	defer func() { flush(messageID, retErr) }()
 	err = s.chatter.ResumeStream(runCtx, approval.CheckpointID, approval.InterruptID, worktool.ApprovalDecision{
 		Decision: decision,
 		Comment:  comment,
@@ -1026,8 +1014,6 @@ func (s *Service) streamFailure(emit StreamSink, err error) error {
 	return err
 }
 
-// progress records one stage marker and forwards it to the client so the UI can
-// tell "thinking" apart from "waiting on the model".
 // flushTurn persists the turn's telemetry. Failure is logged only: observability
 // must never change what the user sees.
 func (s *Service) flushTurn(ctx context.Context, messageID string, runErr error) {
@@ -1040,6 +1026,21 @@ func (s *Service) flushTurn(ctx context.Context, messageID string, runErr error)
 	}
 }
 
+// startTurn opens the telemetry turn and returns a finalizer that flushes it.
+// Both are no-ops when the request carries no recorder.
+func (s *Service) startTurn(ctx context.Context, runCtx context.Context, session *store.Session, turnID string) (context.Context, func(string, error)) {
+	runCtx, _ = telemetry.RecorderFrom(ctx).StartTurn(runCtx, telemetry.TurnAttrs{
+		SessionID:   session.ID,
+		TurnID:      turnID,
+		ProjectPath: session.ProjectPath,
+	})
+	return runCtx, func(messageID string, runErr error) {
+		s.flushTurn(runCtx, messageID, runErr)
+	}
+}
+
+// progress records one stage marker and forwards it to the client so the UI can
+// tell "thinking" apart from "waiting on the model".
 func (s *Service) progress(emit StreamSink, collector *streamCollector, sessionID, stage, message string) error {
 	event := collector.record(StreamEvent{
 		Type:      EventProgress,

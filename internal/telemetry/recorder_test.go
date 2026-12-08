@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/callbacks"
@@ -298,5 +299,93 @@ func TestFlushTurnPersistsAfterCancellation(t *testing.T) {
 	}
 	if summary.CostMicros != 160 {
 		t.Fatalf("summary cost = %d, want 160", summary.CostMicros)
+	}
+}
+
+func TestStreamingCallbackDoesNotBlockOnUnfinishedStream(t *testing.T) {
+	recorder, captured := newTestRecorder(t, false)
+	ctx, _ := recorder.StartTurn(context.Background(), TurnAttrs{SessionID: "s", TurnID: "t"})
+	h := handler(ctx, t)
+
+	modelCtx := h.OnStart(ctx, modelInfo, []*schema.Message{schema.UserMessage("hi")})
+	reader, writer := schema.Pipe[callbacks.CallbackOutput](1)
+	if writer.Send(schema.AssistantMessage("partial", nil), nil) {
+		t.Fatal("pipe send aborted")
+	}
+
+	returned := make(chan struct{})
+	go func() {
+		h.OnEndWithStreamOutput(modelCtx, modelInfo, reader)
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("onEndWithStreamOutput blocked until the stream ended")
+	}
+
+	// Finishing the stream lets the async reader complete before the flush.
+	writer.Close()
+	if _, err := recorder.FlushTurn(ctx, "", nil); err != nil {
+		t.Fatalf("FlushTurn: %v", err)
+	}
+	if len(captured.calls) != 1 || captured.calls[0].TotalTokens != 0 {
+		t.Fatalf("streaming call = %+v", captured.calls)
+	}
+}
+
+func TestAgentSpanSpansTheWholeRun(t *testing.T) {
+	recorder, captured := newTestRecorder(t, false)
+	ctx, _ := recorder.StartTurn(context.Background(), TurnAttrs{SessionID: "s", TurnID: "t"})
+	h := handler(ctx, t)
+
+	agentCtx := h.OnStart(ctx, agentInfo, &adk.AgentCallbackInput{})
+	events, generator := adk.NewAsyncIteratorPair[*adk.AgentEvent]()
+	h.OnEnd(agentCtx, agentInfo, &adk.AgentCallbackOutput{Events: events})
+	time.Sleep(30 * time.Millisecond)
+	generator.Send(&adk.AgentEvent{})
+	generator.Close()
+
+	if _, err := recorder.FlushTurn(ctx, "", nil); err != nil {
+		t.Fatalf("FlushTurn: %v", err)
+	}
+	var agentStoreSpan *store.Span
+	for i := range captured.spans {
+		if captured.spans[i].Name == "agent.compose" {
+			agentStoreSpan = &captured.spans[i]
+		}
+	}
+	if agentStoreSpan == nil {
+		t.Fatalf("agent span missing: %+v", captured.spans)
+	}
+	if agentStoreSpan.DurationMS < 20 {
+		t.Fatalf("agent duration = %dms, want the full run", agentStoreSpan.DurationMS)
+	}
+}
+
+func TestAgentSpanIsCancelledWhenRunContextEnds(t *testing.T) {
+	recorder, captured := newTestRecorder(t, false)
+	ctx, _ := recorder.StartTurn(context.Background(), TurnAttrs{SessionID: "s", TurnID: "t"})
+	runCtx, cancel := context.WithCancel(ctx)
+	h := handler(runCtx, t)
+
+	agentCtx := h.OnStart(runCtx, agentInfo, &adk.AgentCallbackInput{})
+	events, generator := adk.NewAsyncIteratorPair[*adk.AgentEvent]()
+	h.OnEnd(agentCtx, agentInfo, &adk.AgentCallbackOutput{Events: events})
+	cancel()
+	generator.Close()
+
+	if _, err := recorder.FlushTurn(runCtx, "", runCtx.Err()); err != nil {
+		t.Fatalf("FlushTurn: %v", err)
+	}
+	statuses := make(map[string]string, len(captured.spans))
+	for _, span := range captured.spans {
+		statuses[span.Name] = span.Status
+	}
+	if statuses["agent.compose"] != "cancelled" {
+		t.Fatalf("agent status = %q, want cancelled (spans: %+v)", statuses["agent.compose"], statuses)
+	}
+	if statuses["turn"] != "cancelled" {
+		t.Fatalf("turn status = %q, want cancelled", statuses["turn"])
 	}
 }

@@ -16,13 +16,16 @@ import (
 // Attribute keys shared by the recorder, the callback handler and the span
 // processor. They are persisted in the span's JSON attributes as-is.
 const (
-	attrTurnID    = "eino.turn_id"
-	attrSessionID = "eino.session_id"
-	attrAgent     = "eino.agent"
-	attrModel     = "eino.model"
-	attrTool      = "eino.tool"
-	attrStatus    = "eino.status"
-	attrError     = "eino.error"
+	attrTurnID      = "eino.turn_id"
+	attrSessionID   = "eino.session_id"
+	attrAgent       = "eino.agent"
+	attrModel       = "eino.model"
+	attrTool        = "eino.tool"
+	attrStatus      = "eino.status"
+	attrError       = "eino.error"
+	attrProjectPath = "eino.project_path"
+	attrCostMicros  = "eino.cost_micros"
+	attrCurrency    = "eino.currency"
 )
 
 // stringAttr reads one string attribute, returning "" when absent.

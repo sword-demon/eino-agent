@@ -93,7 +93,7 @@ HTTP 端点在 `internal/httpx/telemetry.go`。`conversation` 只负责开始/�
 
 ### 4. 身份与 span 树
 
-- **Trace ID** = 请求 ID（`X-Request-ID` 或自动生成的 UUID），去掉横线后 32 个 hex 字符，直接作为 OTel TraceID。信封里的 `trace_id` 字段语义不变。非 UUID 的客户端请求 ID 用 SHA-256 派生 32 位 trace ID，查询接口用同样派生，保证可查。
+- **Trace ID** = 请求 ID（`X-Request-ID` 或自动生成的 UUID），去掉横线后 32 个 hex 字符，直接作为 OTel TraceID。信封里的 `trace_id` 字段语义不变。非 UUID 的客户端请求 ID 用 SHA-256 派生 32 位 trace ID，后续的查询接口（ticket 04）用同样派生，保证可查。
 - **Turn ID** = 本次运行的检查点 ID；恢复时复用审批记录里的检查点 ID，因此中断+恢复共享 `turn_id`。
 - **span 树**：
 
