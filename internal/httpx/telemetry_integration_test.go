@@ -204,8 +204,13 @@ func TestTelemetryRecordsStreamedTurnAsTrace(t *testing.T) {
 		t.Fatalf("ListSpansByTrace: %v", err)
 	}
 	byName := spansByName(spans)
+	root := byName["HTTP POST /api/chat/stream"]
+	if root.ID == "" || root.ParentSpanID != nil || root.Kind != "server" {
+		t.Fatalf("http span = %+v", root)
+	}
 	turn := byName["turn"]
-	if turn.ID == "" || turn.ParentSpanID != nil || turn.TurnID != call.TurnID || turn.SessionID != sessionID {
+	if turn.ID == "" || turn.ParentSpanID == nil || *turn.ParentSpanID != root.ID ||
+		turn.TurnID != call.TurnID || turn.SessionID != sessionID {
 		t.Fatalf("turn span = %+v", turn)
 	}
 	requireChild(t, byName, "agent.compose", "turn")
@@ -235,9 +240,15 @@ func TestTelemetryRecordsNonStreamingTurn(t *testing.T) {
 		t.Fatalf("call cost = %v", calls[0].CostMicros)
 	}
 	spans, err := st.ListSpansByTrace(context.Background(), traceHex(requestID))
-	if err != nil || len(spans) != 3 {
+	if err != nil || len(spans) != 4 {
 		t.Fatalf("spans = %+v, err = %v", spans, err)
 	}
+	byName := spansByName(spans)
+	root, ok := byName["HTTP POST /api/chat"]
+	if !ok || root.ParentSpanID != nil {
+		t.Fatalf("http span = %+v", root)
+	}
+	requireChild(t, byName, "turn", "HTTP POST /api/chat")
 }
 
 func TestTelemetryAttributesSubAgentCalls(t *testing.T) {

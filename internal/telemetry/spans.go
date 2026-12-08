@@ -70,6 +70,15 @@ func (b *spanBuffer) take(traceID string) []store.Span {
 	return spans
 }
 
+// discard drops every buffered span of one trace. Requests that never flush a
+// turn (validation failures, panics) leave an orphan HTTP span behind; without
+// this the buffer would grow for the life of the process.
+func (b *spanBuffer) discard(traceID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.spans, traceID)
+}
+
 func spanToStore(span sdktrace.ReadOnlySpan) store.Span {
 	converted := store.Span{
 		ID:           span.SpanContext().SpanID().String(),

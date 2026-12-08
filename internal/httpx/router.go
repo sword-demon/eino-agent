@@ -80,7 +80,11 @@ func NewRouter(deps Deps) http.Handler {
 	}
 
 	router := gin.New()
-	router.Use(requestIDMiddleware(deps.Recorder), recoveryMiddleware(logger), accessLogMiddleware(logger))
+	router.Use(requestIDMiddleware(deps.Recorder))
+	if deps.Recorder != nil {
+		router.Use(deps.Recorder.Middleware())
+	}
+	router.Use(recoveryMiddleware(logger), accessLogMiddleware(logger))
 	if len(deps.CORS.AllowedOrigins) > 0 {
 		router.Use(corsMiddleware(deps.CORS))
 	}
@@ -117,6 +121,9 @@ func NewRouter(deps Deps) http.Handler {
 	}
 	router.GET("/healthz", h.health)
 	router.GET("/api/version", h.versionHandler)
+	if deps.Recorder != nil {
+		router.GET("/metrics", gin.WrapH(deps.Recorder.MetricsHandler()))
+	}
 	router.POST("/api/chat", h.chatHandler)
 	router.POST("/api/chat/stream", h.chatStreamHandler)
 	router.POST("/api/chat/resume", h.chatResumeHandler)

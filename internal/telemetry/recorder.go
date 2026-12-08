@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/cloudwego/eino/callbacks"
+	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
@@ -46,14 +48,18 @@ type Config struct {
 	OTLPTraceEndpoint string
 }
 
-// Recorder owns tracing, cost and span buffering for one process. A nil
-// recorder is valid and does nothing, so callers never need a nil check.
+// Recorder owns tracing, cost, metrics and span buffering for one process. A
+// nil recorder is valid and does nothing, so callers never need a nil check.
 type Recorder struct {
 	cfg      Config
 	store    Store
 	logger   *slog.Logger
 	provider *sdktrace.TracerProvider
 	tracer   trace.Tracer
+	// meter owns the process-local instruments; registry serves /metrics.
+	meter    *sdkmetric.MeterProvider
+	registry *prometheus.Registry
+	metrics  *metrics
 	spans    *spanBuffer
 	now      func() time.Time
 }
@@ -92,12 +98,15 @@ func New(ctx context.Context, cfg Config, st Store, logger *slog.Logger) (*Recor
 	cfg.ModelName = strings.TrimSpace(cfg.ModelName)
 
 	buffer := newSpanBuffer()
+	res := resource.NewSchemaless(attribute.String("service.name", cfg.ServiceName))
+	meter, registry, instruments, err := newMetricsProvider(res)
+	if err != nil {
+		return nil, err
+	}
 	options := []sdktrace.TracerProviderOption{
 		sdktrace.WithSpanProcessor(buffer),
 		sdktrace.WithSampler(sdktrace.AlwaysSample()),
-		sdktrace.WithResource(resource.NewSchemaless(
-			attribute.String("service.name", cfg.ServiceName),
-		)),
+		sdktrace.WithResource(res),
 	}
 	if endpoint := strings.TrimSpace(cfg.OTLPTraceEndpoint); endpoint != "" {
 		exporter, err := otlptracehttp.New(ctx, otlptracehttp.WithEndpointURL(endpoint))
@@ -115,17 +124,27 @@ func New(ctx context.Context, cfg Config, st Store, logger *slog.Logger) (*Recor
 		logger:   logger,
 		provider: provider,
 		tracer:   provider.Tracer("eino-agent/internal/telemetry"),
+		meter:    meter,
+		registry: registry,
+		metrics:  instruments,
 		spans:    buffer,
 		now:      time.Now,
 	}, nil
 }
 
-// Close flushes and shuts down the tracer provider.
+// Close flushes and shuts down the tracer and meter providers.
 func (r *Recorder) Close(ctx context.Context) error {
-	if r == nil || r.provider == nil {
+	if r == nil {
 		return nil
 	}
-	return r.provider.Shutdown(ctx)
+	var errs []error
+	if r.provider != nil {
+		errs = append(errs, r.provider.Shutdown(ctx))
+	}
+	if r.meter != nil {
+		errs = append(errs, r.meter.Shutdown(ctx))
+	}
+	return errors.Join(errs...)
 }
 
 // StartTurn opens the turn span. The trace ID is the request ID (or a generated
@@ -166,6 +185,8 @@ func (r *Recorder) StartTurn(ctx context.Context, attrs TurnAttrs) (context.Cont
 		turnID:    attrs.TurnID,
 		sessionID: attrs.SessionID,
 		span:      span,
+		httpSpan:  httpSpanFrom(ctx),
+		started:   r.now(),
 	}
 	return context.WithValue(spanCtx, turnKey{}, turn), turn
 }
@@ -194,9 +215,14 @@ func (r *Recorder) FlushTurn(ctx context.Context, messageID string, runErr error
 		}
 	}
 	turn.finish(status, runErr)
+	// The HTTP span belongs to this turn's batch: stamp the identifiers the
+	// spans table requires, then close it before taking the buffer so the root
+	// span is persisted with its children.
+	turn.finishHTTPSpan(status)
 	spans := r.spans.take(turn.traceID)
 	normalizeRootParents(spans)
 	calls := turn.callsSnapshot(messageID)
+	r.metrics.recordTurn(ctx, status, secondsSince(turn.started, r.now()))
 
 	// The client may have disconnected, so persist independently of ctx.
 	flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), flushTimeout)
@@ -247,6 +273,10 @@ type Turn struct {
 	turnID    string
 	sessionID string
 	span      trace.Span
+	// httpSpan is the request's root span; FlushTurn closes it so it lands in
+	// the same batch. It is nil for non-HTTP runs and tests.
+	httpSpan trace.Span
+	started  time.Time
 
 	streams sync.WaitGroup
 

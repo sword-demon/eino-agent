@@ -128,9 +128,9 @@ func (t *Turn) onEnd(ctx context.Context, info *callbacks.RunInfo, output callba
 	switch state.kind {
 	case kindModel:
 		usage, _ := usageFromOutput(output)
-		t.finishModelCall(state, usage, nil)
+		t.finishModelCall(ctx, state, usage, nil)
 	case kindTool:
-		t.finishSpan(state, nil)
+		t.finishSpan(ctx, state, nil)
 	case kindAgent:
 		t.endAgentSpan(ctx, state, output)
 	}
@@ -143,10 +143,10 @@ func (t *Turn) onError(ctx context.Context, info *callbacks.RunInfo, err error) 
 		return ctx
 	}
 	if state.kind == kindModel {
-		t.finishModelCall(state, Usage{}, err)
+		t.finishModelCall(ctx, state, Usage{}, err)
 		return ctx
 	}
-	t.finishSpan(state, err)
+	t.finishSpan(ctx, state, err)
 	return ctx
 }
 
@@ -183,7 +183,7 @@ func (t *Turn) onEndWithStreamOutput(ctx context.Context, info *callbacks.RunInf
 					break
 				}
 			}
-			t.finishSpan(state, nil)
+			t.finishSpan(ctx, state, nil)
 			return
 		}
 
@@ -191,11 +191,11 @@ func (t *Turn) onEndWithStreamOutput(ctx context.Context, info *callbacks.RunInf
 		for {
 			out, err := output.Recv()
 			if errors.Is(err, io.EOF) {
-				t.finishModelCall(state, usage, nil)
+				t.finishModelCall(ctx, state, usage, nil)
 				return
 			}
 			if err != nil {
-				t.finishModelCall(state, Usage{}, err)
+				t.finishModelCall(ctx, state, Usage{}, err)
 				return
 			}
 			if parsed, ok := usageFromOutput(out); ok {
@@ -206,11 +206,12 @@ func (t *Turn) onEndWithStreamOutput(ctx context.Context, info *callbacks.RunInf
 	return ctx
 }
 
-func (t *Turn) finishModelCall(state *callState, usage Usage, runErr error) {
+func (t *Turn) finishModelCall(ctx context.Context, state *callState, usage Usage, runErr error) {
 	if state.ended {
 		return
 	}
 	state.ended = true
+	ended := t.recorder.now()
 	status := "ok"
 	message := ""
 	if runErr != nil {
@@ -231,7 +232,7 @@ func (t *Turn) finishModelCall(state *callState, usage Usage, runErr error) {
 		Status:           status,
 		ErrorMessage:     message,
 		StartedAt:        state.started.UTC(),
-		DurationMS:       durationMillis(state.started, t.recorder.now()),
+		DurationMS:       durationMillis(state.started, ended),
 	}
 	attrs := []attribute.KeyValue{
 		attribute.Int("eino.prompt_tokens", usage.Prompt),
@@ -250,28 +251,37 @@ func (t *Turn) finishModelCall(state *callState, usage Usage, runErr error) {
 			)
 		}
 	}
-	t.endSpan(state, status, message, attrs)
+	t.endSpan(ctx, state, status, message, attrs)
+	t.recorder.metrics.recordModelCall(ctx, modelCallMetric{
+		agent:      state.agent,
+		model:      state.model,
+		status:     status,
+		usage:      usage,
+		costMicros: call.CostMicros,
+		seconds:    secondsSince(state.started, ended),
+	})
 	t.recordCall(call)
 }
 
-func (t *Turn) finishSpan(state *callState, runErr error) {
+func (t *Turn) finishSpan(ctx context.Context, state *callState, runErr error) {
 	if state.ended {
 		return
 	}
 	state.ended = true
 	status, message := failure(runErr)
-	t.endSpan(state, status, message, nil)
+	t.endSpan(ctx, state, status, message, nil)
 }
 
-func (t *Turn) finishSpanCancelled(state *callState) {
+func (t *Turn) finishSpanCancelled(ctx context.Context, state *callState) {
 	if state.ended {
 		return
 	}
 	state.ended = true
-	t.endSpan(state, "cancelled", "", nil)
+	t.endSpan(ctx, state, "cancelled", "", nil)
 }
 
-func (t *Turn) endSpan(state *callState, status, message string, attrs []attribute.KeyValue) {
+func (t *Turn) endSpan(ctx context.Context, state *callState, status, message string, attrs []attribute.KeyValue) {
+	ended := t.recorder.now()
 	state.span.SetAttributes(attrs...)
 	state.span.SetAttributes(attribute.String(attrStatus, status))
 	if message != "" {
@@ -279,6 +289,9 @@ func (t *Turn) endSpan(state *callState, status, message string, attrs []attribu
 		state.span.SetStatus(codes.Error, message)
 	}
 	state.span.End()
+	if state.kind == kindTool {
+		t.recorder.metrics.recordToolCall(ctx, state.tool, status, secondsSince(state.started, ended))
+	}
 }
 
 // usageFromOutput reads usage either from the component callback or from the
@@ -352,7 +365,7 @@ func modelAgentName(ctx context.Context, info *callbacks.RunInfo) string {
 func (t *Turn) endAgentSpan(ctx context.Context, state *callState, output callbacks.CallbackOutput) {
 	out := adk.ConvAgentCallbackOutput(output)
 	if out == nil || out.Events == nil {
-		t.finishSpan(state, nil)
+		t.finishSpan(ctx, state, nil)
 		return
 	}
 	t.streams.Add(1)
@@ -364,10 +377,10 @@ func (t *Turn) endAgentSpan(ctx context.Context, state *callState, output callba
 			}
 		}
 		if ctx.Err() != nil {
-			t.finishSpanCancelled(state)
+			t.finishSpanCancelled(ctx, state)
 			return
 		}
-		t.finishSpan(state, nil)
+		t.finishSpan(ctx, state, nil)
 	}()
 }
 
@@ -384,4 +397,11 @@ func durationMillis(start, end time.Time) int64 {
 		return 0
 	}
 	return end.Sub(start).Milliseconds()
+}
+
+func secondsSince(start, end time.Time) float64 {
+	if end.Before(start) {
+		return 0
+	}
+	return end.Sub(start).Seconds()
 }
