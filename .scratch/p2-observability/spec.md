@@ -1,6 +1,6 @@
 # P2 可观测性与成本：metrics / trace / 成本
 
-Status: ready-for-agent
+Status: resolved
 
 ## Problem Statement
 
