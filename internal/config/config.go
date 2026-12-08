@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -41,7 +42,33 @@ type Config struct {
 	History   HistoryConfig   `mapstructure:"history"`
 	Agent     AgentConfig     `mapstructure:"agent"`
 	Tools     ToolsConfig     `mapstructure:"tools"`
+	Telemetry TelemetryConfig `mapstructure:"telemetry"`
+	Pricing   PricingConfig   `mapstructure:"pricing"`
 	Logging   LoggingConfig   `mapstructure:"logging"`
+}
+
+// TelemetryConfig configures tracing, metrics and retention. Observability is
+// always on; RetentionDays is the data-volume control.
+type TelemetryConfig struct {
+	ServiceName       string `mapstructure:"service_name"`
+	RetentionDays     int    `mapstructure:"retention_days"`
+	OTLPTraceEndpoint string `mapstructure:"otlp_trace_endpoint"`
+}
+
+// PricingConfig declares per-model token prices used to turn usage into cost.
+// An empty Models list leaves every call unpriced.
+type PricingConfig struct {
+	Currency string       `mapstructure:"currency"`
+	Version  string       `mapstructure:"version"`
+	Models   []ModelPrice `mapstructure:"models"`
+}
+
+// ModelPrice is one model's price in yuan per million tokens.
+type ModelPrice struct {
+	Name           string  `mapstructure:"name"`
+	InputCacheHit  float64 `mapstructure:"input_cache_hit"`
+	InputCacheMiss float64 `mapstructure:"input_cache_miss"`
+	Output         float64 `mapstructure:"output"`
 }
 
 // RateLimitConfig configures the per-client token bucket in front of the API.
@@ -201,6 +228,10 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("tools.http_max_response_bytes", int64(1<<20))
 	v.SetDefault("tools.http_max_redirects", 10)
 	v.SetDefault("tools.http_allowed_hosts", []string{})
+	v.SetDefault("telemetry.service_name", "eino-agent")
+	v.SetDefault("telemetry.retention_days", 30)
+	v.SetDefault("telemetry.otlp_trace_endpoint", "")
+	v.SetDefault("pricing.currency", "CNY")
 	v.SetDefault("logging.level", "info")
 	v.SetDefault("logging.format", "json")
 }
@@ -509,6 +540,9 @@ func (c *Config) Validate() error {
 	if c.History.MaxMessages < 0 {
 		return errors.New("history max_messages must not be negative")
 	}
+	if err := c.validateTelemetryAndPricing(); err != nil {
+		return err
+	}
 	if _, err := ParseLogLevel(c.Logging.Level); err != nil {
 		return err
 	}
@@ -516,6 +550,57 @@ func (c *Config) Validate() error {
 	case "text", "json":
 	default:
 		return fmt.Errorf("logging format %q must be text or json", c.Logging.Format)
+	}
+	return nil
+}
+
+// validateTelemetryAndPricing rejects unusable observability configuration.
+// Tracing and metrics are always on, so there is no enabled switch to check.
+func (c *Config) validateTelemetryAndPricing() error {
+	if strings.TrimSpace(c.Telemetry.ServiceName) == "" {
+		return errors.New("telemetry service_name is required")
+	}
+	if c.Telemetry.RetentionDays < 0 {
+		return errors.New("telemetry retention_days must not be negative")
+	}
+	if endpoint := strings.TrimSpace(c.Telemetry.OTLPTraceEndpoint); endpoint != "" {
+		parsed, err := url.Parse(endpoint)
+		if err != nil {
+			return fmt.Errorf("telemetry otlp_trace_endpoint %q: %w", endpoint, err)
+		}
+		if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return fmt.Errorf("telemetry otlp_trace_endpoint %q must be a valid http(s) URL", endpoint)
+		}
+	}
+
+	if strings.TrimSpace(c.Pricing.Currency) == "" {
+		return errors.New("pricing currency is required")
+	}
+	if len(c.Pricing.Models) > 0 && strings.TrimSpace(c.Pricing.Version) == "" {
+		return errors.New("pricing version is required when models are configured")
+	}
+	seen := make(map[string]struct{}, len(c.Pricing.Models))
+	for i, model := range c.Pricing.Models {
+		name := strings.TrimSpace(model.Name)
+		if name == "" {
+			return fmt.Errorf("pricing model[%d] name is required", i)
+		}
+		if _, exists := seen[name]; exists {
+			return fmt.Errorf("pricing model %q is duplicated", name)
+		}
+		seen[name] = struct{}{}
+		for _, field := range []struct {
+			label string
+			value float64
+		}{
+			{"input_cache_hit", model.InputCacheHit},
+			{"input_cache_miss", model.InputCacheMiss},
+			{"output", model.Output},
+		} {
+			if math.IsNaN(field.value) || math.IsInf(field.value, 0) || field.value < 0 {
+				return fmt.Errorf("pricing model %q %s must be a non-negative number", name, field.label)
+			}
+		}
 	}
 	return nil
 }

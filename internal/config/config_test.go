@@ -699,3 +699,172 @@ func TestLoadRejectsInvalidRateLimitBool(t *testing.T) {
 		t.Fatalf("expected RATE_LIMIT_ENABLED error, got %v", err)
 	}
 }
+
+func baseConfigYAML(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	return fmt.Sprintf(`
+deepseek:
+  model: deepseek-flash
+workspace:
+  root: %s
+sqlite:
+  path: %s
+`, filepath.Join(dir, "workspace"), filepath.Join(dir, "data", "agent.db"))
+}
+
+func TestLoadTelemetryAndPricingDefaults(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("CONFIG_PATH", writeConfig(t, dir, baseConfigYAML(t)))
+	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.Telemetry.ServiceName != "eino-agent" {
+		t.Fatalf("service name = %q, want eino-agent", cfg.Telemetry.ServiceName)
+	}
+	if cfg.Telemetry.RetentionDays != 30 {
+		t.Fatalf("retention days = %d, want 30", cfg.Telemetry.RetentionDays)
+	}
+	if cfg.Telemetry.OTLPTraceEndpoint != "" {
+		t.Fatalf("otlp endpoint = %q, want empty", cfg.Telemetry.OTLPTraceEndpoint)
+	}
+	if cfg.Pricing.Currency != "CNY" {
+		t.Fatalf("pricing currency = %q, want CNY", cfg.Pricing.Currency)
+	}
+	if len(cfg.Pricing.Models) != 0 || cfg.Pricing.Version != "" {
+		t.Fatalf("pricing = %+v, want empty", cfg.Pricing)
+	}
+}
+
+func TestLoadParsesTelemetryAndPricing(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("CONFIG_PATH", writeConfig(t, dir, baseConfigYAML(t)+`
+telemetry:
+  service_name: "custom-agent"
+  retention_days: 7
+  otlp_trace_endpoint: "http://127.0.0.1:4318/v1/traces"
+pricing:
+  currency: CNY
+  version: "2026-01"
+  models:
+    - name: deepseek-flash
+      input_cache_hit: 0.025
+      input_cache_miss: 0.15
+      output: 0.6
+`))
+	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.Telemetry.ServiceName != "custom-agent" || cfg.Telemetry.RetentionDays != 7 {
+		t.Fatalf("telemetry = %+v", cfg.Telemetry)
+	}
+	if cfg.Telemetry.OTLPTraceEndpoint != "http://127.0.0.1:4318/v1/traces" {
+		t.Fatalf("otlp endpoint = %q", cfg.Telemetry.OTLPTraceEndpoint)
+	}
+	if cfg.Pricing.Version != "2026-01" || len(cfg.Pricing.Models) != 1 {
+		t.Fatalf("pricing = %+v", cfg.Pricing)
+	}
+	model := cfg.Pricing.Models[0]
+	if model.Name != "deepseek-flash" || model.InputCacheHit != 0.025 ||
+		model.InputCacheMiss != 0.15 || model.Output != 0.6 {
+		t.Fatalf("model price = %+v", model)
+	}
+}
+
+func TestValidateTelemetryAndPricing(t *testing.T) {
+	tests := []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{
+			name:    "negative retention",
+			extra:   "telemetry:\n  retention_days: -1\n",
+			wantErr: "retention",
+		},
+		{
+			name:    "bad otlp scheme",
+			extra:   "telemetry:\n  otlp_trace_endpoint: \"ftp://collector:4318\"\n",
+			wantErr: "otlp",
+		},
+		{
+			name:    "empty otlp host",
+			extra:   "telemetry:\n  otlp_trace_endpoint: \"http://\"\n",
+			wantErr: "otlp",
+		},
+		{
+			name: "models without version",
+			extra: `
+pricing:
+  models:
+    - name: m
+      output: 1
+`,
+			wantErr: "version",
+		},
+		{
+			name: "duplicate model",
+			extra: `
+pricing:
+  version: v1
+  models:
+    - name: m
+      output: 1
+    - name: m
+      output: 2
+`,
+			wantErr: "duplicated",
+		},
+		{
+			name: "negative price",
+			extra: `
+pricing:
+  version: v1
+  models:
+    - name: m
+      output: -1
+`,
+			wantErr: "non-negative",
+		},
+		{
+			name: "empty currency",
+			extra: `
+pricing:
+  currency: ""
+`,
+			wantErr: "currency",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+			t.Setenv("CONFIG_PATH", writeConfig(t, dir, baseConfigYAML(t)+tt.extra))
+			t.Setenv("DEEPSEEK_API_KEY", "test-key")
+
+			_, err := config.Load()
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), tt.wantErr) {
+				t.Fatalf("error = %v, want containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateAllowsZeroRetention(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("CONFIG_PATH", writeConfig(t, dir, baseConfigYAML(t)+"telemetry:\n  retention_days: 0\n"))
+	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+
+	if _, err := config.Load(); err != nil {
+		t.Fatalf("retention_days=0 should be valid: %v", err)
+	}
+}

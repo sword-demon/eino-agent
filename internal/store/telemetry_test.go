@@ -1,0 +1,324 @@
+package store
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+)
+
+func strPtr(value string) *string  { return &value }
+func microsPtr(value int64) *int64 { return &value }
+
+func newModelCall(id, turnID, sessionID, agent, model string, started time.Time) ModelCall {
+	return ModelCall{
+		ID:               id,
+		TraceID:          "trace-" + id,
+		TurnID:           turnID,
+		SessionID:        sessionID,
+		Agent:            agent,
+		Model:            model,
+		PromptTokens:     1000,
+		CachedTokens:     400,
+		CompletionTokens: 100,
+		TotalTokens:      1100,
+		CostMicros:       microsPtr(160),
+		Currency:         "CNY",
+		PriceVersion:     "2026-01",
+		Status:           "ok",
+		StartedAt:        started,
+		DurationMS:       120,
+	}
+}
+
+func newSpan(id, traceID, turnID, sessionID, name string, started time.Time) Span {
+	return Span{
+		ID:         id,
+		TraceID:    traceID,
+		TurnID:     turnID,
+		SessionID:  sessionID,
+		Name:       name,
+		Kind:       "internal",
+		Status:     "ok",
+		StartedAt:  started,
+		DurationMS: 50,
+		Attributes: "{}",
+	}
+}
+
+func TestSaveTelemetryAndListByTurnAndSession(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	first := newModelCall("call-1", "turn-1", "session-1", "compose", "deepseek-flash", base)
+	second := newModelCall("call-2", "turn-1", "session-1", "repo_analyzer", "deepseek-flash", base.Add(time.Second))
+	second.MessageID = strPtr("message-1")
+	second.CostMicros = nil
+	second.Currency = ""
+	second.PriceVersion = ""
+	other := newModelCall("call-3", "turn-2", "session-1", "compose", "deepseek-flash", base.Add(2*time.Second))
+
+	spans := []Span{
+		newSpan("span-1", "trace-1", "turn-1", "session-1", "turn", base),
+		newSpan("span-2", "trace-1", "turn-1", "session-1", "model.call", base.Add(time.Second)),
+		newSpan("span-3", "trace-2", "turn-2", "session-1", "turn", base.Add(2*time.Second)),
+	}
+	if err := st.SaveTelemetry(ctx, []ModelCall{first, second, other}, spans); err != nil {
+		t.Fatalf("SaveTelemetry: %v", err)
+	}
+
+	byTurn, err := st.ListModelCallsByTurn(ctx, "turn-1")
+	if err != nil {
+		t.Fatalf("ListModelCallsByTurn: %v", err)
+	}
+	if len(byTurn) != 2 || byTurn[0].ID != "call-1" || byTurn[1].ID != "call-2" {
+		t.Fatalf("by turn = %+v, want call-1 then call-2", byTurn)
+	}
+	if byTurn[1].MessageID == nil || *byTurn[1].MessageID != "message-1" {
+		t.Fatalf("message id = %v, want message-1", byTurn[1].MessageID)
+	}
+	if byTurn[1].CostMicros != nil {
+		t.Fatalf("unpriced cost = %v, want nil", *byTurn[1].CostMicros)
+	}
+
+	bySession, err := st.ListModelCallsBySession(ctx, "session-1")
+	if err != nil {
+		t.Fatalf("ListModelCallsBySession: %v", err)
+	}
+	if len(bySession) != 3 {
+		t.Fatalf("by session = %d calls, want 3", len(bySession))
+	}
+	if bySession[0].TraceID != "trace-call-1" {
+		t.Fatalf("trace id = %q", bySession[0].TraceID)
+	}
+
+	spansByTrace, err := st.ListSpansByTrace(ctx, "trace-1")
+	if err != nil {
+		t.Fatalf("ListSpansByTrace: %v", err)
+	}
+	if len(spansByTrace) != 2 || spansByTrace[0].ID != "span-1" || spansByTrace[1].ID != "span-2" {
+		t.Fatalf("spans by trace = %+v", spansByTrace)
+	}
+}
+
+func TestSaveTelemetryIsAtomic(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	call := newModelCall("call-1", "turn-1", "session-1", "compose", "deepseek-flash", base)
+
+	// A duplicate span primary key fails inside the transaction, so the model
+	// call inserted before it must be rolled back too.
+	err := st.SaveTelemetry(ctx, []ModelCall{call}, []Span{
+		newSpan("dup", "trace-1", "turn-1", "session-1", "turn", base),
+		newSpan("dup", "trace-1", "turn-1", "session-1", "model.call", base),
+	})
+	if err == nil {
+		t.Fatal("SaveTelemetry accepted duplicate span ids")
+	}
+
+	calls, listErr := st.ListModelCallsByTurn(ctx, "turn-1")
+	if listErr != nil {
+		t.Fatalf("ListModelCallsByTurn: %v", listErr)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("model calls persisted after failed batch: %+v", calls)
+	}
+}
+
+func TestSaveTelemetryValidatesRecords(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	if err := st.SaveTelemetry(ctx, nil, nil); err != nil {
+		t.Fatalf("SaveTelemetry empty: %v", err)
+	}
+	missingID := newModelCall("", "turn-1", "session-1", "compose", "deepseek-flash", base)
+	if err := st.SaveTelemetry(ctx, []ModelCall{missingID}, nil); err == nil {
+		t.Fatal("SaveTelemetry accepted a model call without an id")
+	}
+	missingName := newSpan("span-1", "trace-1", "turn-1", "session-1", "", base)
+	if err := st.SaveTelemetry(ctx, nil, []Span{missingName}); err == nil {
+		t.Fatal("SaveTelemetry accepted a span without a name")
+	}
+}
+
+func TestAggregateModelCalls(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	a := newModelCall("a", "turn-1", "session-1", "compose", "model-a", base)
+	b := newModelCall("b", "turn-1", "session-1", "repo_analyzer", "model-a", base.Add(time.Minute))
+	c := newModelCall("c", "turn-2", "session-2", "compose", "model-b", base.Add(2*time.Minute))
+	c.CostMicros = nil // unpriced
+	c.Currency = ""
+	c.PriceVersion = ""
+	if err := st.SaveTelemetry(ctx, []ModelCall{a, b, c}, nil); err != nil {
+		t.Fatalf("SaveTelemetry: %v", err)
+	}
+
+	byModel, err := st.AggregateModelCalls(ctx, AggregateQuery{GroupBy: "model"})
+	if err != nil {
+		t.Fatalf("AggregateModelCalls model: %v", err)
+	}
+	if len(byModel) != 2 {
+		t.Fatalf("model groups = %+v, want 2", byModel)
+	}
+	if byModel[0].Key != "model-a" || byModel[0].ModelCalls != 2 || byModel[0].CostMicros != 320 {
+		t.Fatalf("model-a row = %+v", byModel[0])
+	}
+	if byModel[0].PromptTokens != 2000 || byModel[0].CachedTokens != 800 ||
+		byModel[0].CompletionTokens != 200 || byModel[0].TotalTokens != 2200 {
+		t.Fatalf("model-a token sums = %+v", byModel[0])
+	}
+	if byModel[1].Key != "model-b" || byModel[1].UnpricedCalls != 1 || byModel[1].CostMicros != 0 {
+		t.Fatalf("model-b row = %+v", byModel[1])
+	}
+
+	byAgent, err := st.AggregateModelCalls(ctx, AggregateQuery{GroupBy: "agent"})
+	if err != nil {
+		t.Fatalf("AggregateModelCalls agent: %v", err)
+	}
+	if len(byAgent) != 2 || byAgent[0].Key != "compose" || byAgent[0].ModelCalls != 2 {
+		t.Fatalf("agent groups = %+v", byAgent)
+	}
+
+	bySession, err := st.AggregateModelCalls(ctx, AggregateQuery{GroupBy: "session"})
+	if err != nil {
+		t.Fatalf("AggregateModelCalls session: %v", err)
+	}
+	if len(bySession) != 2 || bySession[1].Key != "session-2" || bySession[1].UnpricedCalls != 1 {
+		t.Fatalf("session groups = %+v", bySession)
+	}
+
+	// Time window excludes the third call; session filter narrows further.
+	byModel, err = st.AggregateModelCalls(ctx, AggregateQuery{
+		GroupBy: "model",
+		From:    base,
+		To:      base.Add(30 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("AggregateModelCalls window: %v", err)
+	}
+	if len(byModel) != 1 || byModel[0].Key != "model-a" || byModel[0].ModelCalls != 1 {
+		t.Fatalf("window groups = %+v", byModel)
+	}
+	byModel, err = st.AggregateModelCalls(ctx, AggregateQuery{GroupBy: "model", SessionID: "session-2"})
+	if err != nil {
+		t.Fatalf("AggregateModelCalls session filter: %v", err)
+	}
+	if len(byModel) != 1 || byModel[0].Key != "model-b" {
+		t.Fatalf("session filter groups = %+v", byModel)
+	}
+
+	if _, err := st.AggregateModelCalls(ctx, AggregateQuery{GroupBy: "tool"}); err == nil {
+		t.Fatal("AggregateModelCalls accepted an unsupported group by")
+	}
+}
+
+func TestDeleteTelemetryBefore(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	cutoff := time.Date(2026, 1, 10, 0, 0, 0, 0, time.UTC)
+
+	oldCall := newModelCall("old-call", "turn-old", "session-1", "compose", "m", cutoff.Add(-time.Hour))
+	newCall := newModelCall("new-call", "turn-new", "session-1", "compose", "m", cutoff.Add(time.Hour))
+	oldSpan := newSpan("old-span", "trace-old", "turn-old", "session-1", "turn", cutoff.Add(-time.Hour))
+	newSpan := newSpan("new-span", "trace-new", "turn-new", "session-1", "turn", cutoff.Add(time.Hour))
+	if err := st.SaveTelemetry(ctx, []ModelCall{oldCall, newCall}, []Span{oldSpan, newSpan}); err != nil {
+		t.Fatalf("SaveTelemetry: %v", err)
+	}
+
+	calls, spans, err := st.DeleteTelemetryBefore(ctx, cutoff)
+	if err != nil {
+		t.Fatalf("DeleteTelemetryBefore: %v", err)
+	}
+	if calls != 1 || spans != 1 {
+		t.Fatalf("deleted = (%d, %d), want (1, 1)", calls, spans)
+	}
+	if remaining, err := st.ListModelCallsBySession(ctx, "session-1"); err != nil || len(remaining) != 1 || remaining[0].ID != "new-call" {
+		t.Fatalf("remaining calls = %+v, err = %v", remaining, err)
+	}
+	if _, _, err := st.DeleteTelemetryBefore(ctx, time.Time{}); err == nil {
+		t.Fatal("DeleteTelemetryBefore accepted a zero cutoff")
+	}
+}
+
+func TestTelemetrySurvivesReopen(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/agent.db"
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	st, err := Open(path, time.Second)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	session, err := st.CreateSession(ctx, "user-1", "")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err := st.SaveTelemetry(ctx, []ModelCall{
+		newModelCall("call-1", "turn-1", session.ID, "compose", "deepseek-flash", base),
+	}, nil); err != nil {
+		t.Fatalf("SaveTelemetry: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	st, err = Open(path, time.Second)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := st.GetSession(ctx, session.ID); err != nil {
+		t.Fatalf("session lost after reopen: %v", err)
+	}
+	calls, err := st.ListModelCallsByTurn(ctx, "turn-1")
+	if err != nil || len(calls) != 1 {
+		t.Fatalf("telemetry lost after reopen: %+v, %v", calls, err)
+	}
+	if !strings.HasPrefix(calls[0].TraceID, "trace-") {
+		t.Fatalf("trace id = %q", calls[0].TraceID)
+	}
+}
+
+func TestOpenMigratesTelemetryTablesIntoAnExistingDatabase(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir() + "/legacy.db"
+
+	st, err := Open(path, time.Second)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	session, err := st.CreateSession(ctx, "user-1", "")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	// Simulate a database created before P2: telemetry tables absent.
+	for _, table := range []string{"model_calls", "spans"} {
+		if err := st.db.Exec("DROP TABLE " + table).Error; err != nil {
+			t.Fatalf("drop %s: %v", table, err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	st, err = Open(path, time.Second)
+	if err != nil {
+		t.Fatalf("reopen legacy database: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := st.GetSession(ctx, session.ID); err != nil {
+		t.Fatalf("session lost on migration: %v", err)
+	}
+	if err := st.SaveTelemetry(ctx, []ModelCall{
+		newModelCall("call-1", "turn-1", session.ID, "compose", "m", time.Now().UTC()),
+	}, nil); err != nil {
+		t.Fatalf("SaveTelemetry after migration: %v", err)
+	}
+}
