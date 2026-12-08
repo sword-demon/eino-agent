@@ -322,3 +322,46 @@ func TestOpenMigratesTelemetryTablesIntoAnExistingDatabase(t *testing.T) {
 		t.Fatalf("SaveTelemetry after migration: %v", err)
 	}
 }
+
+func TestSaveTelemetryNormalizesSpanAttributes(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	span := newSpan("span-1", "trace-1", "turn-1", "session-1", "turn", base)
+	span.Attributes = "  "
+	if err := st.SaveTelemetry(ctx, nil, []Span{span}); err != nil {
+		t.Fatalf("SaveTelemetry: %v", err)
+	}
+	stored, err := st.ListSpansByTrace(ctx, "trace-1")
+	if err != nil || len(stored) != 1 {
+		t.Fatalf("ListSpansByTrace = %+v, %v", stored, err)
+	}
+	if stored[0].Attributes != "{}" {
+		t.Fatalf("attributes = %q, want {}", stored[0].Attributes)
+	}
+
+	invalid := newSpan("span-2", "trace-2", "turn-1", "session-1", "turn", base)
+	invalid.Attributes = "{not json"
+	if err := st.SaveTelemetry(ctx, nil, []Span{invalid}); err == nil {
+		t.Fatal("SaveTelemetry accepted invalid JSON attributes")
+	}
+}
+
+func TestSaveTelemetryKeepsRecordsWithMissingOptionalFields(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	// A missing agent or status must not throw away an otherwise usable record:
+	// telemetry is best-effort and must never lose the whole turn's data.
+	call := newModelCall("call-1", "turn-1", "session-1", "", "", base)
+	call.Status = ""
+	if err := st.SaveTelemetry(ctx, []ModelCall{call}, nil); err != nil {
+		t.Fatalf("SaveTelemetry: %v", err)
+	}
+	calls, err := st.ListModelCallsByTurn(ctx, "turn-1")
+	if err != nil || len(calls) != 1 {
+		t.Fatalf("ListModelCallsByTurn = %+v, %v", calls, err)
+	}
+}

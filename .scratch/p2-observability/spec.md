@@ -117,7 +117,7 @@ HTTP 请求 (POST /api/chat/stream)
 ### 5. 成本模型
 
 - 计价对象：一次实际模型调用（含子 Agent 的调用）。
-- token 来源：`ResponseMeta.Usage`；`cached` 取 `PromptTokenDetails.CachedTokens`；`prompt_miss = prompt - cached`（负数夹到 0）。
+- token 来源：`ResponseMeta.Usage`；`cached` 取 `PromptTokenDetails.CachedTokens`；`prompt_miss = prompt - cached`（负数夹到 0）。`cached` 上限夹到 `prompt`：异常 provider 数据不能按超过实际输入的 token 计费。
 - 价格表按模型名配置，单位「元/百万 token」：`input_cache_hit`、`input_cache_miss`、`output`。
 - 写入时计价：`cost_micros = round(cached×input_cache_hit + miss×input_cache_miss + completion×output)`，其中价格是「元/百万 token」，数值上等于「微元/token」，所以公式无需再除 1e6。结果存 `int64` 微元。
 - 价格表里没有该模型：`cost_micros` 为 NULL、`price_version` 为空、响应里 `unpriced=true`，不阻断请求。
@@ -160,14 +160,14 @@ HTTP 请求 (POST /api/chat/stream)
 | `session_id` | TEXT | |
 | `name` | TEXT | e.g. `model.call`、`tool.repo_analyzer` |
 | `kind` | TEXT | server / internal |
-| `agent` | TEXT | 可空 |
-| `model` | TEXT | 可空 |
-| `tool` | TEXT | 可空 |
+| `agent` | TEXT | 空串 = 该 span 不适用 |
+| `model` | TEXT | 空串 = 该 span 不适用 |
+| `tool` | TEXT | 空串 = 该 span 不适用 |
 | `status` | TEXT | ok / error / cancelled |
 | `error_message` | TEXT | |
 | `started_at` | DATETIME | |
 | `duration_ms` | BIGINT | |
-| `attributes` | TEXT | JSON，仅元数据 |
+| `attributes` | TEXT | JSON 对象，默认 `{}`，仅元数据 |
 
 索引：`model_calls(turn_id)`、`model_calls(session_id, started_at)`、`model_calls(started_at)`、`spans(trace_id)`、`spans(turn_id)`、`spans(started_at)`。两张表走现有 `AutoMigrate`。
 
@@ -203,7 +203,7 @@ HTTP 请求 (POST /api/chat/stream)
 |---|---|---|
 | GET | `/metrics` | Prometheus 文本，`Content-Type: text/plain; version=0.0.4`，不走信封 |
 | GET | `/api/sessions/:id/usage` | 会话用量：totals、按回合、按 Agent 聚合 |
-| GET | `/api/cost/summary` | `from`、`to`（RFC3339）、`group_by=model\|agent\|session`，返回分组聚合与 totals |
+| GET | `/api/cost/summary` | `from`、`to`（RFC3339）、`group_by=model\|agent\|session`，返回分组聚合与 totals；每行含 `unpriced_calls`，用于说明有多少调用未计价 |
 | GET | `/api/traces` | `session_id`、`limit`，按时间倒序的 trace 列表 |
 | GET | `/api/traces/:trace_id` | span 树 JSON |
 

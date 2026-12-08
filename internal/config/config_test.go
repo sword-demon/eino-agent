@@ -700,10 +700,11 @@ func TestLoadRejectsInvalidRateLimitBool(t *testing.T) {
 	}
 }
 
-func baseConfigYAML(t *testing.T) string {
+func loadConfig(t *testing.T, extra string) (*config.Config, error) {
 	t.Helper()
 	dir := t.TempDir()
-	return fmt.Sprintf(`
+	t.Chdir(dir)
+	body := fmt.Sprintf(`
 deepseek:
   model: deepseek-flash
 workspace:
@@ -711,15 +712,13 @@ workspace:
 sqlite:
   path: %s
 `, filepath.Join(dir, "workspace"), filepath.Join(dir, "data", "agent.db"))
+	t.Setenv("CONFIG_PATH", writeConfig(t, dir, body+extra))
+	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+	return config.Load()
 }
 
 func TestLoadTelemetryAndPricingDefaults(t *testing.T) {
-	dir := t.TempDir()
-	t.Chdir(dir)
-	t.Setenv("CONFIG_PATH", writeConfig(t, dir, baseConfigYAML(t)))
-	t.Setenv("DEEPSEEK_API_KEY", "test-key")
-
-	cfg, err := config.Load()
+	cfg, err := loadConfig(t, "")
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
@@ -741,9 +740,7 @@ func TestLoadTelemetryAndPricingDefaults(t *testing.T) {
 }
 
 func TestLoadParsesTelemetryAndPricing(t *testing.T) {
-	dir := t.TempDir()
-	t.Chdir(dir)
-	t.Setenv("CONFIG_PATH", writeConfig(t, dir, baseConfigYAML(t)+`
+	cfg, err := loadConfig(t, `
 telemetry:
   service_name: "custom-agent"
   retention_days: 7
@@ -756,10 +753,7 @@ pricing:
       input_cache_hit: 0.025
       input_cache_miss: 0.15
       output: 0.6
-`))
-	t.Setenv("DEEPSEEK_API_KEY", "test-key")
-
-	cfg, err := config.Load()
+`)
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
@@ -845,12 +839,7 @@ pricing:
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dir := t.TempDir()
-			t.Chdir(dir)
-			t.Setenv("CONFIG_PATH", writeConfig(t, dir, baseConfigYAML(t)+tt.extra))
-			t.Setenv("DEEPSEEK_API_KEY", "test-key")
-
-			_, err := config.Load()
+			_, err := loadConfig(t, tt.extra)
 			if err == nil || !strings.Contains(strings.ToLower(err.Error()), tt.wantErr) {
 				t.Fatalf("error = %v, want containing %q", err, tt.wantErr)
 			}
@@ -859,12 +848,7 @@ pricing:
 }
 
 func TestValidateAllowsZeroRetention(t *testing.T) {
-	dir := t.TempDir()
-	t.Chdir(dir)
-	t.Setenv("CONFIG_PATH", writeConfig(t, dir, baseConfigYAML(t)+"telemetry:\n  retention_days: 0\n"))
-	t.Setenv("DEEPSEEK_API_KEY", "test-key")
-
-	if _, err := config.Load(); err != nil {
+	if _, err := loadConfig(t, "telemetry:\n  retention_days: 0\n"); err != nil {
 		t.Fatalf("retention_days=0 should be valid: %v", err)
 	}
 }

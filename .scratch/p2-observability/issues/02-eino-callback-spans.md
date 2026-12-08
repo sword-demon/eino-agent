@@ -9,6 +9,7 @@
 **Status:** ready-for-agent
 
 - [ ] `telemetry.New` 构造 TracerProvider（自定义 SpanProcessor 落 SQLite）、价格表、span 缓冲；`otlp_trace_endpoint` 非空时追加 OTLP batch exporter，为空时零外部依赖；导出失败只记日志。
+- [ ] `pricing` 缺省时启动打 warn（全部按未定价记录），不阻断启动。
 - [ ] `StartTurn(ctx, attrs)` / `FlushTurn(ctx)`：开始/结束回合 span；flush 批量写模型调用与 span，`message_id` 在可用时回填；flush 失败只记日志并返回错误给调用方记录。
 - [ ] `CallbacksFrom(ctx)` 返回 handler；`agent` 的 `runOptions(ctx)` 追加 `adk.WithCallbacks(...)`；agent/model/tool 的 OnStart/OnEnd/OnError 正确开闭 span，`OnEndWithStreamOutput` 从流末尾空消息读 usage。
 - [ ] 采集内容只有元数据：模型名、Agent 名、工具名、token、耗时、状态、错误；不落 prompt、回复正文、工具参数或结果。

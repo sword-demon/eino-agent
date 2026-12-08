@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"eino-agent/internal/egress"
+	"eino-agent/internal/telemetry"
 
 	"github.com/joho/godotenv"
 	"github.com/spf13/viper"
@@ -557,6 +557,13 @@ func (c *Config) Validate() error {
 // validateTelemetryAndPricing rejects unusable observability configuration.
 // Tracing and metrics are always on, so there is no enabled switch to check.
 func (c *Config) validateTelemetryAndPricing() error {
+	if err := c.validateTelemetry(); err != nil {
+		return err
+	}
+	return c.validatePricing()
+}
+
+func (c *Config) validateTelemetry() error {
 	if strings.TrimSpace(c.Telemetry.ServiceName) == "" {
 		return errors.New("telemetry service_name is required")
 	}
@@ -572,35 +579,23 @@ func (c *Config) validateTelemetryAndPricing() error {
 			return fmt.Errorf("telemetry otlp_trace_endpoint %q must be a valid http(s) URL", endpoint)
 		}
 	}
+	return nil
+}
 
-	if strings.TrimSpace(c.Pricing.Currency) == "" {
-		return errors.New("pricing currency is required")
+// validatePricing delegates to the telemetry price table so the YAML shape and
+// the runtime table cannot drift apart.
+func (c *Config) validatePricing() error {
+	entries := make([]telemetry.PriceEntry, 0, len(c.Pricing.Models))
+	for _, model := range c.Pricing.Models {
+		entries = append(entries, telemetry.PriceEntry{
+			Name:           model.Name,
+			InputCacheHit:  model.InputCacheHit,
+			InputCacheMiss: model.InputCacheMiss,
+			Output:         model.Output,
+		})
 	}
-	if len(c.Pricing.Models) > 0 && strings.TrimSpace(c.Pricing.Version) == "" {
-		return errors.New("pricing version is required when models are configured")
-	}
-	seen := make(map[string]struct{}, len(c.Pricing.Models))
-	for i, model := range c.Pricing.Models {
-		name := strings.TrimSpace(model.Name)
-		if name == "" {
-			return fmt.Errorf("pricing model[%d] name is required", i)
-		}
-		if _, exists := seen[name]; exists {
-			return fmt.Errorf("pricing model %q is duplicated", name)
-		}
-		seen[name] = struct{}{}
-		for _, field := range []struct {
-			label string
-			value float64
-		}{
-			{"input_cache_hit", model.InputCacheHit},
-			{"input_cache_miss", model.InputCacheMiss},
-			{"output", model.Output},
-		} {
-			if math.IsNaN(field.value) || math.IsInf(field.value, 0) || field.value < 0 {
-				return fmt.Errorf("pricing model %q %s must be a non-negative number", name, field.label)
-			}
-		}
+	if _, err := telemetry.NewPriceTable(c.Pricing.Currency, c.Pricing.Version, entries); err != nil {
+		return fmt.Errorf("pricing: %w", err)
 	}
 	return nil
 }

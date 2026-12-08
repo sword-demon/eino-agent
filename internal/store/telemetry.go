@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -11,8 +12,8 @@ import (
 )
 
 // ModelCall is one model invocation recorded by the telemetry layer. The
-// message id is filled in when the turn's assistant message is durable; cost is
-// nil for a model the price table does not know.
+// message id is set by the writer when the turn's assistant message is known;
+// cost is nil for a model the price table does not know.
 type ModelCall struct {
 	ID               string    `gorm:"primaryKey;type:text"`
 	TraceID          string    `gorm:"type:text;not null"`
@@ -34,8 +35,10 @@ type ModelCall struct {
 	DurationMS       int64     `gorm:"column:duration_ms;not null"`
 }
 
-// Span is one node of a trace. Attributes hold metadata only; prompts and tool
-// payloads never go here.
+// Span is one node of a trace. Attributes is a JSON object holding metadata
+// only (for a model span that includes token usage and cost); prompts, replies
+// and tool payloads never go here. Empty agent/model/tool mean "not
+// applicable" to this span kind.
 type Span struct {
 	ID           string    `gorm:"primaryKey;type:text"`
 	TraceID      string    `gorm:"type:text;not null;index:idx_spans_trace"`
@@ -51,7 +54,7 @@ type Span struct {
 	ErrorMessage string    `gorm:"type:text;not null;default:''"`
 	StartedAt    time.Time `gorm:"not null;index:idx_spans_started"`
 	DurationMS   int64     `gorm:"column:duration_ms;not null"`
-	Attributes   string    `gorm:"type:text;not null;default:''"`
+	Attributes   string    `gorm:"type:text;not null;default:'{}'"`
 }
 
 // AggregateQuery selects one breakdown of model calls. GroupBy is model, agent
@@ -91,9 +94,18 @@ func (s *Store) SaveTelemetry(ctx context.Context, calls []ModelCall, spans []Sp
 			return fmt.Errorf("model call %d: %w", i, err)
 		}
 	}
+	// Copy so filling the attributes default does not mutate the caller's slice.
+	spans = append([]Span(nil), spans...)
 	for i := range spans {
 		if err := spans[i].validate(); err != nil {
 			return fmt.Errorf("span %d: %w", i, err)
+		}
+		if strings.TrimSpace(spans[i].Attributes) == "" {
+			spans[i].Attributes = "{}"
+			continue
+		}
+		if !json.Valid([]byte(spans[i].Attributes)) {
+			return fmt.Errorf("span %d: attributes must be valid JSON", i)
 		}
 	}
 	if len(calls) == 0 && len(spans) == 0 {
@@ -119,20 +131,14 @@ func (s *Store) SaveTelemetry(ctx context.Context, calls []ModelCall, spans []Sp
 	return nil
 }
 
-func (c *ModelCall) validate() error {
-	required := []struct {
-		label string
-		value string
-	}{
-		{"id", c.ID},
-		{"trace id", c.TraceID},
-		{"turn id", c.TurnID},
-		{"session id", c.SessionID},
-		{"agent", c.Agent},
-		{"model", c.Model},
-		{"status", c.Status},
-	}
-	for _, field := range required {
+// requireFields rejects records that cannot be queried or grouped. Telemetry is
+// best-effort, so only structural keys are mandatory; a missing status or agent
+// must not discard the whole turn's records.
+func requireFields(fields []struct {
+	label string
+	value string
+}) error {
+	for _, field := range fields {
 		if strings.TrimSpace(field.value) == "" {
 			return fmt.Errorf("%s is required", field.label)
 		}
@@ -140,8 +146,20 @@ func (c *ModelCall) validate() error {
 	return nil
 }
 
+func (c *ModelCall) validate() error {
+	return requireFields([]struct {
+		label string
+		value string
+	}{
+		{"id", c.ID},
+		{"trace id", c.TraceID},
+		{"turn id", c.TurnID},
+		{"session id", c.SessionID},
+	})
+}
+
 func (s *Span) validate() error {
-	required := []struct {
+	return requireFields([]struct {
 		label string
 		value string
 	}{
@@ -150,29 +168,14 @@ func (s *Span) validate() error {
 		{"turn id", s.TurnID},
 		{"session id", s.SessionID},
 		{"name", s.Name},
-		{"kind", s.Kind},
-		{"status", s.Status},
-	}
-	for _, field := range required {
-		if strings.TrimSpace(field.value) == "" {
-			return fmt.Errorf("%s is required", field.label)
-		}
-	}
-	return nil
+	})
 }
 
 // ListModelCallsByTurn returns one turn's calls in start order. A resumed turn
 // keeps the same turn id, so both segments appear here.
 func (s *Store) ListModelCallsByTurn(ctx context.Context, turnID string) ([]ModelCall, error) {
-	turnID = strings.TrimSpace(turnID)
-	if turnID == "" {
-		return nil, errors.New("turn id is required")
-	}
 	var calls []ModelCall
-	if err := s.db.WithContext(ctx).
-		Where("turn_id = ?", turnID).
-		Order("started_at ASC, id ASC").
-		Find(&calls).Error; err != nil {
+	if err := s.listTelemetry(ctx, &calls, "turn_id", turnID, "turn id"); err != nil {
 		return nil, fmt.Errorf("list model calls by turn: %w", err)
 	}
 	return calls, nil
@@ -180,15 +183,8 @@ func (s *Store) ListModelCallsByTurn(ctx context.Context, turnID string) ([]Mode
 
 // ListModelCallsBySession returns a session's calls in start order.
 func (s *Store) ListModelCallsBySession(ctx context.Context, sessionID string) ([]ModelCall, error) {
-	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" {
-		return nil, errors.New("session id is required")
-	}
 	var calls []ModelCall
-	if err := s.db.WithContext(ctx).
-		Where("session_id = ?", sessionID).
-		Order("started_at ASC, id ASC").
-		Find(&calls).Error; err != nil {
+	if err := s.listTelemetry(ctx, &calls, "session_id", sessionID, "session id"); err != nil {
 		return nil, fmt.Errorf("list model calls by session: %w", err)
 	}
 	return calls, nil
@@ -196,18 +192,24 @@ func (s *Store) ListModelCallsBySession(ctx context.Context, sessionID string) (
 
 // ListSpansByTrace returns a trace's spans in start order.
 func (s *Store) ListSpansByTrace(ctx context.Context, traceID string) ([]Span, error) {
-	traceID = strings.TrimSpace(traceID)
-	if traceID == "" {
-		return nil, errors.New("trace id is required")
-	}
 	var spans []Span
-	if err := s.db.WithContext(ctx).
-		Where("trace_id = ?", traceID).
-		Order("started_at ASC, id ASC").
-		Find(&spans).Error; err != nil {
+	if err := s.listTelemetry(ctx, &spans, "trace_id", traceID, "trace id"); err != nil {
 		return nil, fmt.Errorf("list spans by trace: %w", err)
 	}
 	return spans, nil
+}
+
+// listTelemetry fills dest with rows whose column equals value, in start order.
+// column comes only from the callers above, never from user input.
+func (s *Store) listTelemetry(ctx context.Context, dest any, column, value, label string) error {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return fmt.Errorf("%s is required", label)
+	}
+	return s.db.WithContext(ctx).
+		Where(column+" = ?", value).
+		Order("started_at ASC, id ASC").
+		Find(dest).Error
 }
 
 // AggregateModelCalls sums usage and cost per model, agent or session. Cost of
