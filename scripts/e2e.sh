@@ -40,7 +40,8 @@ export LOG_LEVEL=${LOG_LEVEL:-warn}
 # 其余配置原样保留，并让服务从这个临时文件读配置。
 E2E_MODEL=${DEEPSEEK_MODEL:-}
 if [[ -z "$E2E_MODEL" && -f .env ]]; then
-  E2E_MODEL=$(sed -n 's/^[[:space:]]*DEEPSEEK_MODEL[[:space:]]*=[[:space:]]*//p' .env | tail -1 | tr -d '"'"'"' ')
+  # 认 `DEEPSEEK_MODEL=...` 与 `export DEEPSEEK_MODEL=...` 两种写法。
+  E2E_MODEL=$(sed -n 's/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}DEEPSEEK_MODEL[[:space:]]*=[[:space:]]*//p' .env | tail -1 | tr -d '"'"'"' ')
 fi
 if [[ -z "$E2E_MODEL" && -f config.yaml ]]; then
   E2E_MODEL=$(awk '/^deepseek:/ { d = 1; next } /^[A-Za-z_]/ { d = 0 } d && $1 == "model:" { gsub(/"/, "", $2); print $2; exit }' config.yaml)
@@ -63,6 +64,7 @@ telemetry:
 pricing:
   currency: "CNY"
   version: "e2e"
+  # 价格数值与 README / config.yaml 的示例同源，只为了让成本断言非零。
   models:
     - name: "$E2E_MODEL"
       input_cache_hit: 0.5
@@ -160,9 +162,19 @@ fail() {
   exit 1
 }
 
-post_stream() { # path body output
-  curl -sS -N -H 'Content-Type: application/json' -X POST \
-    "http://127.0.0.1:$PORT$1" -d "$2" >"$3"
+post_stream() { # path body output [headers-output]
+  if [[ -n "${4:-}" ]]; then
+    curl -sS -N -H 'Content-Type: application/json' -X POST \
+      -D "$4" "http://127.0.0.1:$PORT$1" -d "$2" >"$3"
+  else
+    curl -sS -N -H 'Content-Type: application/json' -X POST \
+      "http://127.0.0.1:$PORT$1" -d "$2" >"$3"
+  fi
+}
+
+request_id_from() { # headers-file
+  # 响应头里的 X-Request-ID 就是这次请求的请求 ID（SSE 事件里不带 trace_id）。
+  sed -n 's/^[Xx]-[Rr]equest-[Ii][Dd]:[[:space:]]*//p' "$1" | tr -d '\r' | tail -1
 }
 
 sse_extract() { # file mode [event-type field]
@@ -212,8 +224,10 @@ require_nonempty() { # value label
 }
 
 echo "== 场景 A：分析工作区仓库 =="
-post_stream /api/chat/stream '{"content":"请分析工作区中的 demo-app Go 仓库。必须调用 repo_analyzer 子 Agent，输出包含八个二级标题、一个 mermaid 代码块，并用 相对路径:行号 引用真实代码。"}' "$TMP/a.sse"
+post_stream /api/chat/stream '{"content":"请分析工作区中的 demo-app Go 仓库。必须调用 repo_analyzer 子 Agent，输出包含八个二级标题、一个 mermaid 代码块，并用 相对路径:行号 引用真实代码。"}' "$TMP/a.sse" "$TMP/a.headers"
 require_event "$TMP/a.sse" done "场景 A"
+REQUEST_A=$(request_id_from "$TMP/a.headers")
+require_nonempty "$REQUEST_A" "场景 A X-Request-ID"
 SESSION_A=$(sse_field "$TMP/a.sse" session session_id)
 require_nonempty "$SESSION_A" "场景 A session_id"
 TEXT_A=$(sse_text "$TMP/a.sse")
@@ -278,8 +292,31 @@ run_approval reject kept "场景 C 拒绝"
 echo "== 可观测性：用量、trace 与指标 =="
 curl -fsS "http://127.0.0.1:$PORT/api/traces?session_id=$SESSION_A&limit=10" >"$TMP/traces.json" ||
   fail "可观测性: /api/traces 请求失败"
-TRACE_ID=$(python3 - "$TMP/a.sse" "$TMP/traces.json" <<'PY'
-import json, sys
+TRACE_ID=$(python3 - "$TMP/a.sse" "$TMP/traces.json" "$REQUEST_A" <<'PY'
+import hashlib, json, re, sys
+from datetime import datetime
+
+
+def trace_id_for(request_id):
+    """Mirror telemetry.TraceIDFor: a bare 32-hex request ID passes through,
+    anything else is hashed to the 16 bytes the spans table stores."""
+    cleaned = request_id.strip().replace("-", "")
+    if re.fullmatch(r"[0-9a-fA-F]{32}", cleaned) and cleaned != "0" * 32:
+        return cleaned.lower()
+    return hashlib.sha256(request_id.strip().encode()).hexdigest()[:32]
+
+
+def parse_time(raw):
+    """RFC3339Nano → datetime. Go trims trailing zeros in the fraction and
+    Python's fromisoformat only takes 3 or 6 digits before 3.11, so normalize
+    the fraction and the zone first."""
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})", raw)
+    if match is None:
+        sys.exit("unparsable timestamp: %r" % raw)
+    base, fraction, zone = match.groups()
+    fraction = (fraction or "")[:6].ljust(6, "0")
+    return datetime.fromisoformat("%s.%s%s" % (base, fraction, "+00:00" if zone == "Z" else zone))
+
 
 events = []
 with open(sys.argv[1], encoding="utf-8") as fh:
@@ -304,6 +341,8 @@ if missing:
 if not cost["currency"]:
     sys.exit("done cost has no currency: %r" % cost)
 # e2e 的临时配置里一定带价格表，所以这一回合必须计价成功。
+# 价格按「微元/token」量级取值，一次真实回合的 token 数远大于 1，四舍五入后
+# 不可能落到 0，所以下面的正数断言不会因舍入而假失败。
 if cost["unpriced"]:
     sys.exit("done cost is unpriced despite a configured price table: %r" % cost)
 if cost["amount_micros"] <= 0:
@@ -318,10 +357,24 @@ if not items:
 for item in items:
     if not item.get("trace_id") or not item.get("turn_id") or item.get("status") != "ok":
         sys.exit("trace item is incomplete: %r" % item)
-started = [item["started_at"] for item in items]
+# started_at 是 RFC3339Nano，序列化会裁掉小数尾零，必须解析成时间再比。
+started = [parse_time(item["started_at"]) for item in items]
 if started != sorted(started, reverse=True):
-    sys.exit("traces are not newest-first: %r" % started)
-print(items[0]["trace_id"])
+    sys.exit("traces are not newest-first: %r" % [i["started_at"] for i in items])
+
+# 场景 A 的请求 ID 必须真的能查到它自己的 trace —— 只断言「会话里有 trace」
+# 证明不了请求与 trace 的关联。
+request_id = sys.argv[3].strip()
+if not request_id:
+    sys.exit("scenario A did not return an X-Request-ID header")
+wanted = trace_id_for(request_id)
+match = next((item for item in items if item["trace_id"].lower() == wanted), None)
+if match is None:
+    sys.exit(
+        "no trace for scenario A request %r (expected trace_id %r): %r"
+        % (request_id, wanted, [i["trace_id"] for i in items])
+    )
+print(match["trace_id"])
 PY
 ) || fail "可观测性断言失败"
 curl -fsS "http://127.0.0.1:$PORT/api/traces/$TRACE_ID" >"$TMP/detail.json" ||

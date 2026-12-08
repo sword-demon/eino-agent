@@ -143,7 +143,7 @@ Agent 迭代达到上限减一时，下一轮不再暴露工具并追加一条�
 | POST | `/api/chat/resume` | 审批后恢复运行 |
 | GET | `/api/sessions` | 会话分页列表 |
 | GET | `/api/sessions/:id` | 会话详情 |
-| GET | `/api/sessions/:id/messages` | 消息分页（含 `render_events`） |
+| GET | `/api/sessions/:id/messages` | 消息分页（含 `render_events`；assistant 消息另带该回合的 `usage` 与 `cost`） |
 | GET | `/api/sessions/:id/usage` | 会话的 token 用量与成本（按 turn / agent 拆分） |
 | DELETE | `/api/sessions/:id` | 软删除会话 |
 | GET | `/api/cost/summary` | 按 model/agent/session 聚合成本 |
@@ -197,13 +197,13 @@ curl -sS -X DELETE 'http://127.0.0.1:8088/api/sessions/<id>'
 
 ## 可观测性与成本
 
-每个请求都会落一条 trace、每个模型调用都会落一条 `model_calls` 记录，全部写进本地 SQLite；指标通过 `/metrics` 以 Prometheus 文本格式暴露。两者都不依赖外部服务，未配置 OTLP 时也能用。
+三个对话接口（`/api/chat`、`/api/chat/stream`、`/api/chat/resume`）会各落一条 trace，每个模型调用都会落一条 `model_calls` 记录，全部写进本地 SQLite；指标通过 `/metrics` 以 Prometheus 文本格式暴露。两者都不依赖外部服务，未配置 OTLP 时也能用。
 
 ### Trace ID 与 Turn ID
 
-- **Trace ID = 请求 ID**。响应信封里的 `trace_id`、`X-Request-ID` 响应头、SQLite 里 `spans.trace_id` 是同一个值。32 位十六进制（UUID 去横线）直接当作 W3C trace ID；其他形式的 ID 用 SHA-256 派生，因此同一个请求 ID 永远能查回同一条 trace。客户端可以自带 `X-Request-ID` 把链路串起来。
+- **Trace ID = 请求 ID**。响应信封里的 `trace_id` 和 `X-Request-ID` 响应头都是**原始请求 ID**（没带就由服务端生成 UUID）；32 位十六进制（UUID 去横线）原样当作 W3C trace ID，其他形式用 SHA-256 派生后再落库。所以只有 UUID 形式的请求 ID 才满足「信封里的值 == `spans.trace_id`」；派生过的请求 ID 两者不同，但 `GET /api/traces/:trace_id` 两种形式都接受，查询时按同一条规则归一。客户端可以自带 `X-Request-ID` 把链路串起来。
 - **Turn ID = 检查点 ID**。一个回合（一次用户输入到最终回答）一个 turn ID。审批中断后恢复运行时，检查点不变，所以 **turn ID 相同但会产生两条 trace**（中断前一段、恢复后一段）。`/api/traces` 会按请求各列一条，按 `turn_id` 可以合并；`/api/sessions/:id/usage` 的 `turns` 已按 turn 聚合成一行。
-- 只有三个对话接口（`/api/chat`、`/api/chat/stream`、`/api/chat/resume`）会产生 HTTP 根 span、turn span 与模型/tool span；其余接口只计入 HTTP 指标，不落 span。请求在建立 turn 之前就失败（参数校验、会话不存在等）时，已经开出的根 span 会被丢弃，所以这种请求在 `/api/traces` 里查不到。
+- 只有三个对话接口（`/api/chat`、`/api/chat/stream`、`/api/chat/resume`）会产生 HTTP 根 span、turn span 与模型/tool span；其他接口只计入 HTTP 指标，不落 span——`/metrics` 与 `/healthz` 例外，这两个既不计指标也不落 span（否则抓取和探活会淹没真实流量）。请求在建立 turn 之前就失败（参数校验、会话不存在等）时，已经开出的根 span 会被丢弃，所以这种请求在 `/api/traces` 里查不到。
 
 span 名称固定为 `HTTP <method> <route 模板>`、`turn`、`agent.<name>`、`model.call`、`tool.<name>`；属性里只有元数据（token 数、成本、agent/model/tool 名），**不记录 prompt、回答正文或工具载荷**。
 
@@ -232,6 +232,8 @@ pricing:
       input_cache_miss: 2.0
       output: 8.0
 ```
+
+示例数值仅用于演示格式，请按官方价格页填写。`config.yaml` 的注释示例与 `scripts/e2e.sh` 里的临时价格表沿用同一组数值，只为了让 e2e 的成本断言非零。
 
 未配置价格表时服务启动会打印一条 `no pricing configured; model calls will be recorded as unpriced` 警告。
 
@@ -364,7 +366,7 @@ cp .env.example .env   # 填入真实 Key
 - 场景 A：`repo_analyzer` 返回八个二级标题、Mermaid 代码块和 `路径:行号` 引用。
 - 场景 B：同一会话追问 `auth.Login`，回答引用 `auth/auth.go` 行号；追问不存在的支付模块时明确说没有证据。
 - 场景 C：`rm -rf marker.txt` 触发 `interrupt`；批准后文件删除；另一次拒绝后文件保留，两次运行都以 `done` 结束。
-- 可观测性：真实回合的 `done` 事件带 `usage`（四个 token 字段，`total_tokens > 0`）与 `cost`（`amount_micros`/`currency`/`unpriced`，且 `unpriced` 为 false、`amount_micros > 0`）；`/api/traces?session_id=...` 能查到该会话的 trace 且按开始时间倒序；`/api/traces/:trace_id` 返回带 `parent_span_id` 的 span 树；`/metrics` 暴露 `agent_turns_total{status="ok"}`、`model_tokens_total` 与大于 0 的 `cost_micros_total{model="<当前模型>"}`。
+- 可观测性：真实回合的 `done` 事件带 `usage`（四个 token 字段，`total_tokens > 0`）与 `cost`（`amount_micros`/`currency`/`unpriced`，且 `unpriced` 为 false、`amount_micros > 0`）；场景 A 用 `curl -D` 记下响应头 `X-Request-ID`，再断言 `/api/traces?session_id=...` 里存在与该请求 ID 对应的 `trace_id`（即按「请求 ID → trace ID」规则换算后的值），从而证明请求与 trace 真的关联上了；trace 列表按开始时间倒序（解析成时间后比较）；`/api/traces/:trace_id` 返回带 `parent_span_id` 的 span 树；`/metrics` 暴露 `agent_turns_total{status="ok"}`、`model_tokens_total` 与大于 0 的 `cost_micros_total{model="<当前模型>"}`。
 
 脚本从 `./config.yaml` 派生一份临时配置（只替换 `telemetry` 与 `pricing` 两块）并通过 `CONFIG_PATH` 指给服务，其中带一张 `version: "e2e"` 的价格表，模型名取 `DEEPSEEK_MODEL`、`.env` 或 `config.yaml` 里的 `deepseek.model`。所以成本断言不依赖本地是否配了价格，也不会把数据发到 OTLP 后端。
 
@@ -417,7 +419,7 @@ go vet ./...
 
 ## P1 不包含
 
-React 前端与 Markdown/Mermaid 渲染、审批弹窗；RAG（Milvus、embedding、BM25/RRF）；MCP 客户端；Skills；数据库报表子 Agent；**配额（预算上限拦截）**；JWT 与多用户鉴权；etcd 热更新；容器化与 CI/CD；Windows 支持；模型自动重试与故障转移；可观测性告警、Grafana 面板与采样配置。
+React 前端与 Markdown/Mermaid 渲染、审批弹窗；RAG（Milvus、embedding、BM25/RRF）；MCP 客户端；Skills；数据库报表子 Agent；**配额（预算上限拦截）**；JWT 与多用户鉴权；etcd 热更新；容器化与 CI/CD；Windows 支持；模型自动重试与故障转移。
 
 ## 目录
 
