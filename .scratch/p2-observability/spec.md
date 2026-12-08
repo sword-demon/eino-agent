@@ -176,6 +176,7 @@ HTTP 请求 (POST /api/chat/stream)
 ### 7. 写入与失败语义
 
 - 回合内累积在内存；回合结束用一个 SQLite 事务批量写 `model_calls` 与 `spans`。
+- 例外：HTTP 根 span 单独写一次。handler 在写响应之前就 flush 回合，根 span 要带上最终状态码（`http.response.status_code`、5xx 时 `eino.status=error`）就必须等响应写完，因此中间件在 `c.Next()` 之后 `End()` 根 span 并按同一 trace ID 补写一次 `spans`（仅一行）。回合批次已落库才补写；补写失败只记日志。代价：两次写之间进程崩溃时该 trace 缺根 span，接受。
 - 被中断的回合：先 flush 已发生的调用，恢复后继续追加同一个 `turn_id`。
 - 客户端断开：已发生的调用照常落库，turn/agent span 标记 `cancelled`。
 - 幂等重放：不调用模型，不新增记录。

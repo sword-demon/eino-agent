@@ -13,3 +13,5 @@
 - 恢复后的成本按 `turn_id` 聚合，不按 trace；trace 页面看到的是单个请求的半段执行，需要同时按 turn 查询才能看到全貌。
 - `/metrics` 与追踪共用一套 OTel API；换后端只改 exporter 配置。
 - span 只存元数据（模型、token、成本、工具名、状态），不存 prompt 或回复正文。
+- **只有 `/api/chat`、`/api/chat/stream`、`/api/chat/resume` 建 span**，其余接口只计 HTTP 指标。「请求即 trace」适用于会开启回合的请求；其余请求不产生 trace。
+- **HTTP 根 span 与回合 span 分两次写**。handler 在写响应之前就 flush 回合，而根 span 必须带上最终状态码（`http.response.status_code`，5xx 时 `eino.status=error`），所以中间件在 `c.Next()` 之后才 `End()` 它，并按同一 trace ID 补写一次 `spans`。回合批次落库成功后才补写，补写失败只记日志。代价：两次写之间进程崩溃会让该 trace 缺根 span——接受，不做补偿，与「崩溃丢失未 flush 回合」同一取舍。
