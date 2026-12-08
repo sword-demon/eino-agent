@@ -54,6 +54,25 @@ func TestCostRoundsToNearestMicro(t *testing.T) {
 	}
 }
 
+func TestCostSaturatesAtMaxInt64(t *testing.T) {
+	table, err := NewPriceTable("CNY", "v", []PriceEntry{{
+		Name: "overflow", InputCacheMiss: 1e19,
+	}})
+	if err != nil {
+		t.Fatalf("NewPriceTable: %v", err)
+	}
+
+	// 1000 × 1e19 micro-yuan far exceeds int64; the result must saturate
+	// rather than wrap into a negative cost.
+	micros, priced := table.Cost("overflow", Usage{Prompt: 1000})
+	if !priced {
+		t.Fatal("known model was reported as unpriced")
+	}
+	if micros != math.MaxInt64 {
+		t.Fatalf("micros = %d, want %d", micros, int64(math.MaxInt64))
+	}
+}
+
 func TestCostClampsNegativeAndExcessCachedTokens(t *testing.T) {
 	table := newTestTable(t)
 

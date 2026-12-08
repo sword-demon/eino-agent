@@ -145,6 +145,31 @@ func TestSaveTelemetryValidatesRecords(t *testing.T) {
 	}
 }
 
+func TestSaveTelemetryRejectsNegativeValues(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	negativePrompt := newModelCall("call-1", "turn-1", "session-1", "compose", "m", base)
+	negativePrompt.PromptTokens = -1
+	if err := st.SaveTelemetry(ctx, []ModelCall{negativePrompt}, nil); err == nil {
+		t.Fatal("SaveTelemetry accepted negative prompt tokens")
+	}
+
+	negativeCost := newModelCall("call-2", "turn-1", "session-1", "compose", "m", base)
+	negativeCost.CostMicros = microsPtr(-1)
+	if err := st.SaveTelemetry(ctx, []ModelCall{negativeCost}, nil); err == nil {
+		t.Fatal("SaveTelemetry accepted negative cost micros")
+	}
+
+	// An unpriced call is valid: only a present, negative cost is rejected.
+	unpriced := newModelCall("call-3", "turn-1", "session-1", "compose", "m", base)
+	unpriced.CostMicros = nil
+	if err := st.SaveTelemetry(ctx, []ModelCall{unpriced}, nil); err != nil {
+		t.Fatalf("SaveTelemetry rejected a nil cost: %v", err)
+	}
+}
+
 func TestAggregateModelCalls(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)

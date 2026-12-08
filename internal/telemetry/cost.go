@@ -119,7 +119,14 @@ func (t *PriceTable) Cost(model string, usage Usage) (int64, bool) {
 	total := float64(cached)*p.inputCacheHit +
 		float64(missed)*p.inputCacheMiss +
 		float64(completion)*p.output
-	return int64(math.Round(total)), true
+	// Saturate instead of converting an out-of-range float, which yields an
+	// implementation-dependent value (often MinInt64 on amd64) and would make
+	// the persisted cost negative.
+	rounded := math.Round(total)
+	if rounded >= math.MaxInt64 { // float64(math.MaxInt64) is 2^63
+		return math.MaxInt64, true
+	}
+	return int64(rounded), true
 }
 
 func clampTokens(value int) int {

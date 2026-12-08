@@ -147,7 +147,7 @@ func requireFields(fields []struct {
 }
 
 func (c *ModelCall) validate() error {
-	return requireFields([]struct {
+	if err := requireFields([]struct {
 		label string
 		value string
 	}{
@@ -155,7 +155,26 @@ func (c *ModelCall) validate() error {
 		{"trace id", c.TraceID},
 		{"turn id", c.TurnID},
 		{"session id", c.SessionID},
-	})
+	}); err != nil {
+		return err
+	}
+	for _, field := range []struct {
+		label string
+		value int
+	}{
+		{"prompt tokens", c.PromptTokens},
+		{"cached tokens", c.CachedTokens},
+		{"completion tokens", c.CompletionTokens},
+		{"total tokens", c.TotalTokens},
+	} {
+		if field.value < 0 {
+			return fmt.Errorf("%s must not be negative", field.label)
+		}
+	}
+	if c.CostMicros != nil && *c.CostMicros < 0 {
+		return errors.New("cost micros must not be negative")
+	}
+	return nil
 }
 
 func (s *Span) validate() error {
