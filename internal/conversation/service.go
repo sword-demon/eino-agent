@@ -497,16 +497,7 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 	messageID := ""
 	defer func() { flusher.flush(messageID, retErr) }()
 	err = s.chatter.StreamWithHistory(runCtx, history, input.Content, collector.emit(func(event StreamEvent) error {
-		if event.SessionID == "" {
-			event.SessionID = session.ID
-		}
-		// The interrupt leaves the stream before the turn is flushed, so it
-		// reports the usage accumulated so far straight from the recorder.
-		if event.Type == EventInterrupt {
-			usage := usageOf(telemetry.TurnSummary(runCtx))
-			event.Usage = &usage
-		}
-		return emit(event)
+		return emit(annotateEvent(event, session.ID, runCtx))
 	}))
 	if collector.interrupted && ctx.Err() == nil {
 		usage := usageOf(flusher.flush("", nil))
@@ -832,14 +823,7 @@ func (s *Service) Resume(ctx context.Context, input ResumeInput, emit StreamSink
 		Decision: decision,
 		Comment:  comment,
 	}, collector.emit(func(event StreamEvent) error {
-		if event.SessionID == "" {
-			event.SessionID = session.ID
-		}
-		if event.Type == EventInterrupt {
-			usage := usageOf(telemetry.TurnSummary(runCtx))
-			event.Usage = &usage
-		}
-		return emit(event)
+		return emit(annotateEvent(event, session.ID, runCtx))
 	}))
 	if collector.interrupted && ctx.Err() == nil {
 		return nil
@@ -1082,6 +1066,20 @@ func (f *turnFlusher) flush(messageID string, runErr error) telemetry.Summary {
 		f.summary = f.service.flushTurn(f.ctx, messageID, runErr)
 	})
 	return f.summary
+}
+
+// annotateEvent stamps the session id and, for an interrupt, the usage
+// accumulated so far. The interrupt leaves the stream before the turn is
+// flushed, so it reads the recorder directly.
+func annotateEvent(event StreamEvent, sessionID string, runCtx context.Context) StreamEvent {
+	if event.SessionID == "" {
+		event.SessionID = sessionID
+	}
+	if event.Type == EventInterrupt {
+		usage := usageOf(telemetry.TurnSummary(runCtx))
+		event.Usage = &usage
+	}
+	return event
 }
 
 // usageOf converts the recorder summary into the shape clients receive. A

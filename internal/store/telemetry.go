@@ -292,6 +292,28 @@ func (s *Store) AggregateModelCalls(ctx context.Context, query AggregateQuery) (
 	return rows, nil
 }
 
+// SumModelCalls folds already-loaded calls into one aggregate row, applying the
+// same rules as AggregateModelCalls: an unpriced call (no cost) is counted
+// separately instead of adding zero to the sum.
+func SumModelCalls(calls []ModelCall) AggregateRow {
+	row := AggregateRow{ModelCalls: int64(len(calls))}
+	for _, call := range calls {
+		row.PromptTokens += int64(call.PromptTokens)
+		row.CachedTokens += int64(call.CachedTokens)
+		row.CompletionTokens += int64(call.CompletionTokens)
+		row.TotalTokens += int64(call.TotalTokens)
+		if call.CostMicros == nil {
+			row.UnpricedCalls++
+			continue
+		}
+		row.CostMicros += *call.CostMicros
+		if row.Currency == "" {
+			row.Currency = call.Currency
+		}
+	}
+	return row
+}
+
 // ListModelCallsByMessageIDs returns the calls of several assistant messages,
 // keyed by message id. The message list uses it to attach usage in one query
 // instead of one lookup per message.

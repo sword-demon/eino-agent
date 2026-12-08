@@ -24,12 +24,17 @@ const (
 // knows more (turn, trace) but those are internal breakdowns.
 var costGroupBy = map[string]bool{"model": true, "agent": true, "session": true}
 
+// currencyOr falls back to the pricing default so the wire never carries an
+// empty currency.
+func currencyOr(currency string) string {
+	if trimmed := strings.TrimSpace(currency); trimmed != "" {
+		return trimmed
+	}
+	return telemetry.DefaultCurrency
+}
+
 // usageCost converts the conversation layer's turn usage into the wire shape.
 func usageCost(usage conversation.TurnUsage) (dto.Usage, dto.Cost) {
-	currency := strings.TrimSpace(usage.Currency)
-	if currency == "" {
-		currency = telemetry.DefaultCurrency
-	}
 	return dto.Usage{
 		PromptTokens:     usage.PromptTokens,
 		CachedTokens:     usage.CachedTokens,
@@ -37,17 +42,13 @@ func usageCost(usage conversation.TurnUsage) (dto.Usage, dto.Cost) {
 		TotalTokens:      usage.TotalTokens,
 	}, dto.Cost{
 		AmountMicros: usage.CostMicros,
-		Currency:     currency,
+		Currency:     currencyOr(usage.Currency),
 		Unpriced:     usage.Unpriced,
 	}
 }
 
 // aggregateUsageCost converts one aggregated row into the wire shape.
 func aggregateUsageCost(row store.AggregateRow) dto.UsageCost {
-	currency := strings.TrimSpace(row.Currency)
-	if currency == "" {
-		currency = telemetry.DefaultCurrency
-	}
 	return dto.UsageCost{
 		Usage: dto.Usage{
 			PromptTokens:     int(row.PromptTokens),
@@ -57,7 +58,7 @@ func aggregateUsageCost(row store.AggregateRow) dto.UsageCost {
 		},
 		Cost: dto.Cost{
 			AmountMicros: row.CostMicros,
-			Currency:     currency,
+			Currency:     currencyOr(row.Currency),
 			Unpriced:     row.UnpricedCalls > 0,
 		},
 	}
@@ -74,44 +75,49 @@ func (h *handler) requireTelemetry(c *gin.Context) bool {
 	return false
 }
 
-func (h *handler) telemetryFailure(c *gin.Context, action string, err error) {
-	h.logger.Error(action+" failed", "error", err, "request_id", traceID(c))
-	c.JSON(http.StatusOK, dto.Error(dto.CodeInternal, "internal server error", traceID(c)))
-}
-
-func (h *handler) sessionUsage(c *gin.Context) {
+// sessionUsageTarget validates the request and returns the session id, writing
+// the error response itself when it cannot.
+func (h *handler) sessionUsageTarget(c *gin.Context) (string, bool) {
 	if !h.requireTelemetry(c) {
-		return
+		return "", false
 	}
 	sessionID := strings.TrimSpace(c.Param("id"))
 	if sessionID == "" {
 		c.JSON(http.StatusOK, dto.Error(dto.CodeBadRequest, "session id is required", traceID(c)))
-		return
+		return "", false
 	}
 	if h.sessions == nil {
 		h.sessionFailure(c, "session service is not configured", nil)
-		return
+		return "", false
 	}
 	// An unknown session must not look like a session that spent nothing.
 	if _, err := h.sessions.GetSession(c.Request.Context(), conversation.DemoUserID, sessionID); err != nil {
 		h.sessionFailure(c, "get session", err)
+		return "", false
+	}
+	return sessionID, true
+}
+
+func (h *handler) sessionUsage(c *gin.Context) {
+	sessionID, ok := h.sessionUsageTarget(c)
+	if !ok {
 		return
 	}
 
 	ctx := c.Request.Context()
 	totals, err := h.telemetry.AggregateModelCalls(ctx, store.AggregateQuery{GroupBy: "session", SessionID: sessionID})
 	if err != nil {
-		h.telemetryFailure(c, "aggregate session usage", err)
+		h.sessionFailure(c, "aggregate session usage", err)
 		return
 	}
 	turns, err := h.telemetry.AggregateModelCalls(ctx, store.AggregateQuery{GroupBy: "turn", SessionID: sessionID})
 	if err != nil {
-		h.telemetryFailure(c, "aggregate turn usage", err)
+		h.sessionFailure(c, "aggregate turn usage", err)
 		return
 	}
 	agents, err := h.telemetry.AggregateModelCalls(ctx, store.AggregateQuery{GroupBy: "agent", SessionID: sessionID})
 	if err != nil {
-		h.telemetryFailure(c, "aggregate agent usage", err)
+		h.sessionFailure(c, "aggregate agent usage", err)
 		return
 	}
 
@@ -141,48 +147,36 @@ func (h *handler) sessionUsage(c *gin.Context) {
 	c.JSON(http.StatusOK, dto.OK(data, traceID(c)))
 }
 
-func (h *handler) costSummary(c *gin.Context) {
-	if !h.requireTelemetry(c) {
-		return
-	}
+// costSummaryQuery validates group_by and the optional time window, writing the
+// error response itself when they are unusable.
+func costSummaryQuery(c *gin.Context) (string, time.Time, time.Time, bool) {
 	groupBy := strings.TrimSpace(c.DefaultQuery("group_by", "model"))
 	if !costGroupBy[groupBy] {
 		c.JSON(http.StatusOK, dto.Error(dto.CodeBadRequest, "invalid group_by", traceID(c)))
-		return
+		return "", time.Time{}, time.Time{}, false
 	}
 	from, ok := parseTimeQuery(c, "from")
 	if !ok {
-		return
+		return "", time.Time{}, time.Time{}, false
 	}
 	to, ok := parseTimeQuery(c, "to")
 	if !ok {
-		return
+		return "", time.Time{}, time.Time{}, false
 	}
 	if !from.IsZero() && !to.IsZero() && from.After(to) {
 		c.JSON(http.StatusOK, dto.Error(dto.CodeBadRequest, "from must not be after to", traceID(c)))
-		return
+		return "", time.Time{}, time.Time{}, false
 	}
+	return groupBy, from, to, true
+}
 
-	rows, err := h.telemetry.AggregateModelCalls(c.Request.Context(), store.AggregateQuery{
-		GroupBy: groupBy,
-		From:    from,
-		To:      to,
-	})
-	if err != nil {
-		h.telemetryFailure(c, "aggregate cost summary", err)
-		return
-	}
-
-	data := dto.CostSummaryData{
-		From:    strings.TrimSpace(c.Query("from")),
-		To:      strings.TrimSpace(c.Query("to")),
-		GroupBy: groupBy,
-		Groups:  make([]dto.CostGroupRow, 0, len(rows)),
-	}
+// sumRows folds grouped rows into one total plus the per-group wire rows.
+func sumRows(rows []store.AggregateRow) (store.AggregateRow, []dto.CostGroupRow) {
+	groups := make([]dto.CostGroupRow, 0, len(rows))
 	var totals store.AggregateRow
 	var currency string
 	for _, row := range rows {
-		data.ModelCalls += row.ModelCalls
+		totals.ModelCalls += row.ModelCalls
 		totals.PromptTokens += row.PromptTokens
 		totals.CachedTokens += row.CachedTokens
 		totals.CompletionTokens += row.CompletionTokens
@@ -192,7 +186,7 @@ func (h *handler) costSummary(c *gin.Context) {
 		if currency == "" {
 			currency = row.Currency
 		}
-		data.Groups = append(data.Groups, dto.CostGroupRow{
+		groups = append(groups, dto.CostGroupRow{
 			Key:           row.Key,
 			ModelCalls:    row.ModelCalls,
 			UnpricedCalls: row.UnpricedCalls,
@@ -200,8 +194,36 @@ func (h *handler) costSummary(c *gin.Context) {
 		})
 	}
 	totals.Currency = currency
-	data.UsageCost = aggregateUsageCost(totals)
-	c.JSON(http.StatusOK, dto.OK(data, traceID(c)))
+	return totals, groups
+}
+
+func (h *handler) costSummary(c *gin.Context) {
+	if !h.requireTelemetry(c) {
+		return
+	}
+	groupBy, from, to, ok := costSummaryQuery(c)
+	if !ok {
+		return
+	}
+	rows, err := h.telemetry.AggregateModelCalls(c.Request.Context(), store.AggregateQuery{
+		GroupBy: groupBy,
+		From:    from,
+		To:      to,
+	})
+	if err != nil {
+		h.sessionFailure(c, "aggregate cost summary", err)
+		return
+	}
+
+	totals, groups := sumRows(rows)
+	c.JSON(http.StatusOK, dto.OK(dto.CostSummaryData{
+		From:       strings.TrimSpace(c.Query("from")),
+		To:         strings.TrimSpace(c.Query("to")),
+		GroupBy:    groupBy,
+		ModelCalls: totals.ModelCalls,
+		UsageCost:  aggregateUsageCost(totals),
+		Groups:     groups,
+	}, traceID(c)))
 }
 
 // parseTimeQuery reads an optional RFC3339 timestamp; a malformed one is a
@@ -234,15 +256,11 @@ func (h *handler) listTraces(c *gin.Context) {
 	}
 	rows, err := h.telemetry.ListTracesBySession(c.Request.Context(), sessionID, limit)
 	if err != nil {
-		h.telemetryFailure(c, "list traces", err)
+		h.sessionFailure(c, "list traces", err)
 		return
 	}
 	items := make([]dto.TraceItem, 0, len(rows))
 	for _, row := range rows {
-		currency := strings.TrimSpace(row.Currency)
-		if currency == "" {
-			currency = telemetry.DefaultCurrency
-		}
 		items = append(items, dto.TraceItem{
 			TraceID:    row.TraceID,
 			TurnID:     row.TurnID,
@@ -254,7 +272,7 @@ func (h *handler) listTraces(c *gin.Context) {
 			ModelCalls: row.ModelCalls,
 			Cost: dto.Cost{
 				AmountMicros: row.CostMicros,
-				Currency:     currency,
+				Currency:     currencyOr(row.Currency),
 				Unpriced:     row.UnpricedCalls > 0,
 			},
 		})
@@ -273,7 +291,7 @@ func (h *handler) traceDetail(c *gin.Context) {
 	}
 	spans, err := h.telemetry.ListSpansByTrace(c.Request.Context(), traceIDParam)
 	if err != nil {
-		h.telemetryFailure(c, "list spans", err)
+		h.sessionFailure(c, "list spans", err)
 		return
 	}
 	if len(spans) == 0 {
@@ -310,16 +328,22 @@ func buildSpanTree(spans []store.Span) []dto.SpanItem {
 	}
 	tree := make([]dto.SpanItem, 0, len(roots))
 	for _, id := range roots {
-		tree = append(tree, attachChildren(items, children, id))
+		tree = append(tree, attachChildren(items, children, id, make(map[string]bool, len(items))))
 	}
 	return tree
 }
 
-func attachChildren(items map[string]dto.SpanItem, children map[string][]string, id string) dto.SpanItem {
+// attachChildren nests one span's descendants. visited stops a corrupt
+// parent/child cycle from recursing forever.
+func attachChildren(items map[string]dto.SpanItem, children map[string][]string, id string, visited map[string]bool) dto.SpanItem {
 	node := items[id]
 	node.Children = make([]dto.SpanItem, 0, len(children[id]))
+	visited[id] = true
 	for _, childID := range children[id] {
-		node.Children = append(node.Children, attachChildren(items, children, childID))
+		if visited[childID] {
+			continue
+		}
+		node.Children = append(node.Children, attachChildren(items, children, childID, visited))
 	}
 	return node
 }
@@ -369,22 +393,7 @@ func (h *handler) messageUsage(ctx context.Context, messages []store.Message) ma
 	}
 	usage := make(map[string]dto.UsageCost, len(calls))
 	for messageID, group := range calls {
-		row := store.AggregateRow{ModelCalls: int64(len(group))}
-		for _, call := range group {
-			row.PromptTokens += int64(call.PromptTokens)
-			row.CachedTokens += int64(call.CachedTokens)
-			row.CompletionTokens += int64(call.CompletionTokens)
-			row.TotalTokens += int64(call.TotalTokens)
-			if call.CostMicros == nil {
-				row.UnpricedCalls++
-				continue
-			}
-			row.CostMicros += *call.CostMicros
-			if row.Currency == "" {
-				row.Currency = call.Currency
-			}
-		}
-		usage[messageID] = aggregateUsageCost(row)
+		usage[messageID] = aggregateUsageCost(store.SumModelCalls(group))
 	}
 	return usage
 }
