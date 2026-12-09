@@ -48,11 +48,70 @@ if [[ -z "$E2E_MODEL" && -f config.yaml ]]; then
   E2E_MODEL=$(awk '/^deepseek:/ { d = 1; next } /^[A-Za-z_]/ { d = 0 } d && $1 == "model:" { gsub(/"/, "", $2); print $2; exit }' config.yaml)
 fi
 E2E_MODEL=${E2E_MODEL:-deepseek-flash}
+# 场景 F 用：最小 stdio MCP server（纯标准库 JSON-RPC，无第三方依赖）。
+# 握手流程与官方 go-sdk v1.9.1 客户端兼容（已用 probe 验证）：客户端先试
+# server/discover，失败后回退 initialize（2025-11-25）→ notifications/initialized
+# → tools/list → tools/call。脚本必须只往 stdout 写 JSON-RPC 帧。
+cat >"$TMP/mcp-server.py" <<'PY'
+import json, sys
+
+TOOLS = [{
+    "name": "add",
+    "description": "add two numbers and return the sum",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "a": {"type": "number", "description": "first addend"},
+            "b": {"type": "number", "description": "second addend"},
+        },
+        "required": ["a", "b"],
+    },
+}]
+
+def reply(mid, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+
+def error(mid, code, message):
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    for m in (msg if isinstance(msg, list) else [msg]):
+        method = m.get("method", "")
+        mid = m.get("id")
+        if mid is None:
+            continue  # notification: no response
+        if method == "initialize":
+            # 回显客户端请求的版本（客户端只会发它自己支持的版本）。
+            reply(mid, {
+                "protocolVersion": (m.get("params") or {}).get("protocolVersion") or "2025-11-25",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "e2e-mcp", "version": "1.0.0"},
+            })
+        elif method == "tools/list":
+            reply(mid, {"tools": TOOLS})
+        elif method == "tools/call":
+            args = (m.get("params") or {}).get("arguments") or {}
+            s = float(args.get("a", 0)) + float(args.get("b", 0))
+            text = str(int(s)) if s == int(s) else str(s)
+            reply(mid, {"content": [{"type": "text", "text": text}], "isError": False})
+        elif method == "ping":
+            reply(mid, {})
+        else:
+            error(mid, -32601, "method not found: %s" % method)
+PY
+
 export CONFIG_PATH="$TMP/config.yaml"
 {
   if [[ -f config.yaml ]]; then
     awk '
-      /^[A-Za-z_][A-Za-z0-9_]*:/ { skip = ($1 == "telemetry:" || $1 == "pricing:" || $1 == "embedding:") }
+      /^[A-Za-z_][A-Za-z0-9_]*:/ { skip = ($1 == "telemetry:" || $1 == "pricing:" || $1 == "embedding:" || $1 == "mcp:") }
       !skip
     ' config.yaml
   fi
@@ -71,6 +130,17 @@ pricing:
       input_cache_hit: 0.5
       input_cache_miss: 2.0
       output: 8.0
+mcp:
+  servers:
+    # 可达 server：stdio 起 Python MCP 子进程（提供 add 工具）。
+    - name: calc
+      transport: stdio
+      command: python3
+      args: ["$TMP/mcp-server.py"]
+    # 不可达 server：命令不存在 → 启动期降级（connected=false），服务照常起。
+    - name: ghost
+      transport: stdio
+      command: "$TMP/definitely-not-a-command"
 YAML
 } >"$CONFIG_PATH"
 
@@ -640,6 +710,80 @@ else
   echo "（未配置 embedding：跳过语义检索断言，降级链路已通过上面的 BM25 断言验证）"
 fi
 
+echo "== 场景 F：MCP 工具接入与降级 =="
+# 双模式一次跑全：calc（stdio Python MCP server，可达）断言正向链路——
+# 状态端点 connected=true、工具带 <server>_ 前缀、Agent 真实调用 calc_add
+# 并把算式结果写进回答；ghost（命令不存在）断言启动期降级——connected=false、
+# 对话完全不受影响。两种模式都必须 PASS，任何一步失败即退出非零。
+curl -fsS "http://127.0.0.1:$PORT/api/mcp/servers" >"$TMP/mcp-servers.json" ||
+  fail "场景 F: /api/mcp/servers 请求失败"
+python3 - "$TMP/mcp-servers.json" <<'PY' || fail "场景 F: 状态端点断言失败"
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+if data.get("code") != 0:
+    sys.exit("code = %r" % data.get("code"))
+servers = {s.get("name"): s for s in (data.get("data") or {}).get("servers") or []}
+calc = servers.get("calc")
+if not calc:
+    sys.exit("calc missing: %r" % sorted(servers))
+if not calc.get("connected"):
+    sys.exit("calc should be connected: %r" % calc)
+if calc.get("transport") != "stdio":
+    sys.exit("calc transport = %r, want stdio" % calc.get("transport"))
+tools = calc.get("tools") or []
+if "calc_add" not in tools:
+    sys.exit("calc tools = %r, want calc_add (prefixed)" % tools)
+if any(not t.startswith("calc_") for t in tools):
+    sys.exit("calc tools must all carry the calc_ prefix: %r" % tools)
+ghost = servers.get("ghost")
+if not ghost:
+    sys.exit("ghost missing: %r" % sorted(servers))
+if ghost.get("connected"):
+    sys.exit("ghost should be disconnected: %r" % ghost)
+if ghost.get("tools"):
+    sys.exit("ghost should have no tools: %r" % ghost)
+PY
+
+# 正向链路：Agent 真实调用 calc_add 算一个具体算式。MCP 工具只挂在子 Agent
+# 工具集（与 knowledge_search 同层，主 Agent 不持有），所以提问显式路由到
+# project_qa。断言三件事：流里有 name=calc_add 的 tool_call 与 tool_result、
+# tool_result 含正确结果、回答文本含正确结果（模型把工具输出讲给用户）。
+post_stream /api/chat/stream '{"content":"请调用 project_qa 子 Agent，让它用 calc_add 工具计算 1234 加 5678，然后告诉我结果。"}' "$TMP/f.sse"
+require_event "$TMP/f.sse" done "场景 F 调用"
+python3 - "$TMP/f.sse" <<'PY' || fail "场景 F: calc_add 调用断言失败"
+import json, sys
+calls, results = [], []
+for line in open(sys.argv[1], encoding="utf-8"):
+    if not line.startswith("data: "):
+        continue
+    try:
+        event = json.loads(line[6:])
+    except json.JSONDecodeError:
+        continue
+    if event.get("name") != "calc_add":
+        continue
+    if event.get("type") == "tool_call":
+        calls.append(event)
+    elif event.get("type") == "tool_result":
+        results.append(event)
+if not calls:
+    sys.exit("no calc_add tool_call event")
+if not results:
+    sys.exit("no calc_add tool_result event")
+args = calls[0].get("arguments") or ""
+if "1234" not in args or "5678" not in args:
+    sys.exit("calc_add arguments = %r, want 1234 and 5678" % args[:200])
+if not any("6912" in (r.get("result") or "") for r in results):
+    sys.exit("calc_add result = %r, want 6912" % (results[0].get("result") or "")[:300])
+PY
+TEXT_F=$(sse_text "$TMP/f.sse")
+require_nonempty "$TEXT_F" "场景 F 回答"
+grep -q '6912' <<<"$TEXT_F" || fail "场景 F: 回答未包含 calc_add 结果 6912"
+
+# 降级不影响对话：ghost 连不上只是启动期一条 Warn，回合必须正常完成。
+post_stream /api/chat/stream '{"content":"用一句话说明你会分析代码仓库。"}' "$TMP/f-degrade.sse"
+require_event "$TMP/f-degrade.sse" done "场景 F 降级回合"
+
 echo "== 场景 D：配额预算触顶与恢复 =="
 # 配额是进程内 gate（QUOTA_* 在启动时读取，运行中无法热更），且真实模型一回合
 # 至少几千 token，无法在主服务上先设极小预算再放行。所以起一个独立的隔离实例：
@@ -756,4 +900,4 @@ if observed.get("tokens", 0) != summary_tokens:
 PY
 
 echo
-echo "PASS: 五个验收场景与可观测性断言通过"
+echo "PASS: 六个验收场景与可观测性断言通过"
