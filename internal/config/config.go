@@ -35,6 +35,7 @@ const (
 type Config struct {
 	Server    ServerConfig    `mapstructure:"server"`
 	RateLimit RateLimitConfig `mapstructure:"rate_limit"`
+	Quota     QuotaConfig     `mapstructure:"quota"`
 	CORS      CORSConfig      `mapstructure:"cors"`
 	SQLite    SQLiteConfig    `mapstructure:"sqlite"`
 	DeepSeek  DeepSeekConfig  `mapstructure:"deepseek"`
@@ -76,6 +77,16 @@ type RateLimitConfig struct {
 	Enabled bool    `mapstructure:"enabled"`
 	RPS     float64 `mapstructure:"rps"`
 	Burst   int     `mapstructure:"burst"`
+}
+
+// QuotaConfig caps accumulated token and cost usage per period. Usage is read
+// from the model_calls ledger, so a quota limit of zero means "no limit on
+// this dimension"; a disabled quota ignores the limits entirely.
+type QuotaConfig struct {
+	Enabled         bool   `mapstructure:"enabled"`
+	TokenLimit      int64  `mapstructure:"token_limit"`
+	CostLimitMicros int64  `mapstructure:"cost_limit_micros"`
+	Period          string `mapstructure:"period"`
 }
 
 // CORSConfig lists the browser origins allowed to call the API. An empty list
@@ -200,6 +211,10 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("rate_limit.enabled", true)
 	v.SetDefault("rate_limit.rps", 20.0)
 	v.SetDefault("rate_limit.burst", 40)
+	v.SetDefault("quota.enabled", false)
+	v.SetDefault("quota.token_limit", 0)
+	v.SetDefault("quota.cost_limit_micros", 0)
+	v.SetDefault("quota.period", "none")
 	v.SetDefault("cors.allowed_origins", []string{})
 	v.SetDefault("cors.allow_credentials", false)
 	v.SetDefault("cors.max_age", 12*time.Hour)
@@ -277,6 +292,18 @@ func applyEnv(cfg *Config) error {
 	}
 	if cfg.RateLimit.Burst, err = envInt("RATE_LIMIT_BURST", cfg.RateLimit.Burst); err != nil {
 		return err
+	}
+	if cfg.Quota.Enabled, err = envBool("QUOTA_ENABLED", cfg.Quota.Enabled); err != nil {
+		return err
+	}
+	if cfg.Quota.TokenLimit, err = envInt64("QUOTA_TOKEN_LIMIT", cfg.Quota.TokenLimit); err != nil {
+		return err
+	}
+	if cfg.Quota.CostLimitMicros, err = envInt64("QUOTA_COST_LIMIT_MICROS", cfg.Quota.CostLimitMicros); err != nil {
+		return err
+	}
+	if value, ok := os.LookupEnv("QUOTA_PERIOD"); ok {
+		cfg.Quota.Period = value
 	}
 	if cfg.CORS.AllowCredentials, err = envBool("CORS_ALLOW_CREDENTIALS", cfg.CORS.AllowCredentials); err != nil {
 		return err
@@ -443,6 +470,9 @@ func (c *Config) Validate() error {
 			return errors.New("rate_limit burst must be positive when rate limiting is enabled")
 		}
 	}
+	if err := c.validateQuota(); err != nil {
+		return err
+	}
 	if c.CORS.MaxAge < 0 {
 		return errors.New("cors max_age must not be negative")
 	}
@@ -561,6 +591,31 @@ func (c *Config) validateTelemetryAndPricing() error {
 		return err
 	}
 	return c.validatePricing()
+}
+
+// validateQuota rejects quota settings that could never take effect or would
+// cap nothing. While the quota is disabled the limits are ignored, so any
+// values are accepted.
+func (c *Config) validateQuota() error {
+	if !c.Quota.Enabled {
+		return nil
+	}
+	if c.Quota.TokenLimit < 0 {
+		return errors.New("quota token_limit must not be negative")
+	}
+	if c.Quota.CostLimitMicros < 0 {
+		return errors.New("quota cost_limit_micros must not be negative")
+	}
+	if c.Quota.TokenLimit == 0 && c.Quota.CostLimitMicros == 0 {
+		return errors.New("quota needs at least one of token_limit or cost_limit_micros when enabled")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Quota.Period)) {
+	case "none", "daily":
+		c.Quota.Period = strings.ToLower(strings.TrimSpace(c.Quota.Period))
+	default:
+		return fmt.Errorf("quota period %q must be none or daily", c.Quota.Period)
+	}
+	return nil
 }
 
 func (c *Config) validateTelemetry() error {

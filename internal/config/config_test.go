@@ -852,3 +852,91 @@ func TestValidateAllowsZeroRetention(t *testing.T) {
 		t.Fatalf("retention_days=0 should be valid: %v", err)
 	}
 }
+
+func TestLoadQuotaDefaults(t *testing.T) {
+	cfg, err := loadConfig(t, "")
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.Quota.Enabled || cfg.Quota.TokenLimit != 0 || cfg.Quota.CostLimitMicros != 0 ||
+		cfg.Quota.Period != "none" {
+		t.Fatalf("quota defaults = %+v, want disabled with no limits", cfg.Quota)
+	}
+}
+
+func TestLoadParsesQuota(t *testing.T) {
+	cfg, err := loadConfig(t, `
+quota:
+  enabled: true
+  token_limit: 100000
+  cost_limit_micros: 5000000
+  period: daily
+`)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if !cfg.Quota.Enabled || cfg.Quota.TokenLimit != 100000 ||
+		cfg.Quota.CostLimitMicros != 5000000 || cfg.Quota.Period != "daily" {
+		t.Fatalf("quota = %+v", cfg.Quota)
+	}
+}
+
+func TestQuotaEnvOverrides(t *testing.T) {
+	t.Setenv("QUOTA_ENABLED", "true")
+	t.Setenv("QUOTA_TOKEN_LIMIT", "50000")
+	t.Setenv("QUOTA_COST_LIMIT_MICROS", "1000000")
+	t.Setenv("QUOTA_PERIOD", "daily")
+	cfg, err := loadConfig(t, "")
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if !cfg.Quota.Enabled || cfg.Quota.TokenLimit != 50000 ||
+		cfg.Quota.CostLimitMicros != 1000000 || cfg.Quota.Period != "daily" {
+		t.Fatalf("quota = %+v, want env overrides applied", cfg.Quota)
+	}
+}
+
+func TestValidateQuota(t *testing.T) {
+	tests := []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{
+			name:    "negative token limit",
+			extra:   "quota:\n  enabled: true\n  token_limit: -1\n  cost_limit_micros: 100\n",
+			wantErr: "token_limit",
+		},
+		{
+			name:    "negative cost limit",
+			extra:   "quota:\n  enabled: true\n  token_limit: 100\n  cost_limit_micros: -5\n",
+			wantErr: "cost_limit_micros",
+		},
+		{
+			name:    "enabled without any limit",
+			extra:   "quota:\n  enabled: true\n",
+			wantErr: "at least one",
+		},
+		{
+			name:    "unknown period",
+			extra:   "quota:\n  enabled: true\n  token_limit: 100\n  period: weekly\n",
+			wantErr: "period",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := loadConfig(t, tt.extra)
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), tt.wantErr) {
+				t.Fatalf("error = %v, want containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateAllowsQuotaDisabledByDefault(t *testing.T) {
+	// While disabled, limits and an unknown-shaped period are simply ignored:
+	// validation only constrains a quota that can take effect.
+	if _, err := loadConfig(t, "quota:\n  enabled: false\n  token_limit: 100\n"); err != nil {
+		t.Fatalf("quota limits while disabled should be valid: %v", err)
+	}
+}

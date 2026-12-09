@@ -13,6 +13,18 @@ rate_limit:
   rps: 20
   burst: 40
 
+quota:
+  # 预算上限拦截：用量按 model_calls 账本聚合（token 与已计价金额）。
+  # enabled: false 时忽略下面所有字段。两个 limit 至少配置一个。
+  enabled: false
+  # 累计 token 上限；0 表示该维度不设限。
+  token_limit: 0
+  # 累计金额上限，单位微元（1e-6 元）；0 表示该维度不设限。
+  # 未计价（unpriced）的调用按 0 计入金额，只对已计价部分负责。
+  cost_limit_micros: 0
+  # none：不限周期，统计全部历史；daily：本地时区自然日，每天 0 点重置。
+  period: "none"
+
 cors:
   allowed_origins: []
   allow_credentials: false

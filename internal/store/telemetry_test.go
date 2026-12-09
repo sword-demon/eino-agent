@@ -272,6 +272,56 @@ func TestDeleteTelemetryBefore(t *testing.T) {
 	}
 }
 
+func TestSumModelCallUsageWindow(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	inWindow := newModelCall("in-1", "turn-1", "session-1", "compose", "m", base)
+	priced := newModelCall("in-2", "turn-1", "session-1", "compose", "m", base.Add(time.Minute))
+	unpriced := newModelCall("un-1", "turn-2", "session-1", "compose", "m", base.Add(2*time.Minute))
+	unpriced.CostMicros = nil
+	unpriced.Currency = ""
+	unpriced.PriceVersion = ""
+	outside := newModelCall("out-1", "turn-3", "session-1", "compose", "m", base.Add(10*time.Minute))
+	if err := st.SaveTelemetry(ctx, []ModelCall{inWindow, priced, unpriced, outside}, nil); err != nil {
+		t.Fatalf("SaveTelemetry: %v", err)
+	}
+
+	// Zero from/to means unbounded.
+	all, err := st.SumModelCallUsage(ctx, SumQuery{})
+	if err != nil {
+		t.Fatalf("SumModelCallUsage unbounded: %v", err)
+	}
+	if all.TotalTokens != 4400 || all.ModelCalls != 4 {
+		t.Fatalf("unbounded row = %+v", all)
+	}
+
+	// The window is [from, to): calls started exactly at `to` are excluded.
+	from := base.Add(-time.Minute)
+	to := base.Add(5 * time.Minute)
+	window, err := st.SumModelCallUsage(ctx, SumQuery{From: from, To: to})
+	if err != nil {
+		t.Fatalf("SumModelCallUsage window: %v", err)
+	}
+	// in-1 (1100) + in-2 (1100) + un-1 (1100); unpriced counts tokens but 0 cost.
+	if window.TotalTokens != 3300 || window.ModelCalls != 3 {
+		t.Fatalf("window row = %+v, want 3 calls / 3300 tokens", window)
+	}
+	if window.CostMicros != 320 {
+		t.Fatalf("window cost = %d, want 320 (unpriced counts as zero)", window.CostMicros)
+	}
+
+	// A window between the batch and the "outside" call sees nothing.
+	empty, err := st.SumModelCallUsage(ctx, SumQuery{From: to, To: base.Add(9 * time.Minute)})
+	if err != nil {
+		t.Fatalf("SumModelCallUsage empty window: %v", err)
+	}
+	if empty.TotalTokens != 0 || empty.CostMicros != 0 || empty.ModelCalls != 0 {
+		t.Fatalf("empty window row = %+v, want zero values", empty)
+	}
+}
+
 func TestTelemetrySurvivesReopen(t *testing.T) {
 	ctx := context.Background()
 	path := t.TempDir() + "/agent.db"

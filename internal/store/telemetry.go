@@ -66,6 +66,23 @@ type AggregateQuery struct {
 	SessionID string
 }
 
+// SumQuery folds model calls over a time window into one usage row. Zero
+// From/To mean unbounded, which is how the unbounded (period "none") quota
+// window is expressed.
+type SumQuery struct {
+	From time.Time
+	To   time.Time
+}
+
+// UsageTotals is the raw usage the quota checks and the /api/quota status
+// endpoint need: total tokens, summed priced cost (unpriced calls contribute
+// zero), and how many calls the window saw.
+type UsageTotals struct {
+	TotalTokens int64
+	CostMicros  int64
+	ModelCalls  int64
+}
+
 // AggregateRow is one group of aggregated usage and cost. Currency is the
 // currency seen in the group; it is empty when none of its calls was priced.
 type AggregateRow struct {
@@ -290,6 +307,30 @@ func (s *Store) AggregateModelCalls(ctx context.Context, query AggregateQuery) (
 		return nil, fmt.Errorf("aggregate model calls: %w", err)
 	}
 	return rows, nil
+}
+
+// SumModelCallUsage aggregates the model-call ledger over a time window into
+// one usage row. Unpriced calls contribute their tokens but zero cost, so a
+// cost quota only holds priced calls accountable (spec D1). Zero From/To mean
+// unbounded.
+func (s *Store) SumModelCallUsage(ctx context.Context, query SumQuery) (UsageTotals, error) {
+	db := s.db.WithContext(ctx).
+		Model(&ModelCall{}).
+		Select("COALESCE(SUM(total_tokens), 0) AS total_tokens, " +
+			"COALESCE(SUM(cost_micros), 0) AS cost_micros, " +
+			"COUNT(*) AS model_calls")
+	if !query.From.IsZero() {
+		db = db.Where("started_at >= ?", query.From)
+	}
+	if !query.To.IsZero() {
+		db = db.Where("started_at < ?", query.To)
+	}
+
+	var totals UsageTotals
+	if err := db.Scan(&totals).Error; err != nil {
+		return UsageTotals{}, fmt.Errorf("sum model call usage: %w", err)
+	}
+	return totals, nil
 }
 
 // SumModelCalls folds already-loaded calls into one aggregate row, applying the
