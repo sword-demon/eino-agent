@@ -1,10 +1,8 @@
 package mcp_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"log/slog"
 	"os"
 	"strings"
 	"testing"
@@ -35,18 +33,39 @@ func connectedHTTPClient(t *testing.T) *mcp.Client {
 // (echo tool), named "stdio-test".
 func connectedStdioClient(t *testing.T) *mcp.Client {
 	t.Helper()
+	return connectNamedStdioClient(t, "stdio-test")
+}
+
+// connectNamedHTTPClient connects to a freshly-started in-process http test
+// server under the given client-side server name.
+func connectNamedHTTPClient(t *testing.T, name string) *mcp.Client {
+	t.Helper()
+	ts := startHTTPServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	client, err := mcp.NewClient(ctx, mcp.ServerConfig{Name: name, Transport: "http", URL: ts.URL + "/mcp"})
+	if err != nil {
+		t.Fatalf("connect %s: %v", name, err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+// connectNamedStdioClient spawns the stdio helper under the given name.
+func connectNamedStdioClient(t *testing.T, name string) *mcp.Client {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	t.Cleanup(cancel)
 	helper := reexecHelperCommand()
 	client, err := mcp.NewClient(ctx, mcp.ServerConfig{
-		Name:      "stdio-test",
+		Name:      name,
 		Transport: "stdio",
 		Command:   helper.Path,
 		Args:      helper.Args[1:],
 		Env:       append(os.Environ(), "BE_MCP_HELPER=1"),
 	})
 	if err != nil {
-		t.Fatalf("connect stdio: %v", err)
+		t.Fatalf("connect %s: %v", name, err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
 	return client
@@ -75,8 +94,8 @@ func TestBridgeToolsPrefixesAndForwards(t *testing.T) {
 	if info.Name != "calc_add" {
 		t.Fatalf("name = %q, want calc_add (prefix)", info.Name)
 	}
-	if !strings.HasPrefix(info.Desc, "[MCP:calc]") {
-		t.Fatalf("desc = %q, want [MCP:calc] origin header", info.Desc)
+	if !strings.HasPrefix(info.Desc, "[MCP:calc 原工具名 add]") {
+		t.Fatalf("desc = %q, want [MCP:calc 原工具名 add] origin header", info.Desc)
 	}
 
 	// Whitelist filtering: without it both tools bridge.
@@ -99,30 +118,32 @@ func TestBridgeToolsPrefixesAndForwards(t *testing.T) {
 }
 
 func TestBridgeToolsSameNameDifferentServers(t *testing.T) {
-	// The same original tool name on two differently-named servers must
-	// produce two distinct prefixed names — the prefix is the namespace.
+	// The same original tool name ("add") on two differently-named servers
+	// must produce two distinct prefixed names — the prefix is the namespace
+	// and the second registration must not overwrite the first.
 	ctx := context.Background()
-	httpClient := connectedHTTPClient(t) // server name "calc", tool "add"
-	tools, err := mcp.BridgeTools(ctx, httpClient, []string{"add"}, nil)
+
+	first := connectNamedHTTPClient(t, "calc")
+	firstTools, err := mcp.BridgeTools(ctx, first, []string{"add"}, nil)
 	if err != nil {
-		t.Fatalf("bridge http: %v", err)
+		t.Fatalf("bridge calc: %v", err)
 	}
-	info, _ := tools[0].(tool.InvokableTool).Info(ctx)
-	if info.Name != "calc_add" {
-		t.Fatalf("http server name = %q", info.Name)
+	firstInfo, _ := firstTools[0].(tool.InvokableTool).Info(ctx)
+	if firstInfo.Name != "calc_add" {
+		t.Fatalf("calc name = %q, want calc_add", firstInfo.Name)
 	}
 
-	stdioClient := connectedStdioClient(t) // server name "stdio-test", tool "echo"
-	stdioTools, err := mcp.BridgeTools(ctx, stdioClient, nil, nil)
+	second := connectNamedHTTPClient(t, "calc2")
+	secondTools, err := mcp.BridgeTools(ctx, second, []string{"add"}, nil)
 	if err != nil {
-		t.Fatalf("bridge stdio: %v", err)
+		t.Fatalf("bridge calc2: %v", err)
 	}
-	stdioInfo, _ := stdioTools[0].(tool.InvokableTool).Info(ctx)
-	if stdioInfo.Name != "stdio-test_echo" {
-		t.Fatalf("stdio server name = %q, want stdio-test_echo", stdioInfo.Name)
+	secondInfo, _ := secondTools[0].(tool.InvokableTool).Info(ctx)
+	if secondInfo.Name != "calc2_add" {
+		t.Fatalf("calc2 name = %q, want calc2_add", secondInfo.Name)
 	}
-	if stdioInfo.Name == info.Name {
-		t.Fatal("two servers must never produce the same prefixed name")
+	if secondInfo.Name == firstInfo.Name {
+		t.Fatal("two servers exposing the same tool name must collide into distinct prefixed names")
 	}
 }
 
@@ -160,7 +181,7 @@ func TestBridgeToolsErrorDegradesToResult(t *testing.T) {
 	}
 }
 
-func TestBridgeToolsWarnsOnTransportFailure(t *testing.T) {
+func TestBridgeToolsFailsOnClosedClient(t *testing.T) {
 	// A closed client makes GetTools fail: BridgeTools returns the error so
 	// the caller (main wiring) can degrade that one server.
 	client := connectedHTTPClient(t)
@@ -176,17 +197,7 @@ type nonInvokableTool struct{}
 
 func (nonInvokableTool) Info(context.Context) (*mcpsdk.Tool, error) { return nil, nil }
 
-func TestBridgeToolsRejectsNonInvokableGracefully(t *testing.T) {
-	// The skip path is defensive (officialmcp currently always returns
-	// invokable tools); pinned so a future SDK change degrades with a Warn
-	// instead of a panic. Exercise via a fake server name and nil logger.
-	var buf bytes.Buffer
-	logger := slog.New(slog.NewTextHandler(&buf, nil))
-	if logger == nil {
-		t.Fatal("logger setup")
-	}
-	// The real skip branch needs a BaseTool that is not InvokableTool coming
-	// out of GetTools; not reachable through the officialmcp public API, so
-	// only assert the helper path stays covered by package tests.
-	_ = nonInvokableTool{}
-}
+// (The non-InvokableTool skip branch is defensive: officialmcp's public API
+// always returns invokable tools, so it is not reachable through a real
+// server. The Warn-and-skip behaviour stays simple enough to read without a
+// fake-harness test that would only test the fake.)

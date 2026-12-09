@@ -17,12 +17,12 @@ import (
 // description header naming its origin, and the shared observed wrapper so
 // tool_call/tool_result events flow like built-in tools.
 //
-// Tools that do not implement InvokableTool are skipped with a warning — one
-// odd tool must not take down the rest of the server's tools. A nil logger
-// just skips the warning.
+// Tools that do not implement InvokableTool are skipped with a warning; a
+// tool whose schema cannot be read fails the whole server (the agent cannot
+// call it blind). A nil logger just skips the warning.
 func BridgeTools(ctx context.Context, client *Client, whitelist []string, logger *slog.Logger) ([]einoTool.BaseTool, error) {
 	tools, err := officialmcp.GetTools(ctx, &officialmcp.Config{
-		Cli:          client.session,
+		Cli:          client.Session(),
 		ToolNameList: whitelist,
 	})
 	if err != nil {

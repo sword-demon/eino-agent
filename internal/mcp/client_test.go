@@ -20,7 +20,14 @@ import (
 // tools, served over streamable HTTP on an httptest server.
 func startHTTPServer(t *testing.T) *httptest.Server {
 	t.Helper()
-	server := mcpsdk.NewServer(&mcpsdk.Implementation{Name: "test-mcp", Version: "1.0.0"}, nil)
+	return startHTTPServerNamed(t, "test-mcp")
+}
+
+// startHTTPServerNamed is startHTTPServer with a configurable server name,
+// for tests that need two servers presenting the same tool name.
+func startHTTPServerNamed(t *testing.T, name string) *httptest.Server {
+	t.Helper()
+	server := mcpsdk.NewServer(&mcpsdk.Implementation{Name: name, Version: "1.0.0"}, nil)
 	type addArgs struct {
 		A float64 `json:"a" jsonschema:"first addend"`
 		B float64 `json:"b" jsonschema:"second addend"`

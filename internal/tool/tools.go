@@ -170,6 +170,13 @@ type resultMeta struct {
 	Code      int    `json:"code"`
 }
 
+// EncodeError renders one error as the shared tool error envelope. Exported
+// for tool adapters outside this package (MCP bridging) so every tool source
+// degrades with the same JSON shape.
+func EncodeError(code int, message string) string {
+	return encodeError(code, message)
+}
+
 func encodeError(code int, message string) string {
 	data, err := json.Marshal(struct {
 		Error string `json:"error"`
