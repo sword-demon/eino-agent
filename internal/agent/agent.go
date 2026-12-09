@@ -96,7 +96,9 @@ func NewWithSubAgentsAndOptions(ctx context.Context, chatModel model.BaseModel[*
 			return nil, err
 		}
 		childInstruction := strings.TrimSpace(sub.Instruction)
-		if len(sub.Tools) > 0 {
+		// Only sub-agents carrying the workspace read tools get the workspace
+		// instruction; db_report has its own DB-only toolset.
+		if hasAnyToolNamed(ctx, sub.Tools, "project_scan", "project_search", "read_files") {
 			childInstruction += readToolInstruction
 		}
 		childConfig := &adk.ChatModelAgentConfig{
@@ -165,10 +167,19 @@ func NewWithSubAgentsAndOptions(ctx context.Context, chatModel model.BaseModel[*
 }
 
 func hasToolNamed(ctx context.Context, tools []einoTool.BaseTool, name string) bool {
+	return hasAnyToolNamed(ctx, tools, name)
+}
+
+func hasAnyToolNamed(ctx context.Context, tools []einoTool.BaseTool, names ...string) bool {
 	for _, base := range tools {
 		info, err := base.Info(ctx)
-		if err == nil && info != nil && info.Name == name {
-			return true
+		if err != nil || info == nil {
+			continue
+		}
+		for _, name := range names {
+			if info.Name == name {
+				return true
+			}
 		}
 	}
 	return false

@@ -38,7 +38,7 @@ const DBReportInstruction = `你是一个只读的数据库报表助手，查询
 
 要求：
 - 只读：绝不尝试写操作（INSERT/UPDATE/DELETE/DDL 一律会被工具拒绝）。
-- 查询尽量使用聚合（COUNT/SUM/GROUP BY）并加 LIMIT，避免 SELECT * 拉全表；单次最多返回 200 行。
+- 查询尽量使用聚合（COUNT/SUM/GROUP BY）并加 LIMIT，避免 SELECT * 拉全表；单次返回行数有上限，用聚合与 LIMIT 控制结果规模。
 - 金额字段 cost_micros 是微单位（1 元 = 1,000,000），展示时换算为元。
 - 最终输出 Markdown：## 标题、数据表格、简要结论；所有数字必须来自查询结果，不编造。
 - 查不到数据时明确说明「数据库中没有符合条件的记录」。`

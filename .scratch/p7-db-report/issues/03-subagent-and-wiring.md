@@ -19,7 +19,8 @@
 **实现**：
 
 - `internal/agent/prompts.go`：`DBReportInstruction` 固定工作流——先 `db_schema` 再单条 SELECT；只读声明；聚合 + LIMIT（单次最多 200 行）；`cost_micros` 微单位换算（1 元 = 1,000,000）；Markdown 报表（标题/表格/结论）；无数据时明确说明。`prompts_test.go` 固化关键短语。
-- `internal/agent/agent.go`：`subAgentInstruction` 加入 db_report（"查询本服务数据库并生成数据报表"）与路由规则——「数据统计、用量/成本分析或数据库报表 → 必须调用 db_report」。
+- `internal/agent/agent.go`：`subAgentInstruction` 加入 db_report（"查询本服务数据库并生成数据报表"）与路由规则——「数据统计、用量/成本分析或数据库报表 → 必须调用 db_report」。同时修正 `readToolInstruction` 注入条件：只对工具集里真的含有 `project_scan`/`project_search`/`read_files` 的子 Agent 追加，DB-only 的 db_report 不再被灌输 workspace 工具说明。
+- `config.yaml` / `.env.example` 补 `db_report_max_iterations` 示例（默认 10）。
 - `internal/config/config.go`：`AgentConfig.DBReportMaxIterations` 默认 10，env `AGENT_DB_REPORT_MAX_ITERATIONS`，>0 校验；三处配置测试同步（默认 10 / env=6 / YAML=6 / 0 报错）。
 - `cmd/server/main.go`：新增 `openReport(dbPath)` helper（`report.Open` → `report.NewTools` → `[]einoTool.BaseTool` 转换，构造失败 close 回收）；`run()` 中打开 reporter 并 `defer Close`，日志 `db_report sub-agent enabled`；第三个子 Agent `db_report` 只挂这两个 DB 工具，与共享 `subAgentTools` 完全隔离（D4）。
 - `cmd/server/report_test.go`：临时迁移库上 `openReport` 返回 db_schema/db_query 两个工具；缺库文件 fail fast。

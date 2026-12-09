@@ -458,7 +458,9 @@ func openReport(dbPath string) (*report.Reporter, []einoTool.BaseTool, error) {
 	}
 	tools, err := report.NewTools(reporter)
 	if err != nil {
-		_ = reporter.Close()
+		if closeErr := reporter.Close(); closeErr != nil {
+			return nil, nil, fmt.Errorf("%w (close reporter: %v)", err, closeErr)
+		}
 		return nil, nil, err
 	}
 	base := make([]einoTool.BaseTool, len(tools))

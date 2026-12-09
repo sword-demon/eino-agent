@@ -60,6 +60,7 @@ agent:
   max_iterations: 30
   repo_analyzer_max_iterations: 20
   project_qa_max_iterations: 10
+  db_report_max_iterations: 10
 
 tools:
   scan_max_depth: 8

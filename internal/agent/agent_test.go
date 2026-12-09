@@ -9,6 +9,7 @@ import (
 
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
+	einoTool "github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
 
@@ -18,6 +19,25 @@ import (
 
 type stubModel struct {
 	reply string
+}
+
+type namedBaseTool struct{ name string }
+
+func (n namedBaseTool) Info(context.Context) (*schema.ToolInfo, error) {
+	return &schema.ToolInfo{Name: n.name}, nil
+}
+
+func TestHasAnyToolNamed(t *testing.T) {
+	tools := []einoTool.BaseTool{namedBaseTool{name: "db_schema"}, namedBaseTool{name: "db_query"}}
+	if hasAnyToolNamed(context.Background(), tools, "project_scan", "project_search", "read_files") {
+		t.Fatal("DB-only toolset matched workspace tools")
+	}
+	if !hasAnyToolNamed(context.Background(), tools, "db_query") {
+		t.Fatal("failed to match an existing tool name")
+	}
+	if hasAnyToolNamed(context.Background(), nil, "db_query") {
+		t.Fatal("empty toolset matched")
+	}
 }
 
 func (m *stubModel) Generate(context.Context, []*schema.Message, ...model.Option) (*schema.Message, error) {
