@@ -19,7 +19,7 @@
 - 新增「Skills（技能注入）」小节（位置照 MCP 惯例，紧跟「MCP 工具接入」）：SKILL.md 示例（frontmatter name=目录名注释 + 正文定位说明）+ 清单/读取/关闭三段式（启动扫描一次改技能=重启、白名单语义与 `read_max_chars` 截断、无目录零开销关闭）。
 - HTTP API 表加 `GET /api/skills` 行（注明无技能目录时 404）；目录段补 `internal/skill/`；「P1 不包含」移除 Skills，补「Skills 已随 P6 落地」一句。
 
-**GLOSSARY.md**：External Tools 组补 **Skill（技能）** 词条（程序性知识定位，与 **MCP** 的确定性工具互补；交叉引用**子 Agent**）。
+**GLOSSARY.md**：External Tools 组补 **Skill（技能）** 词条（程序性知识定位；交叉引用**子 Agent**）。
 
 **docs/adr/0006-skills-as-scan-once-whitelist-read.md**：照 0005 体例。Considered 记录 D6（自解析 vs YAML 库：两个扁平键不值得依赖）、D3（清单常驻+按需读取 vs 语义检索自动注入：不把 RAG 造第二遍）、D4（白名单 map vs 路径拼接+校验：穿越结构性不可能而非被拦截）、D2（扫描一次 vs watcher）、主 Agent 不持有；Consequences 记录上下文成本固定、坏文件不阻塞、读取语义对齐内置 read（4MB+Redact+截断，无续读游标的取舍）、其余 frontmatter 字段被忽略。
 

@@ -150,10 +150,11 @@ mcp:
 
 在工作区放 `skills/<名称>/SKILL.md`（Claude Code 同款格式），重启后该技能进入两个子 Agent 的「可用技能」清单；模型需要某类任务的步骤与方法论时用 `read_skill` 工具读取正文并照做（见 `docs/adr/0006`）。
 
+下面是 `workspace/skills/go-review/SKILL.md` 的示例（frontmatter 不支持行内注释——`name` 的值必须与目录名完全一致，否则该技能被跳过）：
+
 ```markdown
-<!-- workspace/skills/go-review/SKILL.md -->
 ---
-name: go-review          # 必须与目录名一致
+name: go-review
 description: "评审 Go 代码的步骤与方法论"
 ---
 （正文：给模型看的步骤，按需读取，不占启动上下文）
@@ -161,7 +162,7 @@ description: "评审 Go 代码的步骤与方法论"
 
 - **清单**：`GET /api/skills` 返回已加载技能（name/description）；启动扫描一次，改技能 = 重启服务。frontmatter 只认 `name`/`description` 两个扁平字段；name 与目录名不一致、缺字段或围栏不完整的文件跳过 + Warn，不阻塞启动。
 - **读取**：`read_skill` 只接受清单里已注册的技能名（白名单语义，路径永不来自模型输入）；返回 SKILL.md 全文，超 `read_max_chars` 截断。
-- **关闭**：无 `skills/` 目录时特性整体关闭——无工具、无提示词段、端点 404。
+- **关闭**：零技能（无 `skills/` 目录或目录为空）时特性整体关闭——无工具、无提示词段、端点 404。
 
 ## 终端隔离
 
@@ -213,7 +214,7 @@ description: "评审 Go 代码的步骤与方法论"
 | POST | `/api/rag/index` | （重新）索引工作区（或其子路径），返回 `{files, chunks, skipped, duration_ms}` |
 | GET | `/api/rag/status` | 索引状态 `{indexed_files, chunks, has_embedding, model, dimensions, last_indexed_at}` |
 | GET | `/api/mcp/servers` | MCP 服务器状态 `{name, transport, connected, tools[]}`；未配置 MCP 服务器时该端点不存在（404） |
-| GET | `/api/skills` | 已加载技能清单 `{skills: [{name, description}]}`；无技能目录时该端点不存在（404） |
+| GET | `/api/skills` | 已加载技能清单 `{skills: [{name, description}]}`；零技能时该端点不存在（404） |
 | GET | `/api/traces` | 会话的 trace 列表 |
 | GET | `/api/traces/:trace_id` | 单条 trace 的 span 树 |
 | GET | `/metrics` | Prometheus 指标（无鉴权） |
