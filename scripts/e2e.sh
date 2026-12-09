@@ -844,11 +844,32 @@ QUERY_RESULTS=$(sse_tool_events "$TMP/h.sse" tool_result db_query)
 require_nonempty "$QUERY_RESULTS" "场景 H db_query tool_result"
 grep -q 'E2E-REPORT-MODEL' <<<"$QUERY_RESULTS" ||
   fail "场景 H: db_query 结果缺标记记录，载荷 = $(head -c 300 <<<"$QUERY_RESULTS")"
+# 工作流顺序：db_schema 必须出现在第一条 db_query 之前。
+python3 - "$TMP/h.sse" <<'PY' || fail "场景 H: db_schema 必须先于 db_query"
+import json, sys
+calls = []
+for line in open(sys.argv[1], encoding="utf-8"):
+    if not line.startswith("data: "):
+        continue
+    try:
+        event = json.loads(line[6:])
+    except json.JSONDecodeError:
+        continue
+    if event.get("type") == "tool_call" and event.get("name") in ("db_schema", "db_query"):
+        calls.append(event["name"])
+if "db_schema" not in calls or "db_query" not in calls:
+    sys.exit("missing report calls: %r" % calls)
+if calls.index("db_schema") > calls.index("db_query"):
+    sys.exit("db_query ran before db_schema: %r" % calls)
+PY
+
 TEXT_H=$(sse_text "$TMP/h.sse")
 require_nonempty "$TEXT_H" "场景 H 回答"
 grep -q 'E2E-REPORT-MODEL' <<<"$TEXT_H" ||
   fail "场景 H: 回答未包含标记模型，回答 = $(head -c 300 <<<"$TEXT_H")"
-grep -q '|' <<<"$TEXT_H" || fail "场景 H: 回答不是 Markdown 表格"
+grep 'E2E-REPORT-MODEL' <<<"$TEXT_H" | grep -q '150' ||
+  fail "场景 H: 标记模型行缺总 token 150，回答 = $(head -c 300 <<<"$TEXT_H")"
+grep -qE '\|[[:space:]]*:?-{3,}' <<<"$TEXT_H" || fail "场景 H: 回答缺 Markdown 表格分隔行"
 
 echo "== 场景 D：配额预算触顶与恢复 =="
 # 配额是进程内 gate（QUOTA_* 在启动时读取，运行中无法热更），且真实模型一回合
