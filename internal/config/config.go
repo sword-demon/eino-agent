@@ -281,6 +281,12 @@ func applyEnv(cfg *Config) error {
 	if value, ok := os.LookupEnv("EMBEDDING_API_KEY"); ok {
 		cfg.Embedding.APIKey = value
 	}
+	if value, ok := os.LookupEnv("EMBEDDING_BASE_URL"); ok {
+		cfg.Embedding.BaseURL = value
+	}
+	if value, ok := os.LookupEnv("EMBEDDING_MODEL"); ok {
+		cfg.Embedding.Model = value
+	}
 	if value, ok := os.LookupEnv("SERVER_ADDR"); ok {
 		cfg.Server.Addr = value
 	}

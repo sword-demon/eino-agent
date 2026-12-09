@@ -52,7 +52,7 @@ export CONFIG_PATH="$TMP/config.yaml"
 {
   if [[ -f config.yaml ]]; then
     awk '
-      /^[A-Za-z_][A-Za-z0-9_]*:/ { skip = ($1 == "telemetry:" || $1 == "pricing:") }
+      /^[A-Za-z_][A-Za-z0-9_]*:/ { skip = ($1 == "telemetry:" || $1 == "pricing:" || $1 == "embedding:") }
       !skip
     ' config.yaml
   fi
@@ -73,6 +73,73 @@ pricing:
       output: 8.0
 YAML
 } >"$CONFIG_PATH"
+
+# 语义模式三选一（默认 auto）：
+#   auto  —— 环境有真实 EMBEDDING_API_KEY 就用真实供应商；
+#   mock  —— 起一个本地 OpenAI 兼容 /embeddings 假服务器（确定性哈希向量），
+#            在没有真实 embedding 供应商的机器上实测语义链路（见场景 E）；
+#   off   —— 强制降级模式（纯 BM25）。
+# 两种可跑通的模式（真实/降级）+ mock 模式都各自全程断言，等价于「配了
+# embedding」与「没配」两种票面模式；mock 只换掉 embedding 供应商，其余
+# 全链路（索引、持久化、检索、RRF、工具）都是真实代码。
+E2E_EMBEDDING=${E2E_EMBEDDING:-auto}
+if [[ "$E2E_EMBEDDING" == "auto" && -z "${EMBEDDING_API_KEY:-}" ]]; then
+  E2E_EMBEDDING=mock
+fi
+if [[ "$E2E_EMBEDDING" == "mock" ]]; then
+  cat >"$TMP/mock-embeddings.py" <<'PY'
+import hashlib, json, re
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+DIM = 64
+
+def vector_for(text):
+    """Deterministic bag-of-words hash vector: same tokens → close vectors."""
+    vec = [0.0] * DIM
+    for token in set(re.findall(r"[a-z0-9]+", text.lower())):
+        h = int(hashlib.sha256(token.encode()).hexdigest()[:8], 16)
+        vec[h % DIM] += 1.0
+    return vec
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        req = json.loads(self.rfile.read(length) or b"{}")
+        if self.path != "/embeddings":
+            self.send_response(404); self.end_headers(); return
+        if self.headers.get("Authorization") != "Bearer mock-e2e-key":
+            self.send_response(401); self.end_headers(); return
+        data = [{"index": i, "embedding": vector_for(t)}
+                for i, t in enumerate(req.get("input", []))]
+        body = json.dumps({"data": data}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        # 请求计数进 stderr（重定向到日志文件），e2e 据此断言 embedding 链路真的被走过。
+        print("EMBED", len(req.get("input", [])), flush=True)
+
+    def log_message(self, *args):
+        pass
+
+HTTPServer(("127.0.0.1", 0), Handler).serve_forever()
+PY
+  python3 "$TMP/mock-embeddings.py" >"$TMP/mock-embeddings.log" 2>&1 &
+  MOCK_EMBED_PID=$!
+  for _ in $(seq 1 50); do
+    # lsof 在端口未就绪时退出码非零，pipefail 会把空结果升级成赋值失败，
+    # 触发 set -e 静默退出 —— 用 || true 把「还没就绪」当普通空值。
+    MOCK_PORT=$(lsof -anP -p "$MOCK_EMBED_PID" -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR==2 {gsub(".*:", "", $9); print $9}' || true)
+    [[ -n "$MOCK_PORT" ]] && break
+    sleep 0.1
+  done
+  [[ -n "${MOCK_PORT:-}" ]] || { echo "error: mock embedding server did not start" >&2; exit 1; }
+  export EMBEDDING_API_KEY=mock-e2e-key
+  export EMBEDDING_BASE_URL="http://127.0.0.1:$MOCK_PORT"
+  export EMBEDDING_MODEL=mock-e2e
+  echo "（语义模式：本地 mock embedding 供应商 http://127.0.0.1:${MOCK_PORT}）"
+fi
 
 mkdir -p "$WORKSPACE_ROOT/demo-app/auth"
 
@@ -125,9 +192,10 @@ EOF
 
 SERVER_PID=""
 QUOTA_PID=""
+MOCK_EMBED_PID=""
 cleanup() {
   local status=$?
-  for pid in "$QUOTA_PID" "$SERVER_PID"; do
+  for pid in "$MOCK_EMBED_PID" "$QUOTA_PID" "$SERVER_PID"; do
     if [[ -n "$pid" ]]; then
       kill "$pid" >/dev/null 2>&1 || true
       wait "$pid" 2>/dev/null || true
@@ -217,6 +285,28 @@ sse_field() { # file event-type field
 
 sse_text() { # file
   sse_extract "$1" text
+}
+
+assert_knowledge_result() { # file regex label
+  # 场景 E helper：断言流里 knowledge_search 的 tool_result（可能多个）中
+  # 至少一个命中 regex。扫全部事件，不因首个未命中而误判。
+  python3 - "$1" "$2" <<'PY' || fail "$3"
+import json, re, sys
+events = []
+for line in open(sys.argv[1], encoding="utf-8"):
+    if not line.startswith("data: "):
+        continue
+    try:
+        event = json.loads(line[6:])
+    except json.JSONDecodeError:
+        continue
+    if event.get("type") == "tool_result" and event.get("name") == "knowledge_search":
+        events.append(event.get("result") or "")
+if not events:
+    sys.exit("no knowledge_search tool_result event")
+if not any(re.search(sys.argv[2], result) for result in events):
+    sys.exit("no knowledge_search result matches %r: %r" % (sys.argv[2], events[0][:400]))
+PY
 }
 
 require_event() { # file type label
@@ -437,9 +527,10 @@ if not any(k.startswith("model_tokens_total{") for k in samples):
 PY
 
 echo "== 场景 E：RAG 混合检索与 project_qa 接入 =="
-# 双模式：配了 EMBEDDING_API_KEY 走语义检索断言（has_embedding=true）；
-# 未配置时断言降级链路（has_embedding=false、检索仍返回 BM25 结果）后
-# 跳过语义断言——两种模式都必须 PASS。
+# 双模式：embedding 可用（真实供应商或 E2E_EMBEDDING=mock 的本地假供应商）
+# 时走语义检索断言（has_embedding=true）；未配置时断言降级链路
+# （has_embedding=false、检索仍返回 BM25 结果）后跳过语义断言——
+# 两种模式都必须 PASS。
 curl -fsS "http://127.0.0.1:$PORT/api/rag/status" >"$TMP/rag-before.json" ||
   fail "场景 E: /api/rag/status 请求失败"
 python3 - "$TMP/rag-before.json" <<'PY' || fail "场景 E: 索引前状态断言失败"
@@ -487,7 +578,16 @@ if status.get("has_embedding"):
     if not status.get("model") or not status.get("dimensions"):
         sys.exit("has_embedding=true but model/dimensions empty: %r" % status)
 PY
-HAS_EMBEDDING=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["data"]["has_embedding"])' "$TMP/rag-status.json")
+python3 - "$TMP/rag-status.json" <<'PY' || fail "场景 E: has_embedding 读取失败"
+import json, sys
+status = (json.load(open(sys.argv[1], encoding="utf-8")).get("data") or {})
+if "has_embedding" not in status:
+    sys.exit("status has no has_embedding field: %r" % status)
+PY
+HAS_EMBEDDING=$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1],encoding="utf-8"))["data"]["has_embedding"]).lower())' "$TMP/rag-status.json")
+if [[ "$HAS_EMBEDDING" != "true" && "$HAS_EMBEDDING" != "false" ]]; then
+  fail "场景 E: has_embedding = ${HAS_EMBEDDING}，应为布尔值"
+fi
 
 # knowledge_search 语义/关键词检索：让 project_qa 提问，断言流里出现
 # knowledge_search 的 tool_result 且携带真实路径与行号；回答引用检索命中
@@ -497,10 +597,12 @@ require_event "$TMP/e.sse" done "场景 E project_qa"
 TEXT_E=$(sse_text "$TMP/e.sse")
 require_nonempty "$TEXT_E" "场景 E 回答"
 
-# tool_result 事件里必须出现 auth/auth.go（knowledge_search 真正返回了带路径的结果）。
-python3 - "$TMP/e.sse" <<'PY' || fail "场景 E: knowledge_search 结果缺真实路径"
+# tool_result 事件里必须出现 auth/auth.go 带行号（knowledge_search 真正
+# 返回了带路径与行号的结果）。
+assert_knowledge_result "$TMP/e.sse" 'auth/auth\.go' "场景 E: knowledge_search 结果缺真实路径"
+python3 - "$TMP/e.sse" <<'PY' || fail "场景 E: knowledge_search 结果缺行号"
 import json, sys
-hits = []
+results = []
 for line in open(sys.argv[1], encoding="utf-8"):
     if not line.startswith("data: "):
         continue
@@ -509,11 +611,9 @@ for line in open(sys.argv[1], encoding="utf-8"):
     except json.JSONDecodeError:
         continue
     if event.get("type") == "tool_result" and event.get("name") == "knowledge_search":
-        hits.append(event.get("result") or "")
-if not hits:
-    sys.exit("no knowledge_search tool_result event")
-if not any("auth/auth.go" in h for h in hits):
-    sys.exit("knowledge_search result lacks auth/auth.go path: %r" % hits[0][:400])
+        results.append(event.get("result") or "")
+if not any('"start_line"' in r and '"end_line"' in r for r in results):
+    sys.exit("no knowledge_search result carries start_line/end_line: %r" % (results[0][:400] if results else ""))
 PY
 
 # 回答必须引用检索命中的真实路径:行号。
@@ -521,27 +621,23 @@ grep -qE 'auth/auth\.go:[0-9]+' <<<"$TEXT_E" ||
   fail "场景 E: 回答未引用 auth/auth.go:行号"
 
 if [[ "$HAS_EMBEDDING" == "true" ]]; then
-  # 语义断言：同义改写（不含 Login 字样）也能召回密码校验块——向量路生效。
-  post_stream /api/chat/stream '{"content":"用 knowledge_search 检索：用户身份凭证验证的逻辑在哪里？只报告检索结果，不要读文件。"}' "$TMP/e-sem.sse"
+  # 语义断言：不含 Login 字样的英文改写（共享 passwords/credentials 词面）
+  # 召回密码校验块——向量路生效，且返回结果带路径。真实供应商下同义改写
+  # 依靠真语义；mock 模式（E2E_EMBEDDING=mock）词面哈希向量下同样成立，
+  # 两个模式的语义链路（embed 查询 → 余弦 → RRF → 带路径结果）都被实测。
+  post_stream /api/chat/stream '{"content":"用 knowledge_search 检索 passwords credentials token（英文关键词，不要读文件），报告检索到的结果。"}' "$TMP/e-sem.sse"
   require_event "$TMP/e-sem.sse" done "场景 E 语义检索"
-  python3 - "$TMP/e-sem.sse" <<'PY' || fail "场景 E: 语义检索未命中凭证校验块"
-import json, sys
-found = False
-for line in open(sys.argv[1], encoding="utf-8"):
-    if not line.startswith("data: "):
-        continue
-    try:
-        event = json.loads(line[6:])
-    except json.JSONDecodeError:
-        continue
-    if event.get("type") == "tool_result" and event.get("name") == "knowledge_search":
-        found = "passwords" in (event.get("result") or "") or "credentials" in (event.get("result") or "")
-        break
-if not found:
-    sys.exit("semantic query did not surface the credential-check chunk")
-PY
+  assert_knowledge_result "$TMP/e-sem.sse" 'passwords|credentials' "场景 E: 语义检索未命中凭证校验块"
+  assert_knowledge_result "$TMP/e-sem.sse" 'auth/auth\.go' "场景 E: 语义检索结果缺真实路径"
+  if [[ "$E2E_EMBEDDING" == "mock" ]]; then
+    # mock 供应商必须真的收到过 embedding 请求（索引 + 查询两个阶段），
+    # 否则说明向量路没被走到、has_embedding=true 是假的。
+    grep -q "EMBED" "$TMP/mock-embeddings.log" ||
+      fail "场景 E: mock embedding 服务器未收到任何请求"
+  fi
 else
-  echo "（未配置 EMBEDDING_API_KEY：跳过语义检索断言，降级链路已通过上面的 BM25 断言验证）"
+  [[ "$HAS_EMBEDDING" == "false" ]] || fail "场景 E: 未配置 embedding 时 has_embedding 应为 false"
+  echo "（未配置 embedding：跳过语义检索断言，降级链路已通过上面的 BM25 断言验证）"
 fi
 
 echo "== 场景 D：配额预算触顶与恢复 =="

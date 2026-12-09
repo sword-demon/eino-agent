@@ -163,10 +163,10 @@ Agent 迭代达到上限减一时，下一轮不再暴露工具并追加一条�
 | DELETE | `/api/sessions/:id` | 软删除会话 |
 | GET | `/api/cost/summary` | 按 model/agent/session 聚合成本 |
 | GET | `/api/quota` | 当前配额预算、窗口用量与剩余量（未启用时 `{"enabled":false}`） |
-| GET | `/api/traces` | 会话的 trace 列表 |
-| GET | `/api/traces/:trace_id` | 单条 trace 的 span 树 |
 | POST | `/api/rag/index` | （重新）索引工作区（或其子路径），返回 `{files, chunks, skipped, duration_ms}` |
 | GET | `/api/rag/status` | 索引状态 `{indexed_files, chunks, has_embedding, model, dimensions, last_indexed_at}` |
+| GET | `/api/traces` | 会话的 trace 列表 |
+| GET | `/api/traces/:trace_id` | 单条 trace 的 span 树 |
 | GET | `/metrics` | Prometheus 指标（无鉴权） |
 
 非流式对话：

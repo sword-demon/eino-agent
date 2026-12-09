@@ -53,6 +53,29 @@ embedding:
 	}
 }
 
+func TestEmbeddingEnvOverrides(t *testing.T) {
+	// EMBEDDING_BASE_URL / EMBEDDING_MODEL 覆盖 yaml 同名项（e2e mock 模式
+	// 靠它们把 base_url 指到本地假供应商）。
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("CONFIG_PATH", writeValidConfig(t, dir))
+	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+	t.Setenv("EMBEDDING_API_KEY", "sk-env")
+	t.Setenv("EMBEDDING_BASE_URL", "http://127.0.0.1:9")
+	t.Setenv("EMBEDDING_MODEL", "env-model")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.Embedding.BaseURL != "http://127.0.0.1:9" {
+		t.Fatalf("base_url = %q, want env override", cfg.Embedding.BaseURL)
+	}
+	if cfg.Embedding.Model != "env-model" {
+		t.Fatalf("model = %q, want env override", cfg.Embedding.Model)
+	}
+}
+
 func TestEmbeddingNoAPIKeyIsValid(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)

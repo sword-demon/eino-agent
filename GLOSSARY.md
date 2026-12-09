@@ -80,6 +80,10 @@ _Avoid_: Early return, short-circuit
 
 ### Retrieval
 
+**Retrieval（检索）**:
+按自然语言查询从已索引的仓库**分块**里召回相关内容的能力；本项目用 BM25 与向量两路召回、RRF 融合，以 `knowledge_search` 工具暴露给**子 Agent**。
+_Avoid_: Search（当指语义召回时）, query
+
 **Chunk（分块）**:
 索引前把仓库文件按行窗口（带重叠）切成的检索单元，带真实路径与起止行号；**检索**返回的最小单位。
 _Avoid_: Segment, slice
