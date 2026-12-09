@@ -6,9 +6,9 @@
 #   ./scripts/e2e.sh
 #
 # It starts an isolated server (temporary SQLite DB and workspace), runs the
-# seven acceptance scenarios from the tickets, and asserts the observable
+# eight acceptance scenarios from the tickets, and asserts the observable
 # results — including usage, cost, traces, Prometheus metrics, RAG
-# retrieval, MCP tool calls and skill reads. The server reads a temporary
+# retrieval, MCP tool calls, skill reads and database reports. The server reads a temporary
 # config derived from ./config.yaml
 # that carries an e2e price table, so cost assertions do not depend on the
 # developer's local pricing.
@@ -808,6 +808,48 @@ require_nonempty "$TEXT_G" "场景 G 回答"
 grep -q 'SKILLMARK-E2E-8271' <<<"$TEXT_G" ||
   fail "场景 G: 回答未遵循技能正文的标记短语，回答 = $(head -c 300 <<<"$TEXT_G")"
 
+echo "== 场景 H：数据库报表子 Agent =="
+# 直接往主服务 SQLite 预置一条标记 model_calls 记录（真实库、真实 schema），
+# 再让 db_report 统计各模型调用次数。断言：先 db_schema 后 db_query 的完整
+# 工作流、查询结果携带标记记录、回答用 Markdown 表格呈现。
+python3 - "$SQLITE_PATH" <<'PY' || fail "场景 H: 预置标记记录失败"
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], timeout=5)
+conn.execute(
+    "INSERT OR REPLACE INTO model_calls "
+    "(id, trace_id, turn_id, session_id, message_id, agent, model, prompt_tokens, "
+    " cached_tokens, completion_tokens, total_tokens, cost_micros, currency, "
+    " price_version, status, error_message, started_at, duration_ms) "
+    "VALUES ('e2e-report-call', 'e2e-report-trace', 'e2e-report-turn', 'e2e-report-session', "
+    " NULL, 'db_report', 'E2E-REPORT-MODEL', 100, 0, 50, 150, 1500000, 'CNY', "
+    " 'e2e', 'ok', '', datetime('now'), 1)"
+)
+conn.commit()
+conn.close()
+PY
+
+post_stream /api/chat/stream '{"content":"请调用 db_report 子 Agent，统计 model_calls 表里每个模型（model）的调用次数和总 token（total_tokens），用 Markdown 表格输出。"}' "$TMP/h.sse"
+require_event "$TMP/h.sse" done "场景 H 调用"
+SCHEMA_CALLS=$(sse_tool_events "$TMP/h.sse" tool_call db_schema)
+require_nonempty "$SCHEMA_CALLS" "场景 H db_schema tool_call"
+SCHEMA_RESULTS=$(sse_tool_events "$TMP/h.sse" tool_result db_schema)
+require_nonempty "$SCHEMA_RESULTS" "场景 H db_schema tool_result"
+grep -q 'model_calls' <<<"$SCHEMA_RESULTS" ||
+  fail "场景 H: db_schema 结果缺 model_calls，载荷 = $(head -c 300 <<<"$SCHEMA_RESULTS")"
+QUERY_CALLS=$(sse_tool_events "$TMP/h.sse" tool_call db_query)
+require_nonempty "$QUERY_CALLS" "场景 H db_query tool_call"
+grep -q 'model_calls' <<<"$QUERY_CALLS" ||
+  fail "场景 H: db_query 参数未查询 model_calls，载荷 = $(head -c 300 <<<"$QUERY_CALLS")"
+QUERY_RESULTS=$(sse_tool_events "$TMP/h.sse" tool_result db_query)
+require_nonempty "$QUERY_RESULTS" "场景 H db_query tool_result"
+grep -q 'E2E-REPORT-MODEL' <<<"$QUERY_RESULTS" ||
+  fail "场景 H: db_query 结果缺标记记录，载荷 = $(head -c 300 <<<"$QUERY_RESULTS")"
+TEXT_H=$(sse_text "$TMP/h.sse")
+require_nonempty "$TEXT_H" "场景 H 回答"
+grep -q 'E2E-REPORT-MODEL' <<<"$TEXT_H" ||
+  fail "场景 H: 回答未包含标记模型，回答 = $(head -c 300 <<<"$TEXT_H")"
+grep -q '|' <<<"$TEXT_H" || fail "场景 H: 回答不是 Markdown 表格"
+
 echo "== 场景 D：配额预算触顶与恢复 =="
 # 配额是进程内 gate（QUOTA_* 在启动时读取，运行中无法热更），且真实模型一回合
 # 至少几千 token，无法在主服务上先设极小预算再放行。所以起一个独立的隔离实例：
@@ -924,4 +966,4 @@ if observed.get("tokens", 0) != summary_tokens:
 PY
 
 echo
-echo "PASS: 七个验收场景与可观测性断言通过"
+echo "PASS: 八个验收场景与可观测性断言通过"
