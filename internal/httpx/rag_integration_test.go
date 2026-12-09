@@ -1,6 +1,7 @@
 package httpx_test
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"net/http"
@@ -26,7 +27,7 @@ func newRAGRouter(deps httpx.Deps, indexer *rag.Indexer) http.Handler {
 	return httpx.NewRouter(deps)
 }
 
-func newTestRAGSetup(t *testing.T, files map[string]string) http.Handler {
+func newTestRAGSetup(t *testing.T, files map[string]string) (http.Handler, *rag.Indexer) {
 	t.Helper()
 	st, err := store.Open(":memory:", 1_000_000_000)
 	if err != nil {
@@ -52,11 +53,11 @@ func newTestRAGSetup(t *testing.T, files map[string]string) http.Handler {
 	if err != nil {
 		t.Fatalf("NewIndexer: %v", err)
 	}
-	return newRAGRouter(httpx.Deps{WorkspaceRoot: root, Logger: ragTestLogger()}, indexer)
+	return newRAGRouter(httpx.Deps{WorkspaceRoot: root, Logger: ragTestLogger()}, indexer), indexer
 }
 
 func TestRAGRouterFlow(t *testing.T) {
-	router := newTestRAGSetup(t, map[string]string{
+	router, indexer := newTestRAGSetup(t, map[string]string{
 		"main.go": "package main\n\n// error handling wraps errors\nfunc main() {}\n",
 	})
 
@@ -80,7 +81,27 @@ func TestRAGRouterFlow(t *testing.T) {
 		t.Fatalf("status body = %s", body)
 	}
 
-	// 3. second index is idempotent
+	// 3. retrieval over the freshly indexed content (ticket 14: 全链路含检索)
+	retriever, err := rag.NewRetriever(rag.RetrieverOptions{
+		BM25:   indexer.BM25Index(),
+		Vector: indexer.VectorIndex(),
+		Chunks: indexer.Chunks(),
+	})
+	if err != nil {
+		t.Fatalf("NewRetriever: %v", err)
+	}
+	docs, err := retriever.Retrieve(context.Background(), "error handling")
+	if err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+	if len(docs) == 0 {
+		t.Fatal("retrieval returned no docs after indexing")
+	}
+	if docs[0].MetaData["path"] != "main.go" {
+		t.Fatalf("path = %v, want main.go", docs[0].MetaData["path"])
+	}
+
+	// 4. second index is idempotent
 	w = httptest.NewRecorder()
 	router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/rag/index", strings.NewReader(`{}`)))
 	body = w.Body.String()
@@ -90,7 +111,7 @@ func TestRAGRouterFlow(t *testing.T) {
 }
 
 func TestRAGIndexRejectsOutsidePath(t *testing.T) {
-	router := newTestRAGSetup(t, nil)
+	router, _ := newTestRAGSetup(t, nil)
 
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/rag/index", strings.NewReader(`{"path":"../outside"}`))
@@ -118,7 +139,7 @@ func TestRAGEndpointsWithoutIndexer(t *testing.T) {
 }
 
 func TestRAGIndexSubPath(t *testing.T) {
-	router := newTestRAGSetup(t, map[string]string{
+	router, _ := newTestRAGSetup(t, map[string]string{
 		"pkg/a.go": "package pkg\n\nfunc A() {}\n",
 	})
 

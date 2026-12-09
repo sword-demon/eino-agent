@@ -103,7 +103,7 @@ func TestIndexerRebuildsChangedFileOnly(t *testing.T) {
 	if _, err := idx.Rebuild(context.Background(), ""); err != nil {
 		t.Fatalf("first: %v", err)
 	}
-	changed, err := idx.changes(context.Background())
+	changed, err := idx.changedPaths(context.Background())
 	if err != nil {
 		t.Fatalf("changes: %v", err)
 	}
@@ -115,7 +115,7 @@ func TestIndexerRebuildsChangedFileOnly(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n\nfunc main() { panic(\"changed\") }\n"), 0o644); err != nil {
 		t.Fatalf("rewrite: %v", err)
 	}
-	changed, err = idx.changes(context.Background())
+	changed, err = idx.changedPaths(context.Background())
 	if err != nil {
 		t.Fatalf("changes: %v", err)
 	}

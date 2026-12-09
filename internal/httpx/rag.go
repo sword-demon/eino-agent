@@ -2,8 +2,8 @@ package httpx
 
 import (
 	"context"
+	"errors"
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -29,7 +29,7 @@ func (h *handler) ragIndex(c *gin.Context) {
 	}
 	result, err := h.rag.Rebuild(c.Request.Context(), request.Path)
 	if err != nil {
-		if isRAGPathError(err) {
+		if errors.Is(err, rag.ErrRAGPathOutside) {
 			c.JSON(http.StatusOK, dto.Error(dto.CodeBadRequest, err.Error(), traceID(c)))
 			return
 		}
@@ -56,12 +56,4 @@ func (h *handler) ragStatus(c *gin.Context) {
 		Dimensions:    status.Dimensions,
 		LastIndexedAt: status.LastIndexedAt,
 	}, traceID(c)))
-}
-
-// isRAGPathError reports whether the rebuild error is about a caller-supplied
-// path (client fault, 400) rather than an indexing failure (server fault).
-func isRAGPathError(err error) bool {
-	msg := err.Error()
-	return strings.Contains(msg, "must stay inside the workspace") ||
-		strings.Contains(msg, "must be relative to the workspace root")
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -164,7 +165,7 @@ func (idx *Indexer) Rebuild(ctx context.Context, subPath string) (RebuildResult,
 	}
 	idx.refreshMemory(changed, chunks, vectors)
 
-	idx.indexedFiles = len(idx.filesUnder(base))
+	idx.indexedFiles = idx.indexedFileCount()
 	idx.chunkCount = len(idx.chunks)
 	idx.lastIndexedAt = time.Now().UTC().Format(time.RFC3339)
 	return RebuildResult{
@@ -235,7 +236,7 @@ func (idx *Indexer) changesFor(ctx context.Context, base string) (changed []file
 			return nil
 		}
 		rel = filepath.ToSlash(rel)
-		chunks := ChunkLines(rel, string(data))
+		chunks := ChunkLinesWithLimit(rel, string(data), int64(limits.SearchMaxFileBytes))
 		signature := chunkSignature(chunks)
 		if signature == "" {
 			// Unchunkable (empty/blank) file: nothing to store, and nothing
@@ -259,8 +260,9 @@ func (idx *Indexer) changesFor(ctx context.Context, base string) (changed []file
 	return changed, skipped, nil
 }
 
-// changes exposes the changed-file check for tests and the status endpoint.
-func (idx *Indexer) changes(ctx context.Context) ([]string, error) {
+// changedPaths lists the workspace-relative paths a fresh walk would
+// re-index. Test helper — production callers use Rebuild directly.
+func (idx *Indexer) changedPaths(ctx context.Context) ([]string, error) {
 	changed, _, err := idx.changesFor(ctx, idx.workspaceRoot)
 	if err != nil {
 		return nil, err
@@ -370,15 +372,20 @@ func (idx *Indexer) storedFileHashes(ctx context.Context) (map[string]string, er
 	return hashes, nil
 }
 
-// filesUnder lists the distinct workspace-relative file paths walked from
-// base — used to keep indexed_files accurate for sub-path rebuilds.
-func (idx *Indexer) filesUnder(base string) map[string]bool {
+// indexedFileCount counts the distinct file paths held in memory. It counts
+// the whole index, not just the last rebuild's subtree: indexed_files is a
+// property of the index, whatever subset the latest pass covered.
+func (idx *Indexer) indexedFileCount() int {
 	files := make(map[string]bool)
 	for _, chunk := range idx.chunks {
 		files[chunk.Path] = true
 	}
-	return files
+	return len(files)
 }
+
+// ErrRAGPathOutside marks a caller-supplied index path that leaves the
+// workspace; the HTTP layer maps it to a 400 envelope.
+var ErrRAGPathOutside = errors.New("rag index path must stay inside the workspace")
 
 // resolveSubPath validates a caller-supplied sub-path against the workspace
 // root. Anything outside the workspace is rejected (the HTTP layer surfaces
@@ -386,10 +393,10 @@ func (idx *Indexer) filesUnder(base string) map[string]bool {
 func (idx *Indexer) resolveSubPath(subPath string) (string, error) {
 	clean := filepath.Clean(subPath)
 	if filepath.IsAbs(clean) {
-		return "", fmt.Errorf("rag index path %q must be relative to the workspace root", subPath)
+		return "", fmt.Errorf("%w: %q must be relative to the workspace root", ErrRAGPathOutside, subPath)
 	}
 	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("rag index path %q must stay inside the workspace", subPath)
+		return "", fmt.Errorf("%w: %q", ErrRAGPathOutside, subPath)
 	}
 	return filepath.Join(idx.workspaceRoot, clean), nil
 }
@@ -397,6 +404,12 @@ func (idx *Indexer) resolveSubPath(subPath string) (string, error) {
 // RootHash exposes the workspace identity hash for the status endpoint and
 // the D5 startup check.
 func (idx *Indexer) RootHash() string { return idx.rootHash }
+
+// BM25Index exposes the in-memory BM25 index for retriever assembly.
+func (idx *Indexer) BM25Index() *BM25Index { return idx.bm25 }
+
+// VectorIndex exposes the in-memory vector index for retriever assembly.
+func (idx *Indexer) VectorIndex() *VectorIndex { return idx.vector }
 
 // Chunks exposes the in-memory chunk map so the retriever can be assembled
 // from the same state the indexer maintains. The map is shared by reference:

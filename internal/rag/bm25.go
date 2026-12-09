@@ -8,8 +8,9 @@ import (
 	"unicode"
 )
 
-// maxChunkFileBytes mirrors the search_max_file_bytes tool ceiling: files
-// larger than this are skipped at indexing time, not truncated mid-window.
+// maxChunkFileBytes is the ChunkLines fallback ceiling. The indexing
+// pipeline passes the configured tool limit (SearchMaxFileBytes) through
+// ChunkLinesWithLimit; this constant only guards direct callers.
 const maxChunkFileBytes = 512 << 10
 
 // chunkWindowLines and chunkOverlapLines shape one indexed chunk. 60 lines is
@@ -30,12 +31,19 @@ type Chunk struct {
 	Hash      string
 }
 
-// ChunkLines splits file content into overlapping line windows. Binary
-// content (any NUL byte) and files above maxChunkFileBytes yield no chunks —
-// the same rule the read/search tools apply. Empty or blank-only files also
-// yield none: there is nothing worth retrieving.
+// ChunkLines splits file content into overlapping line windows at the
+// default byte ceiling. Binary content (any NUL byte) and files above the
+// ceiling yield no chunks — the same rule the read/search tools apply.
+// Empty or blank-only files also yield none: there is nothing worth
+// retrieving.
 func ChunkLines(path, content string) []Chunk {
-	if len(content) == 0 || len(content) > maxChunkFileBytes {
+	return ChunkLinesWithLimit(path, content, maxChunkFileBytes)
+}
+
+// ChunkLinesWithLimit is ChunkLines with a caller-supplied file-size ceiling,
+// so the indexing pipeline enforces the same configured limit as the tools.
+func ChunkLinesWithLimit(path, content string, maxFileBytes int64) []Chunk {
+	if len(content) == 0 || int64(len(content)) > maxFileBytes {
 		return nil
 	}
 	if strings.IndexByte(content, 0) >= 0 {

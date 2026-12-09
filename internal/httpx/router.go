@@ -55,9 +55,9 @@ type Deps struct {
 	// Telemetry serves the usage, cost and trace queries. It is optional; when
 	// nil those endpoints report an internal error.
 	Telemetry *store.Store
-	// RAG serves the index and status endpoints. It is optional; when nil
-	// those endpoints report an internal error (main.go wires it whenever
-	// the rag pipeline builds, which is always in practice).
+	// RAG mounts the /api/rag/index and /api/rag/status endpoints. When nil
+	// those endpoints are not registered at all (404) — main.go always wires
+	// it, so the nil case exists only for tests and degraded deployments.
 	RAG ragIndexer
 }
 
