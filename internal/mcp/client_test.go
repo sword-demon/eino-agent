@@ -99,12 +99,12 @@ func TestConnectStdioChildProcess(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	cmd := exec.Command(os.Args[0], "-test.run=TestHelperMCPServer") //nolint:gosec // re-exec of the test binary, standard helper pattern
+	helper := reexecHelperCommand()
 	client, err := mcp.NewClient(ctx, mcp.ServerConfig{
 		Name:      "stdio-test",
 		Transport: "stdio",
-		Command:   cmd.Path,
-		Args:      cmd.Args[1:],
+		Command:   helper.Path,
+		Args:      helper.Args[1:],
 		Env:       append(os.Environ(), "BE_MCP_HELPER=1"),
 	})
 	if err != nil {
@@ -163,4 +163,10 @@ func TestHelperMCPServer(t *testing.T) {
 		os.Exit(1)
 	}
 	os.Exit(0)
+}
+
+// reexecHelperCommand builds the exec command for the stdio helper server
+// (this test binary re-running TestHelperMCPServer in helper mode).
+func reexecHelperCommand() *exec.Cmd {
+	return exec.Command(os.Args[0], "-test.run=TestHelperMCPServer") //nolint:gosec // re-exec of the test binary, standard helper pattern
 }

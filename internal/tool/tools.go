@@ -183,3 +183,12 @@ func encodeError(code int, message string) string {
 
 // Ensure the compile-time error stays meaningful if Eino changes the interface.
 var _ tool.InvokableTool = observed{}
+
+// NewObserved wraps an invokable tool so every invocation emits tool_call and
+// tool_result events under the given display name. It is the exported seam
+// for tool sources outside this package (MCP bridging) that must share the
+// same observation channel — the emitter lives on the context, so a second
+// implementation would split the event stream.
+func NewObserved(invokable tool.InvokableTool, name string) tool.InvokableTool {
+	return observed{InvokableTool: invokable, name: name}
+}
