@@ -1,8 +1,6 @@
 package config_test
 
 import (
-	"fmt"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -13,15 +11,7 @@ func loadWithMCP(t *testing.T, mcpYAML string) (*config.Config, error) {
 	t.Helper()
 	dir := t.TempDir()
 	t.Chdir(dir)
-	t.Setenv("CONFIG_PATH", writeConfig(t, dir, fmt.Sprintf(`
-deepseek:
-  model: deepseek-flash
-workspace:
-  root: %s
-sqlite:
-  path: %s
-%s
-`, filepath.Join(dir, "workspace"), filepath.Join(dir, "data", "agent.db"), mcpYAML)))
+	t.Setenv("CONFIG_PATH", writeConfig(t, dir, validConfigBody(t, dir)+"\n"+mcpYAML))
 	t.Setenv("DEEPSEEK_API_KEY", "test-key")
 	return config.Load()
 }
@@ -47,6 +37,7 @@ mcp:
       transport: stdio
       command: /usr/local/bin/mcp-files
       args: ["--verbose"]
+      env: ["MCP_TOKEN=t"]
       tools: ["read", "list"]
       enabled: false
 `)
@@ -63,7 +54,7 @@ mcp:
 	if !servers[0].IsEnabled() {
 		t.Fatal("first enabled = false, want default true (absent key)")
 	}
-	if servers[1].Command != "/usr/local/bin/mcp-files" || len(servers[1].Args) != 1 {
+	if servers[1].Command != "/usr/local/bin/mcp-files" || len(servers[1].Args) != 1 || len(servers[1].Env) != 1 || servers[1].Env[0] != "MCP_TOKEN=t" {
 		t.Fatalf("second = %+v", servers[1])
 	}
 	if len(servers[1].Tools) != 2 || servers[1].Tools[0] != "read" {

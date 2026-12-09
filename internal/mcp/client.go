@@ -97,11 +97,6 @@ func (c *Client) Session() *mcp.ClientSession {
 	return c.session
 }
 
-// Config returns the server config this client connected to.
-func (c *Client) Config() ServerConfig {
-	return c.config
-}
-
 // Close terminates the session (and the stdio child process, if any).
 func (c *Client) Close() error {
 	if c.session == nil {

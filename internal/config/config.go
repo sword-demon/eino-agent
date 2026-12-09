@@ -76,6 +76,7 @@ type MCPServerConfig struct {
 	Transport string   `mapstructure:"transport"` // stdio | http
 	Command   string   `mapstructure:"command"`   // stdio only
 	Args      []string `mapstructure:"args"`      // stdio only
+	Env       []string `mapstructure:"env"`       // stdio only; KEY=VALUE pairs for the child process
 	URL       string   `mapstructure:"url"`       // http only
 	Tools     []string `mapstructure:"tools"`     // optional whitelist; empty = all
 	Enabled   *bool    `mapstructure:"enabled"`
@@ -679,10 +680,10 @@ func (c *Config) validateEmbedding() error {
 	return nil
 }
 
-// validateMCP checks the optional mcp section. Enabled defaults to true when
-// the key is absent (viper zero value is false, so an absent key and an
-// explicit `enabled: false` are indistinguishable here — both are honored as
-// "disabled", which is the safe default for spawning child processes).
+// validateMCP checks the optional mcp section. Enabled is *bool (see
+// MCPServerConfig): absent defaults to true, an explicit `enabled: false`
+// disables the server. Transport/name/command/url problems fail fast here so
+// a bad declaration never reaches the connection layer.
 func (c *Config) validateMCP() error {
 	seen := make(map[string]bool, len(c.MCP.Servers))
 	for i := range c.MCP.Servers {
