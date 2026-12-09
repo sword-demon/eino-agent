@@ -163,8 +163,12 @@ fail() {
 }
 
 post_stream() { # path body output [headers-output]
+  post_stream_to "http://127.0.0.1:$PORT" "$1" "$2" "$3" "${4:-}"
+}
+
+post_stream_to() { # base-url path body output [headers-output]
   curl -sS -N -H 'Content-Type: application/json' -X POST \
-    -D "${4:-/dev/null}" "http://127.0.0.1:$PORT$1" -d "$2" >"$3"
+    -D "${5:-/dev/null}" "$1$2" -d "$3" >"$4"
 }
 
 request_id_from() { # headers-file
@@ -423,5 +427,137 @@ if not any(k.startswith("model_tokens_total{") for k in samples):
     sys.exit("model_tokens_total missing")
 PY
 
+echo "== 场景 D：配额预算触顶与恢复 =="
+# 配额是进程内状态，预算不来自配置文件而来自 gate 安装时的内存值——重启服务
+# 无法换预算。改为直接对运行中的服务验证：用一个真实回合把账本抬高到超过一个
+# 人为设置的极小窗口上限是不可行的（模型每回合至少几千 token），所以配额场景
+# 通过独立的小型隔离服务验证：同样的二进制、独立端口、独立 SQLite、极小预算。
+E2E_QUOTA_PORT=$((PORT + 1))
+E2E_QUOTA_DB="$TMP/quota-agent.db"
+SERVER_ADDR="127.0.0.1:$E2E_QUOTA_PORT" SQLITE_PATH="$E2E_QUOTA_DB" \
+  WORKSPACE_ROOT="$WORKSPACE_ROOT" CONFIG_PATH="$CONFIG_PATH" LOG_LEVEL=warn \
+  QUOTA_ENABLED=true QUOTA_TOKEN_LIMIT=1 QUOTA_PERIOD=daily \
+  "$TMP/server" >"$TMP/quota-server.log" 2>&1 &
+QUOTA_PID=$!
+cleanup() {
+  local status=$?
+  if [[ -n "$QUOTA_PID" ]]; then
+    kill "$QUOTA_PID" >/dev/null 2>&1 || true
+    wait "$QUOTA_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$SERVER_PID" ]]; then
+    kill "$SERVER_PID" >/dev/null 2>&1 || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  if ((status != 0)); then
+    echo "--- server log ---" >&2
+    tail -80 "$TMP/server.log" >&2 2>/dev/null || true
+    echo "--- quota server log ---" >&2
+    tail -80 "$TMP/quota-server.log" >&2 2>/dev/null || true
+    echo "--- artifacts kept at $TMP ---" >&2
+  else
+    rm -rf "$TMP"
+  fi
+  exit "$status"
+}
+
+QUOTA_READY=0
+for _ in $(seq 1 100); do
+  if curl -fsS "http://127.0.0.1:$E2E_QUOTA_PORT/healthz" >/dev/null 2>&1; then
+    QUOTA_READY=1
+    break
+  fi
+  sleep 0.2
+done
+if ((QUOTA_READY == 0)); then
+  echo "error: quota server did not become ready on port $E2E_QUOTA_PORT" >&2
+  exit 1
+fi
+
+Q="http://127.0.0.1:$E2E_QUOTA_PORT"
+# token_limit=1 时首回合 observed=0 不超限，放行并累计真实 token（真实模型
+# 一回合远大于 1）；第二回合 observed 已超限，被拒。这正是 spec D5 的准入
+# 语义：进行中回合完成，下一回合才拦截。
+curl -fsS "$Q/api/quota" >"$TMP/q0.json" || fail "配额: /api/quota 请求失败"
+python3 - "$TMP/q0.json" <<'PY' || fail "配额: 未启用态断言失败"
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+if data.get("code") != 0:
+    sys.exit("quota code = %r" % data.get("code"))
+status = data.get("data") or {}
+if not status.get("enabled") or status.get("period") != "daily":
+    sys.exit("quota status = %r, want enabled daily" % status)
+if status.get("token_limit") != 1:
+    sys.exit("token_limit = %r, want 1" % status.get("token_limit"))
+PY
+
+post_stream_to "$Q" /api/chat/stream '{"content":"用一句话说明你会分析代码仓库。"}' "$TMP/q1.sse" "$TMP/q1.headers"
+require_event "$TMP/q1.sse" done "场景 D 首回合"
+Q1_TOKENS=$(python3 - "$TMP/q1.sse" <<'PY'
+import json, sys
+for line in open(sys.argv[1], encoding="utf-8"):
+    if line.startswith("data: "):
+        try:
+            event = json.loads(line[6:])
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") == "done":
+            usage = event.get("usage") or {}
+            print(usage.get("total_tokens", 0))
+            break
+PY
+)
+require_nonempty "$Q1_TOKENS" "场景 D 首回合 usage"
+if ((Q1_TOKENS <= 1)); then
+  fail "场景 D: 首回合 token=$Q1_TOKENS，应远大于 1"
+fi
+
+post_stream_to "$Q" /api/chat/stream '{"content":"再随便说一句话。"}' "$TMP/q2.sse"
+require_event "$TMP/q2.sse" error "场景 D 拒绝"
+python3 - "$TMP/q2.sse" <<'PY' || fail "场景 D: 拒绝事件断言失败"
+import json, sys
+rejections = []
+for line in open(sys.argv[1], encoding="utf-8"):
+    if line.startswith("data: "):
+        try:
+            event = json.loads(line[6:])
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") == "error":
+            rejections.append(event)
+if len(rejections) != 1:
+    sys.exit("want exactly one error event, got %d" % len(rejections))
+err = rejections[0]
+if err.get("code") != 429:
+    sys.exit("error code = %r, want 429" % err.get("code"))
+quota = err.get("quota") or {}
+if quota.get("scope") != "global" or quota.get("period") != "daily":
+    sys.exit("quota object = %r" % quota)
+token = quota.get("token") or {}
+if token.get("limit") != 1 or token.get("observed", 0) <= 1:
+    sys.exit("token dimension = %r, want limit 1 with observed > 1" % token)
+if not quota.get("reset_at"):
+    sys.exit("daily rejection must carry reset_at")
+PY
+
+curl -fsS "$Q/api/quota" >"$TMP/q3.json" || fail "配额: 拒绝后 /api/quota 请求失败"
+python3 - "$TMP/q3.json" "$Q1_TOKENS" <<'PY' || fail "配额: 状态断言失败"
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+status = data.get("data") or {}
+observed = status.get("observed") or {}
+if observed.get("model_calls", 0) < 1 or observed.get("tokens", 0) <= 1:
+    sys.exit("observed = %r, want at least one real call" % observed)
+if not status.get("reset_at"):
+    sys.exit("daily status must carry reset_at")
+remaining = status.get("remaining") or {}
+if remaining.get("tokens") != 0:
+    sys.exit("remaining = %r, want 0 after rejection" % remaining)
+PY
+
+curl -fsS "$Q/metrics" >"$TMP/q-metrics.txt" || fail "配额: /metrics 请求失败"
+grep -q '^quota_rejected_total{scope="global"} [1-9]' "$TMP/q-metrics.txt" ||
+  fail "配额: quota_rejected_total 未出现在 /metrics"
+
 echo
-echo "PASS: 三个验收场景与可观测性断言通过"
+echo "PASS: 四个验收场景与可观测性断言通过"

@@ -115,3 +115,7 @@ _Avoid_: Free, unknown
 **Retention（留存清理）**:
 按 `retention_days` 删除过期**模型调用记录**与 **Span** 的后台任务；`0` 表示永久保留。
 _Avoid_: Cleanup, purge job
+
+**Quota（配额）**:
+按时间窗累计的 token 与金额预算，在**回合**启动时检查；超限拒绝新**回合**，进行中的回合完成。与 Rate Limit 的区别：配额是预算累计，限流是瞬时速率。
+_Avoid_: Budget cap, spending limit, throttle

@@ -52,7 +52,7 @@ curl -s http://127.0.0.1:8088/api/version
 
 ## 配置
 
-- `config.yaml`：端口、限流、CORS、SQLite、工作区、历史条数、Agent 迭代上限、工具限制、可观测性（`telemetry`）、价格表（`pricing`）、日志。
+- `config.yaml`：端口、限流、配额（`quota`）、CORS、SQLite、工作区、历史条数、Agent 迭代上限、工具限制、可观测性（`telemetry`）、价格表（`pricing`）、日志。
 - `.env`：`DEEPSEEK_API_KEY` 必填；其余环境变量覆盖 YAML 的同名项。
 - `telemetry` 与 `pricing` **只能**在 `config.yaml` 里配置，没有对应的环境变量。详见「可观测性与成本」。
 - `CONFIG_PATH` 可指定其他 YAML 文件。
@@ -68,6 +68,10 @@ curl -s http://127.0.0.1:8088/api/version
 | `RATE_LIMIT_ENABLED` | `true` | 是否启用按客户端 IP 的令牌桶限流 |
 | `RATE_LIMIT_RPS` | `20` | 每个客户端每秒补充的令牌数 |
 | `RATE_LIMIT_BURST` | `40` | 每个客户端的突发容量 |
+| `QUOTA_ENABLED` | `false` | 是否启用配额（预算上限拦截）；详见「配额（预算上限）」 |
+| `QUOTA_TOKEN_LIMIT` | `0` | 窗口内累计 token 上限；0 表示不设限 |
+| `QUOTA_COST_LIMIT_MICROS` | `0` | 窗口内累计金额上限（微元）；0 表示不设限 |
+| `QUOTA_PERIOD` | `none` | `none` 或 `daily` |
 | `CORS_ALLOWED_ORIGINS` | 空 | 允许的浏览器源，逗号分隔；空表示不启用 CORS |
 | `CORS_ALLOW_CREDENTIALS` | `false` | 是否允许跨域请求携带凭据 |
 | `CORS_MAX_AGE` | `12h` | 预检结果缓存时长 |
@@ -130,9 +134,7 @@ Agent 迭代达到上限减一时，下一轮不再暴露工具并追加一条�
 {"code":0,"message":"ok","data":{},"trace_id":"..."}
 ```
 
-错误码：`0` 成功、`400` 请求非法、`401` 未认证、`403` 越权、`429` 限流、`500` 内部错误、`10000` 未知错误（保留，用于无法归类到上述错误码的失败）。
-
-限流按客户端 IP（TCP 对端地址，不信任 `X-Forwarded-For`）使用令牌桶，默认每秒补充 20 个令牌、突发 40；超限时 HTTP 仍为 200，响应 `code=429` 并带 `Retry-After` 头，`/healthz` 与 `OPTIONS` 预检不计数。CORS 默认关闭；只有 `cors.allowed_origins` 中的源会收到 CORS 响应头，预检请求返回 204。令牌桶是单实例内存态，重启归零；多副本共享配额需要外部存储（如 Redis），P1 未引入。
+错误码：`0` 成功、`400` 请求非法、`401` 未认证、`403` 越权、`429` 限流或配额超限（二者靠响应体区分：限流时 `data` 为空并带 `Retry-After` 头，配额超限时 `data` 携带 `quota` 对象，见「配额（预算上限）」）、`500` 内部错误、`10000` 未知错误（保留，用于无法归类到上述错误码的失败）。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -147,6 +149,7 @@ Agent 迭代达到上限减一时，下一轮不再暴露工具并追加一条�
 | GET | `/api/sessions/:id/usage` | 会话的 token 用量与成本（按 turn / agent 拆分） |
 | DELETE | `/api/sessions/:id` | 软删除会话 |
 | GET | `/api/cost/summary` | 按 model/agent/session 聚合成本 |
+| GET | `/api/quota` | 当前配额预算、窗口用量与剩余量（未启用时 `{"enabled":false}`） |
 | GET | `/api/traces` | 会话的 trace 列表 |
 | GET | `/api/traces/:trace_id` | 单条 trace 的 span 树 |
 | GET | `/metrics` | Prometheus 指标（无鉴权） |
@@ -251,6 +254,7 @@ pricing:
 | `model_tokens_total` | counter | `agent`、`model`、`kind`（`prompt`/`cached`/`completion`） |
 | `model_call_duration_seconds` | histogram | `agent`、`model` |
 | `cost_micros_total` | counter | `agent`、`model` |
+| `quota_rejected_total` | counter | `scope`（恒为 `global`） |
 | `tool_calls_total` | counter | `name`、`status` |
 | `tool_call_duration_seconds` | histogram | `name` |
 
@@ -298,6 +302,43 @@ curl -sS 'http://127.0.0.1:8088/api/traces/<trace_id>'
 `telemetry.retention_days` 控制 `model_calls` 与 `spans` 的保留天数：服务启动时清理一次，之后每 24 小时一次；`0` 表示永久保留、不做清理。清理失败只记日志，不影响服务。
 
 `telemetry.otlp_trace_endpoint` 留空时 trace 只落 SQLite；填 http(s) 地址（如 `http://127.0.0.1:4318/v1/traces`）会同时导出到 OTLP/HTTP 后端。导出失败按批次各记一条 `otlp trace export failed` 警告（批次由 OTel batch processor 决定，不是整个进程只记一条）——span 已经落在本地，采集器挂掉不影响请求。
+
+### 配额（预算上限）
+
+配额在**回合启动时**检查累计用量，超限后拒绝**新**回合，已开始的回合不受影响（进行中回合完成并正常落账）。它与限流的区别：限流管瞬时速率（每秒几个请求），配额管累计预算（总共花多少 token / 多少钱）。
+
+`config.yaml` 的 `quota` 块（环境变量 `QUOTA_*` 同名覆盖）：
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `false` | 关闭时忽略其余字段 |
+| `token_limit` | `0` | 窗口内累计 token 上限；`0` 表示该维度不设限 |
+| `cost_limit_micros` | `0` | 窗口内累计金额上限（微元，1e-6 元）；未定价（unpriced）调用按 0 计入金额，只对已定价部分负责 |
+| `period` | `none` | `none` 不限周期（统计全部历史）；`daily` 为本地时区自然日，每天 0 点重置 |
+
+启用时两个 limit 至少配置一个，负数或未知 `period` 启动即失败。
+
+用量直接聚合 `model_calls` 账本（与 `/api/cost/summary`、会话 usage 同一数据源），不建新表；`retention_days` 清掉旧记录后窗口用量随之下降。超限拒绝的响应与非流式信封同形，`code=429`、`data` 携带 `quota` 对象：
+
+```json
+{
+  "code": 429,
+  "message": "quota exceeded: daily; token 1234/1000",
+  "data": {
+    "scope": "global",
+    "period": "daily",
+    "token": {"limit": 1000, "observed": 1234},
+    "reset_at": "2026-12-10T00:00:00+08:00"
+  }
+}
+```
+
+流式拒绝则发一个 `error` SSE 事件（`code=429`、`quota` 字段同上）后关闭连接。两条规则的例外：
+
+- **幂等重放不检查配额**：命中已存储结果时直接回放，不新增成本，也不拒绝。
+- **进行中回合不被打断**：检查只在回合启动时做一次；回合中超支不会中断已计费的工作。
+
+`GET /api/quota` 返回当前预算、窗口内已用量（`observed`：tokens / cost_micros / model_calls）、剩余量（`remaining`）与每日重置时刻（`reset_at`，仅 `daily`）；未启用时只返回 `{"enabled":false}`。拒绝次数出现在 `/metrics` 的 `quota_rejected_total{scope="global"}`。配额检查在账本读取失败时**放行**（fail open）并记 Warn 日志——配额是保护机制，不允许在故障时把服务锁死。当前配额域是全局单用户；多用户按 `user_id` 分域是后续工作。
 
 ### 已知限制（可观测性）
 
@@ -419,7 +460,7 @@ go vet ./...
 
 ## P1 不包含
 
-React 前端与 Markdown/Mermaid 渲染、审批弹窗；RAG（Milvus、embedding、BM25/RRF）；MCP 客户端；Skills；数据库报表子 Agent；**配额（预算上限拦截）**；JWT 与多用户鉴权；etcd 热更新；容器化与 CI/CD；Windows 支持；模型自动重试与故障转移。
+React 前端与 Markdown/Mermaid 渲染、审批弹窗；RAG（Milvus、embedding、BM25/RRF）；MCP 客户端；Skills；数据库报表子 Agent；JWT 与多用户鉴权（配额已按全局单用户落地，见「配额（预算上限）」，多用户分域随 JWT 一起做）；etcd 热更新；容器化与 CI/CD；Windows 支持；模型自动重试与故障转移。
 
 ## 目录
 
