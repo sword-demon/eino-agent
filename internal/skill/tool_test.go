@@ -118,6 +118,40 @@ func TestReadSkillTruncates(t *testing.T) {
 	}
 }
 
+func TestReadSkillBadJSONDegrades(t *testing.T) {
+	dir := t.TempDir()
+	s := writeSkillFull(t, dir, "real", "r", "body")
+	invokable, err := NewSkillTool([]Skill{s}, 10000)
+	if err != nil {
+		t.Fatalf("build tool: %v", err)
+	}
+	// 非法 JSON 参数：observed 包装必须降级为错误信封，不能 error 出 run。
+	raw, err := invokable.InvokableRun(context.Background(), `{"name":`)
+	if err != nil {
+		t.Fatalf("run: %v — bad JSON must degrade, not error", err)
+	}
+	var envelope struct {
+		Error string `json:"error"`
+		Code  int    `json:"code"`
+	}
+	if err := json.Unmarshal([]byte(raw), &envelope); err != nil {
+		t.Fatalf("decode %q: %v", raw, err)
+	}
+	if envelope.Code == 0 || envelope.Error == "" {
+		t.Fatalf("envelope = %+v, want error envelope", envelope)
+	}
+}
+
+func TestNewSkillToolRejectsNonPositiveLimit(t *testing.T) {
+	dir := t.TempDir()
+	s := writeSkillFull(t, dir, "real", "r", "body")
+	for _, limit := range []int{0, -1} {
+		if _, err := NewSkillTool([]Skill{s}, limit); err == nil {
+			t.Fatalf("limit %d: want fail-fast error", limit)
+		}
+	}
+}
+
 func TestReadSkillFileRemoved(t *testing.T) {
 	dir := t.TempDir()
 	s := writeSkillFull(t, dir, "gone", "g", "body")
