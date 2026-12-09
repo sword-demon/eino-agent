@@ -25,6 +25,7 @@ import (
 	"eino-agent/internal/httpx"
 	"eino-agent/internal/mcp"
 	"eino-agent/internal/rag"
+	"eino-agent/internal/report"
 	"eino-agent/internal/skill"
 	"eino-agent/internal/store"
 	"eino-agent/internal/telemetry"
@@ -253,6 +254,20 @@ func run() error {
 		logger.Info("skills loaded", "count", len(skillList))
 	}
 
+	// db_report wiring (P7): a second read-only connection to the same SQLite
+	// file. The DB tools go only to the db_report sub-agent (D4); the shared
+	// subAgentTools never gain SQL capability.
+	reporter, dbReportTools, err := openReport(cfg.SQLite.Path)
+	if err != nil {
+		return fmt.Errorf("build db report tools: %w", err)
+	}
+	defer func() {
+		if err := reporter.Close(); err != nil {
+			logger.Warn("close report database", "error", err)
+		}
+	}()
+	logger.Info("db_report sub-agent enabled")
+
 	mainAgent, err := agent.NewWithSubAgentsAndOptions(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations, mainTools, agent.Options{
 		CheckPointStore: st.Checkpoints(),
 		ApprovalStore:   st,
@@ -270,6 +285,13 @@ func run() error {
 			Instruction:   agent.ProjectQAInstruction + skillSection(skills),
 			MaxIterations: cfg.Agent.ProjectQAMaxIterations,
 			Tools:         subAgentTools,
+		},
+		agent.SubAgent{
+			Name:          "db_report",
+			Description:   "查询本服务数据库并生成数据报表（只读 SQL）",
+			Instruction:   agent.DBReportInstruction,
+			MaxIterations: cfg.Agent.DBReportMaxIterations,
+			Tools:         dbReportTools,
 		},
 	)
 	if err != nil {
@@ -425,6 +447,25 @@ func skillSection(registry *skill.Registry) string {
 		return ""
 	}
 	return skill.Names(registry.List())
+}
+
+// openReport opens the read-only reporter and builds the db_report toolset.
+// The caller owns the reporter and must close it.
+func openReport(dbPath string) (*report.Reporter, []einoTool.BaseTool, error) {
+	reporter, err := report.Open(dbPath, report.Options{})
+	if err != nil {
+		return nil, nil, err
+	}
+	tools, err := report.NewTools(reporter)
+	if err != nil {
+		_ = reporter.Close()
+		return nil, nil, err
+	}
+	base := make([]einoTool.BaseTool, len(tools))
+	for i, tool := range tools {
+		base[i] = tool
+	}
+	return reporter, base, nil
 }
 
 // connectMCPServers connects every enabled server and bridges its tools.

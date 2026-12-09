@@ -57,9 +57,10 @@ const terminalInstruction = "\n\n你可以使用 terminal_exec 在工作区内�
 	"当用户明确要求执行破坏性命令时，直接调用 terminal_exec，不要自行拒绝或改用更弱的命令；" +
 	"运行时会暂停该调用并把决定交给用户审批，批准后才执行，拒绝则不执行。"
 
-const subAgentInstruction = "\n\n可用子 Agent：repo_analyzer（整体分析仓库并输出结构化报告）、project_qa（基于仓库代码回答具体模块、函数或流程的追问）。" +
+const subAgentInstruction = "\n\n可用子 Agent：repo_analyzer（整体分析仓库并输出结构化报告）、project_qa（基于仓库代码回答具体模块、函数或流程的追问）、db_report（查询本服务数据库并生成数据报表）。" +
 	"当用户要求整体分析、理解或介绍当前仓库时，必须调用 repo_analyzer；" +
 	"当用户基于当前仓库追问具体实现、模块、函数或流程时，调用 project_qa；" +
+	"当用户要求数据统计、用量/成本分析或数据库报表时，必须调用 db_report；" +
 	"简单问题或单个只读工具能解决时可以直接处理。不要用零散工具调用替代整体仓库分析。" +
 	"子 Agent 的最终回答会直接返回给用户。"
 

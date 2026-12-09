@@ -70,6 +70,7 @@ sqlite:
 	t.Setenv("CORS_ALLOWED_ORIGINS", "http://localhost:5173, https://example.com")
 	t.Setenv("CORS_ALLOW_CREDENTIALS", "true")
 	t.Setenv("CORS_MAX_AGE", "1h")
+	t.Setenv("AGENT_DB_REPORT_MAX_ITERATIONS", "6")
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -139,6 +140,9 @@ sqlite:
 	}
 	if cfg.Agent.ProjectQAMaxIterations != 10 {
 		t.Fatalf("project qa max iterations = %d, want 10", cfg.Agent.ProjectQAMaxIterations)
+	}
+	if cfg.Agent.DBReportMaxIterations != 6 {
+		t.Fatalf("db report max iterations = %d, want 6", cfg.Agent.DBReportMaxIterations)
 	}
 	if cfg.Tools.TerminalTimeoutSeconds != 10 {
 		t.Fatalf("terminal timeout = %d, want 10", cfg.Tools.TerminalTimeoutSeconds)
@@ -273,6 +277,9 @@ func TestLoadUsesDefaultsWhenDefaultConfigFileIsMissing(t *testing.T) {
 	}
 	if cfg.Agent.ProjectQAMaxIterations != 10 {
 		t.Fatalf("project qa max iterations = %d, want default 10", cfg.Agent.ProjectQAMaxIterations)
+	}
+	if cfg.Agent.DBReportMaxIterations != 10 {
+		t.Fatalf("db report max iterations = %d, want default 10", cfg.Agent.DBReportMaxIterations)
 	}
 	if cfg.Tools.TerminalTimeoutSeconds != 10 {
 		t.Fatalf("terminal timeout = %d, want default 10", cfg.Tools.TerminalTimeoutSeconds)
@@ -442,6 +449,7 @@ agent:
   max_iterations: 9
   repo_analyzer_max_iterations: 7
   project_qa_max_iterations: 5
+  db_report_max_iterations: 6
 `, workspace, filepath.Join(dir, "data", "agent.db"))))
 	t.Setenv("DEEPSEEK_API_KEY", "test-key")
 
@@ -458,6 +466,9 @@ agent:
 	if cfg.Agent.ProjectQAMaxIterations != 5 {
 		t.Fatalf("project qa max iterations = %d, want 5", cfg.Agent.ProjectQAMaxIterations)
 	}
+	if cfg.Agent.DBReportMaxIterations != 6 {
+		t.Fatalf("db report max iterations = %d, want 6", cfg.Agent.DBReportMaxIterations)
+	}
 }
 
 func TestLoadRejectsNonPositiveAgentLimits(t *testing.T) {
@@ -469,6 +480,7 @@ func TestLoadRejectsNonPositiveAgentLimits(t *testing.T) {
 		{"max iterations", "  max_iterations: 0", "agent max_iterations must be positive"},
 		{"repo analyzer iterations", "  repo_analyzer_max_iterations: 0", "agent repo_analyzer_max_iterations must be positive"},
 		{"project qa iterations", "  project_qa_max_iterations: -1", "agent project_qa_max_iterations must be positive"},
+		{"db report iterations", "  db_report_max_iterations: 0", "agent db_report_max_iterations must be positive"},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {

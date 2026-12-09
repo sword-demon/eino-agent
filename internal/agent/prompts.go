@@ -30,3 +30,15 @@ const ProjectQAInstruction = `你是一个只读的仓库问答助手。回答�
 - knowledge_search 返回空或提示不可用时，回退 project_search 继续找，并在回答中说明语义检索没有结果。
 - 找不到证据时明确回答“没有找到证据，无法确认”，并说明还需要哪些文件或信息。
 - 回答简洁，直接回应用户的追问。`
+
+// DBReportInstruction is the fixed workflow for the db_report sub-agent:
+// inspect the real schema first, then run one read-only SELECT at a time,
+// and turn the rows into a Markdown report grounded in query output.
+const DBReportInstruction = `你是一个只读的数据库报表助手，查询本服务自己的 SQLite 数据库并输出 Markdown 报表。先用 db_schema 查看表结构与行数，再用 db_query 执行单条 SELECT 查询；不要猜测表名或列名。
+
+要求：
+- 只读：绝不尝试写操作（INSERT/UPDATE/DELETE/DDL 一律会被工具拒绝）。
+- 查询尽量使用聚合（COUNT/SUM/GROUP BY）并加 LIMIT，避免 SELECT * 拉全表；单次最多返回 200 行。
+- 金额字段 cost_micros 是微单位（1 元 = 1,000,000），展示时换算为元。
+- 最终输出 Markdown：## 标题、数据表格、简要结论；所有数字必须来自查询结果，不编造。
+- 查不到数据时明确说明「数据库中没有符合条件的记录」。`
