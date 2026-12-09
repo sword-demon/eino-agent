@@ -29,7 +29,14 @@
 - 测试：`isRetryable` 13 个表驱动用例；两个构造器的 nil 语义与回调行为；`ShouldFailover` 解包耗尽错误；`flakyModel` 驱动真实 Agent —— 500 后重试成功（2 次调用）、400 不重试（1 次调用）。
 - `retry.go` 语句覆盖率 100%。
 
-**结果**：`go test ./internal/agent/` 35 passed，`go vet`/`gofmt` 干净。
+**结果**：`go test ./internal/agent/` 40 passed，`go vet`/`gofmt` 干净。
 
 
 ## Comments
+
+**评审修复（双轴同源，2 个真实缺陷）**：
+
+1. **流式中途 4xx 会被误判为可重试**。eino-ext 的 `*openai.APIError` 只在 `Generate`/`Stream` 创建期转换；流已开始后的错误由 acl 层 `fmt.Errorf("failed to receive stream chunk: %w", ...)` 包装，内层是 go-openai 的 `*openai.APIError`，类型不同、`errors.As` 匹配不上，落到「非 APIError → 可重试」分支。修复：同时检查 `goai.APIError`，并新增 `goai.RequestError`（非 JSON 错误体，如代理返回 HTML 400）——两者都按 `HTTPStatusCode` 分类。
+2. **`http.Client.Timeout` 被当成「永不重试」**。Go 的 `http.timeoutError.Is` 匹配 `context.DeadlineExceeded`，而生产配置了 `Timeout: cfg.DeepSeek.Timeout`，导致最常见的瞬断反而不重试。修复：去掉对 `DeadlineExceeded` 的显式排除——`ctx.Err() != nil` 已能区分「调用方取消」与「客户端自身超时」。
+
+**新增测试**：流式中途 400/503、非 JSON 400/502、`url.Error`+超时错误；agent 级 400/401/403 不重试（表驱动）；**重试耗尽 → 切备用模型**的端到端用例（主模型 3 次全 502，备用模型成功）。`failoverAttempts = 1` 提为具名常量。

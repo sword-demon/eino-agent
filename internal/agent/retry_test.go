@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
+	goai "github.com/meguminnnnnnnnn/go-openai"
 )
 
 func TestIsRetryable(t *testing.T) {
@@ -35,6 +37,7 @@ func TestIsRetryable(t *testing.T) {
 		{"rate limited", context.Background(), apiErr(http.StatusTooManyRequests), true},
 		{"server error", context.Background(), apiErr(http.StatusInternalServerError), true},
 		{"bad gateway", context.Background(), apiErr(http.StatusBadGateway), true},
+		{"unavailable", context.Background(), apiErr(http.StatusServiceUnavailable), true},
 		{"bad request", context.Background(), apiErr(http.StatusBadRequest), false},
 		{"unauthorized", context.Background(), apiErr(http.StatusUnauthorized), false},
 		{"forbidden", context.Background(), apiErr(http.StatusForbidden), false},
@@ -44,6 +47,11 @@ func TestIsRetryable(t *testing.T) {
 		{"canceled ctx", canceled, apiErr(http.StatusInternalServerError), false},
 		{"expired ctx", expired, errors.New("network"), false},
 		{"wrapped api error", context.Background(), fmt.Errorf("call: %w", apiErr(http.StatusBadRequest)), false},
+		{"mid-stream api error 400", context.Background(), fmt.Errorf("receive chunk: %w", &goai.APIError{HTTPStatusCode: 400}), false},
+		{"mid-stream api error 503", context.Background(), fmt.Errorf("receive chunk: %w", &goai.APIError{HTTPStatusCode: 503}), true},
+		{"non-json 400 body", context.Background(), fmt.Errorf("call: %w", &goai.RequestError{HTTPStatusCode: 400}), false},
+		{"non-json 502 body", context.Background(), fmt.Errorf("call: %w", &goai.RequestError{HTTPStatusCode: 502}), true},
+		{"client timeout", context.Background(), &url.Error{Op: "Post", URL: "http://x", Err: timeoutErr{}}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -166,19 +174,65 @@ func TestAgentRetriesTransientFailure(t *testing.T) {
 }
 
 func TestAgentDoesNotRetryClientError(t *testing.T) {
-	m := &flakyModel{
-		errs:    []error{&openai.APIError{HTTPStatusCode: http.StatusBadRequest, Message: "bad request"}},
-		replies: []string{"never"},
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			m := &flakyModel{
+				errs:    []error{&openai.APIError{HTTPStatusCode: status, Message: http.StatusText(status)}},
+				replies: []string{"never"},
+			}
+			a, err := NewWithSubAgentsAndOptions(context.Background(), m, "you are a test", 3, nil,
+				Options{ModelRetry: ModelRetryConfig(2)})
+			if err != nil {
+				t.Fatalf("build agent: %v", err)
+			}
+			if _, err := a.Chat(context.Background(), "hello"); err == nil {
+				t.Fatalf("Chat succeeded on a %d", status)
+			}
+			if m.count() != 1 {
+				t.Fatalf("model calls = %d, want 1 (no retry)", m.count())
+			}
+		})
 	}
-	a, err := NewWithSubAgentsAndOptions(context.Background(), m, "you are a test", 3, nil,
-		Options{ModelRetry: ModelRetryConfig(2)})
+}
+
+// timeoutErr mimics net/http's timeoutError: Timeout() true and Is matching
+// context.DeadlineExceeded, which is what http.Client.Timeout produces.
+type timeoutErr struct{}
+
+func (timeoutErr) Error() string {
+	return "net/http: request canceled (Client.Timeout exceeded while awaiting headers)"
+}
+func (timeoutErr) Timeout() bool     { return true }
+func (timeoutErr) Is(err error) bool { return err == context.DeadlineExceeded }
+
+func TestAgentFailsOverAfterRetriesExhausted(t *testing.T) {
+	primary := &flakyModel{
+		errs: []error{
+			&openai.APIError{HTTPStatusCode: http.StatusBadGateway},
+			&openai.APIError{HTTPStatusCode: http.StatusBadGateway},
+			&openai.APIError{HTTPStatusCode: http.StatusBadGateway},
+		},
+	}
+	fallback := &flakyModel{replies: []string{"from fallback"}}
+	a, err := NewWithSubAgentsAndOptions(context.Background(), primary, "you are a test", 3, nil,
+		Options{
+			ModelRetry:    ModelRetryConfig(2),
+			ModelFailover: ModelFailoverConfig(fallback),
+		})
 	if err != nil {
 		t.Fatalf("build agent: %v", err)
 	}
-	if _, err := a.Chat(context.Background(), "hello"); err == nil {
-		t.Fatal("Chat succeeded on a 400")
+	reply, err := a.Chat(context.Background(), "hello")
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
 	}
-	if m.count() != 1 {
-		t.Fatalf("model calls = %d, want 1 (no retry)", m.count())
+	if reply != "from fallback" {
+		t.Fatalf("reply = %q, want from fallback", reply)
+	}
+	if primary.count() != 3 {
+		t.Fatalf("primary calls = %d, want 3 (initial + 2 retries)", primary.count())
+	}
+	if fallback.count() != 1 {
+		t.Fatalf("fallback calls = %d, want 1", fallback.count())
 	}
 }

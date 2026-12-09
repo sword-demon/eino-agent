@@ -1,7 +1,3 @@
-// Package agent's retry helpers wire Eino ADK's native ModelRetryConfig and
-// ModelFailoverConfig instead of hand-rolling a decorating model: ADK already
-// handles the hard parts (suppressing events for rejected attempts, consuming
-// a stream before deciding, keeping WillRetryError out of history).
 package agent
 
 import (
@@ -9,31 +5,52 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/cloudwego/eino-ext/components/model/openai"
+	extopenai "github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
+	goai "github.com/meguminnnnnnnnn/go-openai"
 )
+
+// failoverAttempts is 1 because only one alternate model is configured.
+const failoverAttempts = 1
 
 // isRetryable classifies a model error. Retrying a 400/401/403 only burns
 // quota and time, and retrying a cancelled context is never right. Anything
 // that is not an API error (dial failures, resets, timeouts) is transient.
+//
+// Two API error types must be checked: eino-ext converts errors from the
+// initial Generate/Stream call, but errors that surface mid-stream come
+// straight from go-openai and a non-JSON error body arrives as RequestError.
 func isRetryable(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
 	}
-	if ctx != nil && ctx.Err() != nil {
+	// A caller-cancelled or caller-deadline-exceeded context is never retried.
+	// The client's own Timeout produces context.DeadlineExceeded too, but only
+	// after this check, so it still counts as a transient network error.
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
+	var extErr *extopenai.APIError
+	if errors.As(err, &extErr) {
+		return retryableStatus(extErr.HTTPStatusCode)
 	}
-	var apiErr *openai.APIError
+	var apiErr *goai.APIError
 	if errors.As(err, &apiErr) {
-		status := apiErr.HTTPStatusCode
-		return status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
+		// Mid-stream API errors carry no HTTP status (the response was 200),
+		// so they cannot be proven transient.
+		return retryableStatus(apiErr.HTTPStatusCode)
+	}
+	var reqErr *goai.RequestError
+	if errors.As(err, &reqErr) {
+		return retryableStatus(reqErr.HTTPStatusCode)
 	}
 	return true
+}
+
+func retryableStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
 }
 
 // ModelRetryConfig builds ADK's retry config, or nil to leave the model
@@ -52,13 +69,13 @@ func ModelRetryConfig(maxRetries int) *adk.ModelRetryConfig {
 }
 
 // ModelFailoverConfig builds ADK's failover config, or nil when there is no
-// fallback model. One attempt: a single alternate model is all we configure.
+// fallback model.
 func ModelFailoverConfig(fallback model.BaseModel[*schema.Message]) *adk.ModelFailoverConfig[*schema.Message] {
 	if fallback == nil {
 		return nil
 	}
 	return &adk.ModelFailoverConfig[*schema.Message]{
-		MaxRetries: 1,
+		MaxRetries: failoverAttempts,
 		ShouldFailover: func(ctx context.Context, _ *schema.Message, outputErr error) bool {
 			// With retry configured, ADK hands failover a *RetryExhaustedError;
 			// the classification must see the original error underneath.
