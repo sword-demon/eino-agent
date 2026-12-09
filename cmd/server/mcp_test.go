@@ -101,6 +101,7 @@ func TestConnectMCPServersWhitelistFlowsToBridge(t *testing.T) {
 	if manager == nil {
 		t.Fatal("manager = nil")
 	}
+	// Test cleanup: a Close failure here must not mask the assertions above.
 	defer func() { _ = manager.Close() }()
 	if len(tools) != 1 {
 		t.Fatalf("tools = %d, want 1 (whitelist add)", len(tools))

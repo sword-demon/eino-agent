@@ -28,14 +28,19 @@ func TestSkillsEndpoint(t *testing.T) {
 		t.Fatalf("code = %d", w.Code)
 	}
 	var envelope struct {
-		Code int              `json:"code"`
-		Data dto.SkillsResult `json:"data"`
+		Code    int              `json:"code"`
+		Message string           `json:"message"`
+		Data    dto.SkillsResult `json:"data"`
+		TraceID string           `json:"trace_id"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
 	if envelope.Code != 0 || len(envelope.Data.Skills) != 2 {
 		t.Fatalf("envelope = %+v", envelope)
+	}
+	if envelope.Message != "ok" || envelope.TraceID == "" {
+		t.Fatalf("envelope message = %q trace_id = %q, want ok and non-empty", envelope.Message, envelope.TraceID)
 	}
 	first := envelope.Data.Skills[0]
 	if first.Name != "go-review" || first.Description != "评审 Go 代码的步骤" {

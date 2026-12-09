@@ -243,13 +243,14 @@ func run() error {
 	skills := loadSkills(cfg.Workspace.Root, logger)
 	var skillStatus httpxDepsSkills
 	if skills != nil {
-		readSkill, err := skill.NewSkillTool(skills.List(), cfg.Tools.ReadMaxChars)
+		skillList := skills.List() // take once; List copies
+		readSkill, err := skill.NewSkillTool(skillList, cfg.Tools.ReadMaxChars)
 		if err != nil {
 			return fmt.Errorf("build read_skill tool: %w", err)
 		}
 		subAgentTools = append(subAgentTools, readSkill)
 		skillStatus = skills
-		logger.Info("skills loaded", "count", len(skills.List()))
+		logger.Info("skills loaded", "count", len(skillList))
 	}
 
 	mainAgent, err := agent.NewWithSubAgentsAndOptions(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations, mainTools, agent.Options{
