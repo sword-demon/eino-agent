@@ -47,8 +47,10 @@ func TestIsRetryable(t *testing.T) {
 		{"canceled ctx", canceled, apiErr(http.StatusInternalServerError), false},
 		{"expired ctx", expired, errors.New("network"), false},
 		{"wrapped api error", context.Background(), fmt.Errorf("call: %w", apiErr(http.StatusBadRequest)), false},
-		{"mid-stream api error 400", context.Background(), fmt.Errorf("receive chunk: %w", &goai.APIError{HTTPStatusCode: 400}), false},
-		{"mid-stream api error 503", context.Background(), fmt.Errorf("receive chunk: %w", &goai.APIError{HTTPStatusCode: 503}), true},
+		// A real mid-stream APIError carries no HTTP status: go-openai's
+		// HTTPStatusCode field is json:"-" and the response was already 200, so the
+		// classification can never prove it transient and must not retry.
+		{"mid-stream api error", context.Background(), fmt.Errorf("receive chunk: %w", &goai.APIError{}), false},
 		{"non-json 400 body", context.Background(), fmt.Errorf("call: %w", &goai.RequestError{HTTPStatusCode: 400}), false},
 		{"non-json 502 body", context.Background(), fmt.Errorf("call: %w", &goai.RequestError{HTTPStatusCode: 502}), true},
 		{"client timeout", context.Background(), &url.Error{Op: "Post", URL: "http://x", Err: timeoutErr{}}, true},

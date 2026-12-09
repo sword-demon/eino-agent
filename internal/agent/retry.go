@@ -38,8 +38,9 @@ func isRetryable(ctx context.Context, err error) bool {
 	}
 	var apiErr *goai.APIError
 	if errors.As(err, &apiErr) {
-		// Mid-stream API errors carry no HTTP status (the response was 200),
-		// so they cannot be proven transient.
+		// Mid-stream API errors carry no HTTP status: go-openai's HTTPStatusCode
+		// is json:"-" and the response was already 200, so the field is always 0.
+		// They cannot be proven transient, so retryableStatus(0) is false.
 		return retryableStatus(apiErr.HTTPStatusCode)
 	}
 	var reqErr *goai.RequestError

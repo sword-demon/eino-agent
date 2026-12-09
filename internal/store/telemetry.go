@@ -59,6 +59,7 @@ type Span struct {
 
 // AggregateQuery selects one breakdown of model calls. GroupBy is model, agent
 // or session; zero From/To mean unbounded; SessionID narrows to one session.
+// To is inclusive: it comes from a user-supplied report range.
 type AggregateQuery struct {
 	GroupBy   string
 	From      time.Time
@@ -68,7 +69,8 @@ type AggregateQuery struct {
 
 // SumQuery folds model calls over a time window into one usage row. Zero
 // From/To mean unbounded, which is how the unbounded (period "none") quota
-// window is expressed.
+// window is expressed. Unlike AggregateQuery, To is exclusive so a daily
+// window is the half-open [dayStart, dayEnd) and adjacent days do not overlap.
 type SumQuery struct {
 	From time.Time
 	To   time.Time
@@ -136,16 +138,8 @@ func (s *Store) SaveTelemetry(ctx context.Context, calls []ModelCall, spans []Sp
 		}
 	}
 	// Copy so filling the attributes default does not mutate the caller's slice.
-	// started_at is normalised to UTC here: SQLite compares it as text, so every
-	// stored row must share one format or the time-window queries silently miss
-	// rows written with a different offset.
-	calls = append([]ModelCall(nil), calls...)
-	for i := range calls {
-		calls[i].StartedAt = calls[i].StartedAt.UTC()
-	}
 	spans = append([]Span(nil), spans...)
 	for i := range spans {
-		spans[i].StartedAt = spans[i].StartedAt.UTC()
 		if err := spans[i].validate(); err != nil {
 			return fmt.Errorf("span %d: %w", i, err)
 		}

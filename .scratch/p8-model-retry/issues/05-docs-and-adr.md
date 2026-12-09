@@ -18,12 +18,9 @@
 
 **e2e**：八场景全绿。场景 E 的提示词补了「检索 query 里请包含英文关键词」——mock embedding 只对 `[a-z0-9]+` 取词面，纯中文 query 在语义路上必然零命中（真实供应商不受影响）。这是测试脚手架的约束，不是产品行为。
 
-**验收中发现的真实缺陷（与 P8 无关，但阻塞本票）**：场景 D 的配额拒绝没有触发。根因是 `started_at` 在 SQLite 里按文本比较，而查询窗口用本地时区（UTC+8）、生产写入的是 UTC，同一时刻的字符串比较结果相反，当天记录全被漏掉，配额永远读到 0。修复分两处：
+**验收中发现的真实缺陷（与 P8 无关，但阻塞本票）**：场景 D 的配额拒绝没有触发。根因是 `started_at` 在 SQLite 里按文本比较，生产写入的是 UTC、查询窗口却用本地时区（UTC+8），同一时刻的日期字符串比较结果相反，当天记录全被漏掉，配额永远读到 0。
 
-- `SaveTelemetry` 把 `started_at` 归一化到 UTC 再落库（存储格式统一，这是根因）；
-- `AggregateModelCalls` / `SumModelCallUsage` / `DeleteTelemetryBefore` 的窗口与 cutoff 同样 `.UTC()`（查询端对称，兼容历史行）。
-
-回归测试 `TestUsageWindowUsesUTC` 用 UTC+8 时区构造记录与窗口，断言日窗口能读到当天记录、retention cutoff 能剪掉旧行。
+修复：`AggregateModelCalls` / `SumModelCallUsage` / `DeleteTelemetryBefore` 的窗口与 cutoff 一律 `.UTC()`（查询端与存储端对齐；生产写入路径本来就用 `.UTC()`，无需改写入）。回归测试 `TestUsageWindowUsesUTC` 写入 UTC 记录、用 UTC+8 窗口查询，断言日窗口能读到当天记录、retention cutoff 不会误删仍在窗口内的行；去掉 `.UTC()` 修复后该测试确实失败。
 
 **文档**：README 新增「模型重试与故障转移」（错误分类表、配置表、四条语义说明），「已知限制」与「P1 不包含」同步改写；GLOSSARY 补 `### Reliability` 两条词条；ADR-0008 记录 D1–D6 与包装顺序、`RetryExhaustedError.LastErr`、`http.Client.Timeout` 与 ctx 取消的区分。
 

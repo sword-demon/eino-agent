@@ -338,8 +338,10 @@ func TestUsageWindowUsesUTC(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 	zone := time.FixedZone("UTC+8", 8*60*60)
-	// 01:00 local on Jan 2 is 17:00 UTC on Jan 1: same instant, earlier date.
-	started := time.Date(2026, 1, 2, 1, 0, 0, 0, zone)
+	// Production writes in UTC: 01:00 local on Jan 2 is 17:00 UTC on Jan 1, the
+	// same instant but an earlier date string. A local-time window would compare
+	// as a later date and miss it.
+	started := time.Date(2026, 1, 2, 1, 0, 0, 0, zone).UTC()
 	if err := st.SaveTelemetry(ctx, []ModelCall{newModelCall("call-1", "turn-1", "session-1", "compose", "m", started)}, nil); err != nil {
 		t.Fatalf("SaveTelemetry: %v", err)
 	}
@@ -353,13 +355,15 @@ func TestUsageWindowUsesUTC(t *testing.T) {
 		t.Fatalf("local-day window = %+v, want the call recorded that day", got)
 	}
 
-	// The retention cutoff has the same problem: a local-time cutoff would
-	// compare as a later date string and leave rows that should have been pruned.
-	if _, _, err := st.DeleteTelemetryBefore(ctx, dayStart.Add(2*time.Hour)); err != nil {
+	// The retention cutoff has the same problem: a local-time cutoff compares as
+	// a later hour string and wrongly prunes a row still inside the window. 20:00
+	// local on Jan 1 is 12:00 UTC, so the 17:00 UTC record is newer and must stay.
+	cutoff := time.Date(2026, 1, 1, 20, 0, 0, 0, zone)
+	if _, _, err := st.DeleteTelemetryBefore(ctx, cutoff); err != nil {
 		t.Fatalf("DeleteTelemetryBefore: %v", err)
 	}
-	if remaining, err := st.ListModelCallsBySession(ctx, "session-1"); err != nil || len(remaining) != 0 {
-		t.Fatalf("remaining calls = %+v, err = %v, want the call pruned", remaining, err)
+	if remaining, err := st.ListModelCallsBySession(ctx, "session-1"); err != nil || len(remaining) != 1 {
+		t.Fatalf("remaining calls = %+v, err = %v, want the call kept", remaining, err)
 	}
 }
 

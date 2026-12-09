@@ -192,7 +192,7 @@ description: "评审 Go 代码的步骤与方法论"
 | 非 API 错误（拨号失败、连接重置、客户端超时） | 是 | 网络抖动 |
 | `context.Canceled` 或 ctx 已取消/过期 | 否 | 用户主动断开 |
 
-流式中途的错误按 HTTP 状态码同样分类：mid-stream 的 503 可重试，mid-stream 的 400 不重试。
+流式中途的错误来自 go-openai 的 `*APIError`，其 `HTTPStatusCode` 字段是 `json:"-"`，流内解析拿不到状态码（响应已经是 200），因此**不重试**——无法证明它是瞬时故障。非 JSON 错误体产生的 `*RequestError` 仍带状态码，按上表分类。
 
 **配置**（`deepseek` 块 / `DEEPSEEK_*` 环境变量）：
 

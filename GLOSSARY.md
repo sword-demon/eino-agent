@@ -167,7 +167,7 @@ _Avoid_: Budget cap, spending limit, throttle
 ### Reliability
 
 **模型重试（Model Retry）**:
-模型调用失败后按错误分类自动重发同一请求：429、5xx 与网络错误可重试，其余 4xx、`context.Canceled` 与已取消的 `ctx` 不重试；次数由 `deepseek.max_retries` 控制，退避用 ADK 默认指数 + 抖动。
+模型调用失败后按错误分类自动重发同一请求：429、5xx 与网络错误可重试，其余 4xx、`context.Canceled`、以及已取消或已过期（DeadlineExceeded）的 `ctx` 不重试；次数由 `deepseek.max_retries` 控制，退避用 ADK 默认指数 + 抖动。
 _Avoid_: Retry policy, backoff config
 
 **故障转移（Model Failover）**:

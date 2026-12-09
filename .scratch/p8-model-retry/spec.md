@@ -31,7 +31,7 @@ README 的「P1 不包含」里一直挂着「模型自动重试与故障转移�
 ## Decisions
 
 - **D1 用 ADK 原生重试/故障转移，不自写装饰器**：v0.9.23 的 `ChatModelAgentConfig` 已提供 `ModelRetryConfig` / `ModelFailoverConfig`，并且处理了大量细节（被拒绝尝试不发事件、流式先消费后决策、`WillRetryError` 不进历史、`RetryExhaustedError` 包装）。自写装饰器只会重新实现这些边界且更容易错。ponytail 阶梯第 5 级：已装依赖解决。
-- **D2 错误分类集中在 `isRetryable`**：`*openai.APIError.HTTPStatusCode` 为 429 或 ≥500 → 可重试；其余 4xx → 不重试；`context.Canceled` 与 `ctx.Err() != nil` → 永不重试；非 `APIError` 的网络/IO 错误 → 可重试。流开始后的错误来自 go-openai（`*goai.APIError` / `*goai.RequestError`），同样按 `HTTPStatusCode` 分类。重试与故障转移共用同一个判定，避免两处策略漂移。
+- **D2 错误分类集中在 `isRetryable`**：`*openai.APIError.HTTPStatusCode` 为 429 或 ≥500 → 可重试；其余 4xx → 不重试；`context.Canceled` 与 `ctx.Err() != nil` → 永不重试；非 `APIError` 的网络/IO 错误 → 可重试。流开始后的错误来自 go-openai：`*goai.RequestError`（非 JSON 错误体）带 `HTTPStatusCode`，按同一套分类；`*goai.APIError` 的 `HTTPStatusCode` 是 `json:"-"`，流内解析恒为 0，因此 mid-stream 错误一律不重试。重试与故障转移共用同一个判定，避免两处策略漂移。
 - **D3 备用模型 = 同一 OpenAI 兼容协议下的另一个模型**：默认复用主 `base_url`/`api_key`（DeepSeek 的 `deepseek-chat` / `deepseek-reasoner` 等），可选 `fallback_base_url`/`fallback_api_key` 覆盖以支持跨供应商。`fallback_model` 为空即完全不启用故障转移，不引入空转配置。故障转移次数固定 1（只有一个备用模型，多次调用 `GetFailoverModel` 无意义）。
 - **D4 流式重试的可见性语义如实记录**：ADK 在流式下先消费完整条流再决策，失败尝试的部分 delta 可能已推给客户端；重试成功后客户端会看到「前一段残片 + 完整回答」。这是 ADK 的既定语义，不额外做前端去重；在 README 说明。
 - **D5 遥测按尝试记录**：每次尝试都会经过模型回调，因此一次重试会产生多条 `model_calls`。这是可观测性的正确行为（能看到失败尝试），不做合并。
@@ -44,7 +44,7 @@ README 的「P1 不包含」里一直挂着「模型自动重试与故障转移�
 - [x] `cmd/server/main.go`：按配置构造重试/故障转移并装配；日志记录启用状态与备用模型名。
 - [x] 集成测试：`httptest` 假 OpenAI 供应商，验证「首次 500 → 重试成功」「400 不重试」「重试耗尽 → 切备用模型成功」。
 - [x] `go test ./...`、`go vet`、`./scripts/coverage.sh` 通过；`./scripts/e2e.sh` 八场景不回归。
-- [x] README 移除「无模型自动重试/故障转移」；新增小节说明重试分类、配置与流式可见性；GLOSSARY 补词条；ADR-0008 记录 D1–D5。
+- [x] README 移除「无模型自动重试/故障转移」；新增小节说明重试分类、配置与流式可见性；GLOSSARY 补词条；ADR-0008 记录 D1–D6。
 
 ## Out of Scope
 
