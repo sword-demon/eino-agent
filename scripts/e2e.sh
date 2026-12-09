@@ -123,15 +123,22 @@ func Login(username, password string) (string, error) {
 EOF
 
 SERVER_PID=""
+QUOTA_PID=""
 cleanup() {
   local status=$?
-  if [[ -n "$SERVER_PID" ]]; then
-    kill "$SERVER_PID" >/dev/null 2>&1 || true
-    wait "$SERVER_PID" 2>/dev/null || true
-  fi
+  for pid in "$QUOTA_PID" "$SERVER_PID"; do
+    if [[ -n "$pid" ]]; then
+      kill "$pid" >/dev/null 2>&1 || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
   if ((status != 0)); then
     echo "--- server log ---" >&2
     tail -80 "$TMP/server.log" >&2 2>/dev/null || true
+    if [[ -f "$TMP/quota-server.log" ]]; then
+      echo "--- quota server log ---" >&2
+      tail -80 "$TMP/quota-server.log" >&2 2>/dev/null || true
+    fi
     echo "--- artifacts kept at $TMP ---" >&2
   else
     rm -rf "$TMP"
@@ -140,22 +147,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
+wait_ready() { # base-url label
+  local base=$1 label=$2
+  for _ in $(seq 1 100); do
+    if curl -fsS "$base/healthz" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  echo "error: $label did not become ready at $base" >&2
+  exit 1
+}
+
 go build -o "$TMP/server" ./cmd/server
 "$TMP/server" >"$TMP/server.log" 2>&1 &
 SERVER_PID=$!
 
-READY=0
-for _ in $(seq 1 100); do
-  if curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then
-    READY=1
-    break
-  fi
-  sleep 0.2
-done
-if ((READY == 0)); then
-  echo "error: server did not become ready on port $PORT" >&2
-  exit 1
-fi
+wait_ready "http://127.0.0.1:$PORT" "server"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -428,53 +436,21 @@ if not any(k.startswith("model_tokens_total{") for k in samples):
 PY
 
 echo "== 场景 D：配额预算触顶与恢复 =="
-# 配额是进程内状态，预算不来自配置文件而来自 gate 安装时的内存值——重启服务
-# 无法换预算。改为直接对运行中的服务验证：用一个真实回合把账本抬高到超过一个
-# 人为设置的极小窗口上限是不可行的（模型每回合至少几千 token），所以配额场景
-# 通过独立的小型隔离服务验证：同样的二进制、独立端口、独立 SQLite、极小预算。
+# 配额是进程内 gate（QUOTA_* 在启动时读取，运行中无法热更），且真实模型一回合
+# 至少几千 token，无法在主服务上先设极小预算再放行。所以起一个独立的隔离实例：
+# 同一二进制、独立端口、独立 SQLite、极小预算。「预算恢复后服务恢复」的语义由
+# 集成测试 TestQuotaGateDailyWindowResetsNextDay 覆盖（次日窗口外即放行）。
 E2E_QUOTA_PORT=$((PORT + 1))
-E2E_QUOTA_DB="$TMP/quota-agent.db"
-SERVER_ADDR="127.0.0.1:$E2E_QUOTA_PORT" SQLITE_PATH="$E2E_QUOTA_DB" \
+SERVER_ADDR="127.0.0.1:$E2E_QUOTA_PORT" SQLITE_PATH="$TMP/quota-agent.db" \
   WORKSPACE_ROOT="$WORKSPACE_ROOT" CONFIG_PATH="$CONFIG_PATH" LOG_LEVEL=warn \
   QUOTA_ENABLED=true QUOTA_TOKEN_LIMIT=1 QUOTA_PERIOD=daily \
   "$TMP/server" >"$TMP/quota-server.log" 2>&1 &
 QUOTA_PID=$!
-cleanup() {
-  local status=$?
-  if [[ -n "$QUOTA_PID" ]]; then
-    kill "$QUOTA_PID" >/dev/null 2>&1 || true
-    wait "$QUOTA_PID" 2>/dev/null || true
-  fi
-  if [[ -n "$SERVER_PID" ]]; then
-    kill "$SERVER_PID" >/dev/null 2>&1 || true
-    wait "$SERVER_PID" 2>/dev/null || true
-  fi
-  if ((status != 0)); then
-    echo "--- server log ---" >&2
-    tail -80 "$TMP/server.log" >&2 2>/dev/null || true
-    echo "--- quota server log ---" >&2
-    tail -80 "$TMP/quota-server.log" >&2 2>/dev/null || true
-    echo "--- artifacts kept at $TMP ---" >&2
-  else
-    rm -rf "$TMP"
-  fi
-  exit "$status"
-}
 
-QUOTA_READY=0
-for _ in $(seq 1 100); do
-  if curl -fsS "http://127.0.0.1:$E2E_QUOTA_PORT/healthz" >/dev/null 2>&1; then
-    QUOTA_READY=1
-    break
-  fi
-  sleep 0.2
-done
-if ((QUOTA_READY == 0)); then
-  echo "error: quota server did not become ready on port $E2E_QUOTA_PORT" >&2
-  exit 1
-fi
+QUOTA_BASE="http://127.0.0.1:$E2E_QUOTA_PORT"
+wait_ready "$QUOTA_BASE" "quota server"
 
-Q="http://127.0.0.1:$E2E_QUOTA_PORT"
+Q="$QUOTA_BASE"
 # token_limit=1 时首回合 observed=0 不超限，放行并累计真实 token（真实模型
 # 一回合远大于 1）；第二回合 observed 已超限，被拒。这正是 spec D5 的准入
 # 语义：进行中回合完成，下一回合才拦截。
@@ -558,6 +534,21 @@ PY
 curl -fsS "$Q/metrics" >"$TMP/q-metrics.txt" || fail "配额: /metrics 请求失败"
 grep -q '^quota_rejected_total{scope="global"} [1-9]' "$TMP/q-metrics.txt" ||
   fail "配额: quota_rejected_total 未出现在 /metrics"
+
+# 配额的 observed 必须与成本汇总同源（同一份模型调用记录）：token 数一致。
+curl -fsS "$Q/api/cost/summary?group_by=session" >"$TMP/q-cost.json" ||
+  fail "配额: /api/cost/summary 请求失败"
+python3 - "$TMP/q3.json" "$TMP/q-cost.json" <<'PY' || fail "配额: observed 与成本汇总口径不一致"
+import json, sys
+status = (json.load(open(sys.argv[1], encoding="utf-8")).get("data") or {})
+observed = status.get("observed") or {}
+summary = json.load(open(sys.argv[2], encoding="utf-8"))
+groups = (summary.get("data") or {}).get("groups") or []
+summary_tokens = sum(group.get("usage", {}).get("total_tokens", 0) for group in groups)
+if observed.get("tokens", 0) != summary_tokens:
+    sys.exit("quota observed tokens = %r, cost summary tokens = %r"
+             % (observed.get("tokens"), summary_tokens))
+PY
 
 echo
 echo "PASS: 四个验收场景与可观测性断言通过"

@@ -331,6 +331,45 @@ func TestSumModelCallUsageWindow(t *testing.T) {
 	}
 }
 
+// Retention and the quota read the same ledger: pruning expired model calls
+// must shrink the unbounded window's usage, so the two features cannot drift.
+func TestPruneShrinksQuotaWindowUsage(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	now := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+	cutoff := now.Add(-24 * time.Hour)
+
+	old := newModelCall("old-1", "turn-old", "session-1", "compose", "m", cutoff.Add(-time.Hour))
+	recent := newModelCall("new-1", "turn-new", "session-1", "compose", "m", now.Add(-time.Hour))
+	if err := st.SaveTelemetry(ctx, []ModelCall{old, recent}, nil); err != nil {
+		t.Fatalf("SaveTelemetry: %v", err)
+	}
+
+	before, err := st.SumModelCallUsage(ctx, SumQuery{})
+	if err != nil {
+		t.Fatalf("SumModelCallUsage before prune: %v", err)
+	}
+	if before.TotalTokens != 2200 || before.ModelCalls != 2 {
+		t.Fatalf("before = %+v, want both calls", before)
+	}
+
+	deleted, _, err := st.DeleteTelemetryBefore(ctx, cutoff)
+	if err != nil {
+		t.Fatalf("DeleteTelemetryBefore: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("deleted = %d, want 1", deleted)
+	}
+
+	after, err := st.SumModelCallUsage(ctx, SumQuery{})
+	if err != nil {
+		t.Fatalf("SumModelCallUsage after prune: %v", err)
+	}
+	if after.TotalTokens != 1100 || after.ModelCalls != 1 {
+		t.Fatalf("after = %+v, want only the recent call left", after)
+	}
+}
+
 func TestTelemetrySurvivesReopen(t *testing.T) {
 	ctx := context.Background()
 	path := t.TempDir() + "/agent.db"

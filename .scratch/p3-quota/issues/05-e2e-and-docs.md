@@ -25,3 +25,15 @@
 - **验证**：`go test ./...` 534 passed / 10 packages；`go vet ./...` 干净；`bash scripts/coverage.sh` 核心包全 ≥80%（conversation 86.7%、httpx 83.7%、telemetry 87.1%）；`./scripts/e2e.sh` 真实 Key **PASS：四个验收场景与可观测性断言通过**。
 
 ## Comments
+
+评审修复（`0b4ab0f` 之后一轮）：
+
+- **README 限流段回归**：本 ticket 首次编辑时误删了「限流按客户端 IP…CORS 默认关闭…预检 204」整段行为描述，已恢复，并在段末补一句与配额的区分（限流=瞬时速率，配额=累计预算）。
+- **词汇统一**：README 配额节的「账本/落账」改为 GLOSSARY 的「模型调用记录」（ADR-0003 内部行文保留「账本」指代同一事物，属叙述用语）；「预算上限（Budget cap）」是 GLOSSARY Avoid 词，README 标题改为「配额（预算上限）」仅作旧 ticket 承接，正文一律用「配额」。
+- **e2e 结构去重**：`cleanup` 合并为单份（`QUOTA_PID` 先于 `SERVER_PID` 统一回收，quota 日志按存在性打印），就绪轮询提取 `wait_ready <base-url> <label>` 两处复用，`post_stream` 拆出 `post_stream_to <base-url> <path>`；删除了自相矛盾的改稿残留注释。
+- **retention 一致性测试**（spec:54）：新增 `TestPruneShrinksQuotaWindowUsage`——无界窗口 2 calls/2200 tokens，`DeleteTelemetryBefore` 删 1 行后 `SumModelCallUsage` 变 1 call/1100 tokens，证明配额用量随留存收缩、两特性不会漂移。
+- **observed 与成本汇总交叉比对**（ticket:11）：场景 D 末尾 `/api/quota` 的 `observed.tokens` 必须等于 `/api/cost/summary?group_by=session` 各组 `usage.total_tokens` 之和，证明同源。
+- **spec 偏离注明**：e2e 验收条附实现说明（gate 无热更新，「恢复大预算」由 `TestQuotaGateDailyWindowResetsNextDay` 覆盖），spec Status 置 `resolved`，Acceptance 全部 11 项勾选。
+- 验证：`go test ./...` 535 passed、vet 干净、coverage 门槛通过、`./scripts/e2e.sh` 重跑 PASS。
+
+## Comments

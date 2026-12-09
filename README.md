@@ -136,6 +136,8 @@ Agent 迭代达到上限减一时，下一轮不再暴露工具并追加一条�
 
 错误码：`0` 成功、`400` 请求非法、`401` 未认证、`403` 越权、`429` 限流或配额超限（二者靠响应体区分：限流时 `data` 为空并带 `Retry-After` 头，配额超限时 `data` 携带 `quota` 对象，见「配额（预算上限）」）、`500` 内部错误、`10000` 未知错误（保留，用于无法归类到上述错误码的失败）。
 
+限流按客户端 IP（TCP 对端地址，不信任 `X-Forwarded-For`）使用令牌桶，默认每秒补充 20 个令牌、突发 40；超限时 HTTP 仍为 200，响应 `code=429` 并带 `Retry-After` 头，`/healthz` 与 `OPTIONS` 预检不计数。CORS 默认关闭；只有 `cors.allowed_origins` 中的源会收到 CORS 响应头，预检请求返回 204。令牌桶是单实例内存态，重启归零；多副本共享配额需要外部存储（如 Redis），P1 未引入。限流管的是**瞬时速率**，配额管的是**累计预算**，两者独立生效（见「配额（预算上限）」）。
+
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/healthz` | 存活检查 |
@@ -318,7 +320,7 @@ curl -sS 'http://127.0.0.1:8088/api/traces/<trace_id>'
 
 启用时两个 limit 至少配置一个，负数或未知 `period` 启动即失败。
 
-用量直接聚合 `model_calls` 账本（与 `/api/cost/summary`、会话 usage 同一数据源），不建新表；`retention_days` 清掉旧记录后窗口用量随之下降。超限拒绝的响应与非流式信封同形，`code=429`、`data` 携带 `quota` 对象：
+用量直接聚合**模型调用记录**（与 `/api/cost/summary`、会话 usage 同一数据源），不建新表；`retention_days` 清掉旧记录后窗口用量随之下降。超限拒绝的响应与非流式信封同形，`code=429`、`data` 携带 `quota` 对象：
 
 ```json
 {
@@ -338,7 +340,7 @@ curl -sS 'http://127.0.0.1:8088/api/traces/<trace_id>'
 - **幂等重放不检查配额**：命中已存储结果时直接回放，不新增成本，也不拒绝。
 - **进行中回合不被打断**：检查只在回合启动时做一次；回合中超支不会中断已计费的工作。
 
-`GET /api/quota` 返回当前预算、窗口内已用量（`observed`：tokens / cost_micros / model_calls）、剩余量（`remaining`）与每日重置时刻（`reset_at`，仅 `daily`）；未启用时只返回 `{"enabled":false}`。拒绝次数出现在 `/metrics` 的 `quota_rejected_total{scope="global"}`。配额检查在账本读取失败时**放行**（fail open）并记 Warn 日志——配额是保护机制，不允许在故障时把服务锁死。当前配额域是全局单用户；多用户按 `user_id` 分域是后续工作。
+`GET /api/quota` 返回当前预算、窗口内已用量（`observed`：tokens / cost_micros / model_calls）、剩余量（`remaining`）与每日重置时刻（`reset_at`，仅 `daily`）；未启用时只返回 `{"enabled":false}`。拒绝次数出现在 `/metrics` 的 `quota_rejected_total{scope="global"}`。配额检查在模型调用记录读取失败时**放行**（fail open）并记 Warn 日志——配额是保护机制，不允许在故障时把服务锁死。当前配额域是全局单用户；多用户按 `user_id` 分域是后续工作。
 
 ### 已知限制（可观测性）
 

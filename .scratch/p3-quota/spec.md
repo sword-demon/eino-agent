@@ -1,6 +1,6 @@
 # P3 配额：预算上限拦截
 
-Status: ready-for-agent
+Status: resolved
 
 ## Problem Statement
 
@@ -44,17 +44,17 @@ P2 落了成本账本（`model_calls` 含 `cost_micros`、`started_at`，写入�
 
 ## Acceptance
 
-- [ ] `quota` 配置段：`enabled`、`token_limit`、`cost_limit_micros`、`period`（none/daily），全部可由 YAML/env 覆盖，非法值（负数、未知 period）启动失败。
-- [ ] 模型调用前检查：注入「预算已耗尽」状态后，`/api/chat` 与 `/api/chat/stream` 在调用模型前被拒（可通过 mock chatter 断言未被调用）。
-- [ ] 拒绝时非流式返回 HTTP 200 + `code=429` + quota 对象；流式返回 SSE `error` 事件；两者 message 含上限与已用量。
-- [ ] `GET /api/quota` 返回当前预算、周期、窗口内已用量（token 与金额）、剩余量、（每日周期时）`reset_at`。
-- [ ] `quota.rejected_total` 指标可从 `/metrics` 抓到，label `scope=global`。
-- [ ] 进行中回合不被打断：回合进行中超支，该回合正常完成并落账，下一回合才被拒。
-- [ ] 幂等重放不消耗预算检查（不拒、不重复计数）。
-- [ ] `retention` 清理删掉 `model_calls` 旧行后，窗口用量随之下降（配额账本与留存策略天然一致）。
-- [ ] `go test ./...`、`go vet ./...` 通过；`internal/conversation` 与 `internal/httpx` 覆盖率不低于 80%。
-- [ ] e2e（真实 Key）：设一个极小每日预算 → 首回合成功，第二回合被拒（`code=429` + quota 字段）→ `/api/quota` 显示已用量与 `reset_at` → 恢复大预算后恢复服务。断言成本数据来自 `model_calls`。
-- [ ] README「P1 不包含」清单更新；GLOSSARY 补 Quota 词条；决策记入 ADR-0003。
+- [x] `quota` 配置段：`enabled`、`token_limit`、`cost_limit_micros`、`period`（none/daily），全部可由 YAML/env 覆盖，非法值（负数、未知 period）启动失败。
+- [x] 模型调用前检查：注入「预算已耗尽」状态后，`/api/chat` 与 `/api/chat/stream` 在调用模型前被拒（可通过 mock chatter 断言未被调用）。
+- [x] 拒绝时非流式返回 HTTP 200 + `code=429` + quota 对象；流式返回 SSE `error` 事件；两者 message 含上限与已用量。
+- [x] `GET /api/quota` 返回当前预算、周期、窗口内已用量（token 与金额）、剩余量、（每日周期时）`reset_at`。
+- [x] `quota.rejected_total` 指标可从 `/metrics` 抓到，label `scope=global`。
+- [x] 进行中回合不被打断：回合进行中超支，该回合正常完成并落账，下一回合才被拒。
+- [x] 幂等重放不消耗预算检查（不拒、不重复计数）。
+- [x] `retention` 清理删掉 `model_calls` 旧行后，窗口用量随之下降（配额账本与留存策略天然一致）。
+- [x] `go test ./...`、`go vet ./...` 通过；`internal/conversation` 与 `internal/httpx` 覆盖率不低于 80%。
+- [x] e2e（真实 Key）：设一个极小每日预算 → 首回合成功，第二回合被拒（`code=429` + quota 字段）→ `/api/quota` 显示已用量与 `reset_at` → 恢复大预算后恢复服务。断言成本数据来自 `model_calls`。（实现偏离说明：配额是进程内 gate，`QUOTA_*` 仅启动时读取，无热更新，「换大预算后恢复」无法在同一实例演示；恢复语义由集成测试 `TestQuotaGateDailyWindowResetsNextDay`（次日窗口外即放行）覆盖，e2e 场景 D 用独立隔离实例验证触顶与拒绝全链路，ticket 05 Answer 有记录。）
+- [x] README「P1 不包含」清单更新；GLOSSARY 补 Quota 词条；决策记入 ADR-0003。
 
 ## Out of Scope
 
