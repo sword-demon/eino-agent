@@ -13,6 +13,27 @@ import (
 // defaultTopK matches the knowledge_search tool default agreed in the spec.
 const defaultTopK = 6
 
+// rrfK is the Reciprocal Rank Fusion constant: bigger values soften the
+// advantage of being ranked first. 60 is the standard choice from the RRF
+// paper and the one the spec fixed (D4).
+const rrfK = 60
+
+// Result-source markers carried in document metadata.
+const (
+	sourceBM25   = "bm25"
+	sourceVector = "vector"
+	sourceFused  = "fused"
+)
+
+// Document metadata keys; tools and HTTP layers read them by these names.
+const (
+	metaPath      = "path"
+	metaStartLine = "start_line"
+	metaEndLine   = "end_line"
+	metaScore     = "score"
+	metaSource    = "source"
+)
+
 // IndexedChunk mirrors one stored chunk row the retriever reads content
 // from after fusion. Defined here rather than importing the store package:
 // the rag package must not depend on persistence (built with plain data).
@@ -24,16 +45,14 @@ type IndexedChunk struct {
 	Vector    []float64
 }
 
-// rrfK is the Reciprocal Rank Fusion constant: bigger values soften the
-// advantage of being ranked first. 60 is the standard choice from the RRF
-// paper and the one the spec fixed (D4).
-const rrfK = 60
-
 // Fused is one chunk after RRF fusion: the chunk ID plus its fused score.
 type Fused struct {
 	ID    string
 	Score float64
 }
+
+func (f Fused) getID() string     { return f.ID }
+func (f Fused) getScore() float64 { return f.Score }
 
 // fuseRRF merges the BM25 and vector rankings with Reciprocal Rank Fusion:
 // each list contributes 1/(k + rank) per doc. A doc hit by both lists sums
@@ -41,18 +60,12 @@ type Fused struct {
 // of fusion. Scores within one list are ignored; only the order counts.
 func fuseRRF(bm25 []RankedDoc, vec []RankedChunk, k int, topK int) []Fused {
 	scores := make(map[string]float64)
-	addBM25 := func(list []RankedDoc) {
-		for rank, doc := range list {
-			scores[doc.ID] += 1 / float64(k+rank+1)
-		}
+	for rank, doc := range bm25 {
+		scores[doc.ID] += 1 / float64(k+rank+1)
 	}
-	addVec := func(list []RankedChunk) {
-		for rank, doc := range list {
-			scores[doc.ID] += 1 / float64(k+rank+1)
-		}
+	for rank, doc := range vec {
+		scores[doc.ID] += 1 / float64(k+rank+1)
 	}
-	addBM25(bm25)
-	addVec(vec)
 
 	fused := make([]Fused, 0, len(scores))
 	for id, score := range scores {
@@ -61,23 +74,21 @@ func fuseRRF(bm25 []RankedDoc, vec []RankedChunk, k int, topK int) []Fused {
 	return topKCapped(fused, topK)
 }
 
-func (f Fused) getID() string     { return f.ID }
-func (f Fused) getScore() float64 { return f.Score }
-
 // RetrieverOptions carries the retriever's collaborators. BM25 is required;
 // Vector and Embedder are optional — without them retrieval degrades to pure
 // BM25 (spec D7), without erroring. Chunks maps chunk ID to its stored body
-// (the retriever looks content up after fusion); ChunkCount and
-// IndexedFiles feed Status.
+// (the retriever looks content up after fusion); ChunkCount, IndexedFiles
+// and LastIndexedAt feed Status.
 type RetrieverOptions struct {
-	BM25         *BM25Index
-	Vector       *VectorIndex
-	Embedder     einoEmbedding.Embedder
-	EmbedModel   string // model name reported in Status; empty when no embedder
-	Chunks       map[string]IndexedChunk
-	ChunkCount   int
-	IndexedFiles int
-	Logger       *slog.Logger
+	BM25          *BM25Index
+	Vector        *VectorIndex
+	Embedder      einoEmbedding.Embedder
+	EmbedModel    string // model name reported in Status; empty when no embedder
+	Chunks        map[string]IndexedChunk
+	ChunkCount    int
+	IndexedFiles  int
+	LastIndexedAt string // RFC3339; empty when never indexed
+	Logger        *slog.Logger
 }
 
 // errBM25Required is returned when a retriever is built without a BM25 index.
@@ -88,33 +99,39 @@ var errBM25Required = errors.New("rag retriever requires a bm25 index")
 // failures: callers (the knowledge_search tool) get empty results plus a
 // Warn log instead (spec D7 — retrieval failure must not break Q&A).
 type Retriever struct {
-	bm25         *BM25Index
-	vector       *VectorIndex
-	embedder     einoEmbedding.Embedder
-	model        string
-	chunks       map[string]IndexedChunk
-	chunkCount   int
-	indexedFiles int
-	logger       *slog.Logger
+	bm25          *BM25Index
+	vector        *VectorIndex
+	embedder      einoEmbedding.Embedder
+	model         string
+	chunks        map[string]IndexedChunk
+	chunkCount    int
+	indexedFiles  int
+	lastIndexedAt string
+	logger        *slog.Logger
 }
 
 var _ retriever.Retriever = (*Retriever)(nil)
 
 // NewRetriever assembles the hybrid retriever. BM25Index is mandatory —
-// without it there is no retrieval at all.
+// without it there is no retrieval at all. An embedder without a vector
+// index cannot answer its own queries, so that combination is rejected.
 func NewRetriever(opts RetrieverOptions) (*Retriever, error) {
 	if opts.BM25 == nil {
 		return nil, errBM25Required
 	}
+	if opts.Embedder != nil && opts.Vector == nil {
+		return nil, errors.New("rag retriever requires a vector index when an embedder is set")
+	}
 	return &Retriever{
-		bm25:         opts.BM25,
-		vector:       opts.Vector,
-		embedder:     opts.Embedder,
-		model:        opts.EmbedModel,
-		chunks:       opts.Chunks,
-		chunkCount:   opts.ChunkCount,
-		indexedFiles: opts.IndexedFiles,
-		logger:       opts.Logger,
+		bm25:          opts.BM25,
+		vector:        opts.Vector,
+		embedder:      opts.Embedder,
+		model:         opts.EmbedModel,
+		chunks:        opts.Chunks,
+		chunkCount:    opts.ChunkCount,
+		indexedFiles:  opts.IndexedFiles,
+		lastIndexedAt: opts.LastIndexedAt,
+		logger:        opts.Logger,
 	}, nil
 }
 
@@ -147,39 +164,38 @@ func (r *Retriever) Retrieve(ctx context.Context, query string, opts ...retrieve
 		return nil, nil
 	}
 
+	inBM25 := make(map[string]bool, len(bm25Hits))
+	for _, hit := range bm25Hits {
+		inBM25[hit.ID] = true
+	}
+	inVec := make(map[string]bool, len(vecHits))
+	for _, hit := range vecHits {
+		inVec[hit.ID] = true
+	}
+
 	docs := make([]*schema.Document, 0, len(fused))
-	vecIDs := make(map[string]int, len(vecHits))
-	for rank, hit := range vecHits {
-		vecIDs[hit.ID] = rank
-	}
-	bm25IDs := make(map[string]int, len(bm25Hits))
-	for rank, hit := range bm25Hits {
-		bm25IDs[hit.ID] = rank
-	}
 	for _, f := range fused {
 		chunk, ok := r.chunks[f.ID]
 		if !ok {
 			continue
 		}
-		source := "fused"
-		_, inBM25 := bm25IDs[f.ID]
-		_, inVec := vecIDs[f.ID]
+		source := sourceFused
 		switch {
-		case inBM25 && inVec:
-			source = "fused"
-		case inVec:
-			source = "vector"
+		case inBM25[f.ID] && inVec[f.ID]:
+			source = sourceFused
+		case inVec[f.ID]:
+			source = sourceVector
 		default:
-			source = "bm25"
+			source = sourceBM25
 		}
 		docs = append(docs, &schema.Document{
 			Content: chunk.Content,
 			MetaData: map[string]any{
-				"path":       chunk.Path,
-				"start_line": chunk.StartLine,
-				"end_line":   chunk.EndLine,
-				"score":      f.Score,
-				"source":     source,
+				metaPath:      chunk.Path,
+				metaStartLine: chunk.StartLine,
+				metaEndLine:   chunk.EndLine,
+				metaScore:     f.Score,
+				metaSource:    source,
 			},
 		})
 	}
@@ -226,11 +242,12 @@ type IndexStatus struct {
 // endpoint.
 func (r *Retriever) Status() IndexStatus {
 	return IndexStatus{
-		IndexedFiles: r.indexedFiles,
-		Chunks:       r.chunkCount,
-		HasEmbedding: r.embedder != nil,
-		Model:        r.model,
-		Dimensions:   r.vectorDimensions(),
+		IndexedFiles:  r.indexedFiles,
+		Chunks:        r.chunkCount,
+		HasEmbedding:  r.embedder != nil,
+		Model:         r.model,
+		Dimensions:    r.vectorDimensions(),
+		LastIndexedAt: r.lastIndexedAt,
 	}
 }
 

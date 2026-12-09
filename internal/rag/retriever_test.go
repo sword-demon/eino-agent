@@ -1,8 +1,11 @@
 package rag
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 
 	einoEmbedding "github.com/cloudwego/eino/components/embedding"
@@ -113,6 +116,42 @@ func TestRetrieverImplementsEinoInterface(t *testing.T) {
 func TestRetrieverRequiresBM25(t *testing.T) {
 	if _, err := NewRetriever(RetrieverOptions{}); err == nil {
 		t.Fatal("nil bm25 index: want error")
+	}
+}
+
+func TestRetrieverRejectsEmbedderWithoutVector(t *testing.T) {
+	if _, err := NewRetriever(RetrieverOptions{BM25: NewBM25Index(), Embedder: &fakeEmbedder{}}); err == nil {
+		t.Fatal("embedder without vector index: want error (would panic on retrieve)")
+	}
+}
+
+func TestRetrieverDegradeLogsWarning(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+
+	bm25 := NewBM25Index()
+	bm25.Add("a.go:1-10", "error handling content")
+	vec := NewVectorIndex()
+	_ = vec.Add("a.go:1-10", []float64{1, 0})
+	r, err := NewRetriever(RetrieverOptions{
+		BM25: bm25, Vector: vec,
+		Chunks: map[string]IndexedChunk{"a.go:1-10": {Path: "a.go", Content: "x"}},
+		Logger: logger,
+	})
+	if err != nil {
+		t.Fatalf("NewRetriever: %v", err)
+	}
+	r.embedder = &fakeEmbedder{err: errors.New("provider down")}
+
+	docs, err := r.Retrieve(context.Background(), "error handling", retriever.WithTopK(5))
+	if err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+	if len(docs) == 0 {
+		t.Fatal("expected bm25 fallback docs")
+	}
+	if !strings.Contains(buf.String(), "rag query embedding failed") {
+		t.Fatalf("log = %q, want degrade warning", buf.String())
 	}
 }
 
@@ -242,5 +281,17 @@ func TestRetrieverStatusFields(t *testing.T) {
 	}
 	if status.LastIndexedAt != "" {
 		t.Fatalf("last_indexed_at = %q, want empty in fake store", status.LastIndexedAt)
+	}
+}
+
+func TestRetrieverStatusLastIndexedAtInjected(t *testing.T) {
+	bm25 := NewBM25Index()
+	bm25.Add("a.go:1-10", "content")
+	r, err := NewRetriever(RetrieverOptions{BM25: bm25, LastIndexedAt: "2026-12-09T10:00:00Z"})
+	if err != nil {
+		t.Fatalf("NewRetriever: %v", err)
+	}
+	if got := r.Status().LastIndexedAt; got != "2026-12-09T10:00:00Z" {
+		t.Fatalf("last_indexed_at = %q, want injected value", got)
 	}
 }
