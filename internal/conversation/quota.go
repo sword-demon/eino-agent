@@ -1,0 +1,148 @@
+package conversation
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"eino-agent/internal/store"
+)
+
+// ErrQuotaExceeded rejects a turn that would spend beyond the configured
+// budget. Use errors.As with *QuotaExceededError for the details.
+var ErrQuotaExceeded = errors.New("quota exceeded")
+
+// Limits is the configured budget: at least one dimension must be set, the
+// other stays zero meaning "no limit on this dimension".
+type Limits struct {
+	TokenLimit      int64
+	CostLimitMicros int64
+	Period          string // "none" or "daily", normalized by config validation
+}
+
+// UsageFunc aggregates the model-call ledger over [from, to). Zero from/to
+// mean unbounded. It is the seam that keeps the gate free of store details.
+type UsageFunc func(ctx context.Context, from, to time.Time) (store.UsageTotals, error)
+
+// Dimension is one exceeded quota dimension: the configured limit and what
+// the ledger already shows.
+type Dimension struct {
+	Limit    int64 `json:"limit"`
+	Observed int64 `json:"observed"`
+}
+
+// QuotaExceededError carries everything the HTTP layer needs to explain a
+// rejection: which dimension tripped, what was observed against the limit,
+// and when a daily window resets. Token and Cost are nil when not exceeded.
+type QuotaExceededError struct {
+	Period  string
+	Token   *Dimension
+	Cost    *Dimension
+	ResetAt *time.Time
+}
+
+func (e *QuotaExceededError) Unwrap() error { return ErrQuotaExceeded }
+
+func (e *QuotaExceededError) Error() string {
+	parts := make([]string, 0, 2)
+	if e.Token != nil {
+		parts = append(parts, fmt.Sprintf("token %d/%d", e.Token.Observed, e.Token.Limit))
+	}
+	if e.Cost != nil {
+		parts = append(parts, fmt.Sprintf("cost %d/%d micros", e.Cost.Observed, e.Cost.Limit))
+	}
+	return fmt.Sprintf("quota exceeded: %s; %s", e.Period, strings.Join(parts, ", "))
+}
+
+// QuotaOptions wires a QuotaGate together. Usage is required for an active
+// gate; Now is optional (defaults to time.Now) and exists for tests.
+type QuotaOptions struct {
+	TokenLimit      int64
+	CostLimitMicros int64
+	Period          string
+	Now             func() time.Time
+	Usage           UsageFunc
+	// Logger receives the fail-open warnings; nil falls back to slog.Default().
+	Logger *slog.Logger
+}
+
+// QuotaGate checks the accumulated usage from the model_calls ledger against
+// the configured budget before a turn starts. A nil gate never rejects:
+// callers treat it as "quota disabled". Usage-source failures fail open with
+// a warning — the quota is a protection mechanism and must never lock the
+// service (spec: telemetry failures never change what the user sees).
+type QuotaGate struct {
+	tokenLimit      int64
+	costLimitMicros int64
+	period          string
+	now             func() time.Time
+	usage           UsageFunc
+	logger          *slog.Logger
+}
+
+// NewQuotaGate builds a gate from the options. The returned gate is never
+// nil; a disabled quota is expressed by not installing a gate on the service.
+func NewQuotaGate(opts QuotaOptions) *QuotaGate {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &QuotaGate{
+		tokenLimit:      opts.TokenLimit,
+		costLimitMicros: opts.CostLimitMicros,
+		period:          opts.Period,
+		now:             opts.Now,
+		usage:           opts.Usage,
+		logger:          logger,
+	}
+}
+
+// Check rejects the turn when either dimension is over its limit. Errors from
+// the usage source are logged and swallowed: the turn proceeds (fail open).
+func (g *QuotaGate) Check(ctx context.Context) error {
+	if g == nil || (g.tokenLimit == 0 && g.costLimitMicros == 0) {
+		return nil
+	}
+	if g.usage == nil {
+		return nil
+	}
+	from, to, resetAt := g.window(g.nowOrNow())
+	totals, err := g.usage(ctx, from, to)
+	if err != nil {
+		g.logger.Warn("quota check failed; failing open", "error", err, "period", g.period)
+		return nil
+	}
+	exceeded := &QuotaExceededError{Period: g.period}
+	if g.tokenLimit > 0 && totals.TotalTokens > g.tokenLimit {
+		exceeded.Token = &Dimension{Limit: g.tokenLimit, Observed: totals.TotalTokens}
+	}
+	if g.costLimitMicros > 0 && totals.CostMicros > g.costLimitMicros {
+		exceeded.Cost = &Dimension{Limit: g.costLimitMicros, Observed: totals.CostMicros}
+	}
+	if exceeded.Token == nil && exceeded.Cost == nil {
+		return nil
+	}
+	exceeded.ResetAt = resetAt
+	return exceeded
+}
+
+// window returns [from, to) plus the reset time for a daily period. "none"
+// uses the unbounded window (zero from/to) and never resets.
+func (g *QuotaGate) window(now time.Time) (time.Time, time.Time, *time.Time) {
+	if g.period != "daily" {
+		return time.Time{}, time.Time{}, nil
+	}
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	dayEnd := dayStart.Add(24 * time.Hour)
+	return dayStart, dayEnd, &dayEnd
+}
+
+func (g *QuotaGate) nowOrNow() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now()
+}

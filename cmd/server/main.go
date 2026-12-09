@@ -174,6 +174,22 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if cfg.Quota.Enabled {
+		service.SetQuotaGate(conversation.NewQuotaGate(conversation.QuotaOptions{
+			TokenLimit:      cfg.Quota.TokenLimit,
+			CostLimitMicros: cfg.Quota.CostLimitMicros,
+			Period:          cfg.Quota.Period,
+			Usage: func(ctx context.Context, from, to time.Time) (store.UsageTotals, error) {
+				return st.SumModelCallUsage(ctx, store.SumQuery{From: from, To: to})
+			},
+			Logger: logger,
+		}))
+		logger.Info("quota enabled",
+			"token_limit", cfg.Quota.TokenLimit,
+			"cost_limit_micros", cfg.Quota.CostLimitMicros,
+			"period", cfg.Quota.Period,
+		)
+	}
 	router := httpx.NewRouter(httpx.Deps{
 		Chat:          service,
 		Sessions:      service,

@@ -1,0 +1,172 @@
+package conversation
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"eino-agent/internal/store"
+)
+
+func TestQuotaGateDisabledAllowsAll(t *testing.T) {
+	gate := &QuotaGate{} // nil limits would reject everything if enabled
+	if err := gate.Check(context.Background()); err != nil {
+		t.Fatalf("disabled gate rejected: %v", err)
+	}
+}
+
+func newTestGate(t *testing.T, totals store.UsageTotals, sumErr error, limits Limits) *QuotaGate {
+	t.Helper()
+	calls := 0
+	gate := NewQuotaGate(QuotaOptions{
+		TokenLimit:      limits.TokenLimit,
+		CostLimitMicros: limits.CostLimitMicros,
+		Period:          limits.Period,
+		Now:             func() time.Time { return time.Date(2026, 6, 2, 15, 0, 0, 0, time.UTC) },
+		Usage: func(ctx context.Context, from, to time.Time) (store.UsageTotals, error) {
+			calls++
+			return totals, sumErr
+		},
+	})
+	return gate
+}
+
+func TestQuotaGateAllowsUnderLimits(t *testing.T) {
+	gate := newTestGate(t, store.UsageTotals{TotalTokens: 900, CostMicros: 100, ModelCalls: 2}, nil,
+		Limits{TokenLimit: 1000, CostLimitMicros: 200, Period: "none"})
+	if err := gate.Check(context.Background()); err != nil {
+		t.Fatalf("under limits rejected: %v", err)
+	}
+}
+
+func TestQuotaGateRejectsTokenOverage(t *testing.T) {
+	gate := newTestGate(t, store.UsageTotals{TotalTokens: 1001, CostMicros: 0, ModelCalls: 1}, nil,
+		Limits{TokenLimit: 1000, Period: "none"})
+	err := gate.Check(context.Background())
+	var quotaErr *QuotaExceededError
+	if !errors.As(err, &quotaErr) {
+		t.Fatalf("err = %v, want QuotaExceededError", err)
+	}
+	if quotaErr.Token.Limit != 1000 || quotaErr.Token.Observed != 1001 {
+		t.Fatalf("token detail = %+v", quotaErr.Token)
+	}
+	if quotaErr.Cost != nil {
+		t.Fatalf("cost detail = %+v, want nil", quotaErr.Cost)
+	}
+	if quotaErr.Period != "none" || quotaErr.ResetAt != nil {
+		t.Fatalf("period = %q, reset = %v", quotaErr.Period, quotaErr.ResetAt)
+	}
+}
+
+func TestQuotaGateRejectsCostOverage(t *testing.T) {
+	gate := newTestGate(t, store.UsageTotals{TotalTokens: 10, CostMicros: 201, ModelCalls: 1}, nil,
+		Limits{CostLimitMicros: 200, Period: "none"})
+	err := gate.Check(context.Background())
+	var quotaErr *QuotaExceededError
+	if !errors.As(err, &quotaErr) {
+		t.Fatalf("err = %v, want QuotaExceededError", err)
+	}
+	if quotaErr.Cost.Limit != 200 || quotaErr.Cost.Observed != 201 {
+		t.Fatalf("cost detail = %+v", quotaErr.Cost)
+	}
+	if quotaErr.Token != nil {
+		t.Fatalf("token detail = %+v, want nil", quotaErr.Token)
+	}
+}
+
+func TestQuotaGateRejectsBothOverages(t *testing.T) {
+	gate := newTestGate(t, store.UsageTotals{TotalTokens: 2000, CostMicros: 500, ModelCalls: 3}, nil,
+		Limits{TokenLimit: 1000, CostLimitMicros: 200, Period: "none"})
+	err := gate.Check(context.Background())
+	var quotaErr *QuotaExceededError
+	if !errors.As(err, &quotaErr) {
+		t.Fatalf("err = %v, want QuotaExceededError", err)
+	}
+	if quotaErr.Token == nil || quotaErr.Cost == nil {
+		t.Fatalf("details = %+v, want both dimensions reported", quotaErr)
+	}
+}
+
+func TestQuotaGateDailyWindow(t *testing.T) {
+	// Usage at 15:00 must only aggregate the calls of that local day.
+	var gotFrom, gotTo time.Time
+	gate := NewQuotaGate(QuotaOptions{
+		TokenLimit: 1000,
+		Period:     "daily",
+		Now:        func() time.Time { return time.Date(2026, 6, 2, 15, 0, 0, 0, time.UTC) },
+		Usage: func(ctx context.Context, from, to time.Time) (store.UsageTotals, error) {
+			gotFrom, gotTo = from, to
+			return store.UsageTotals{TotalTokens: 1001}, nil
+		},
+	})
+	err := gate.Check(context.Background())
+	if !errors.Is(err, ErrQuotaExceeded) {
+		t.Fatalf("err = %v, want quota exceeded", err)
+	}
+	wantDayStart := time.Date(2026, 6, 2, 0, 0, 0, 0, time.UTC)
+	wantDayEnd := wantDayStart.Add(24 * time.Hour)
+	if !gotFrom.Equal(wantDayStart) || !gotTo.Equal(wantDayEnd) {
+		t.Fatalf("window = [%v, %v), want [%v, %v)", gotFrom, gotTo, wantDayStart, wantDayEnd)
+	}
+	var quotaErr *QuotaExceededError
+	if !errors.As(err, &quotaErr) || quotaErr.ResetAt == nil || !quotaErr.ResetAt.Equal(wantDayEnd) {
+		t.Fatalf("reset = %v, want %v", quotaErr.ResetAt, wantDayEnd)
+	}
+	if quotaErr.Period != "daily" {
+		t.Fatalf("period = %q, want daily", quotaErr.Period)
+	}
+}
+
+func TestQuotaGateUnboundedWindowHasNoReset(t *testing.T) {
+	gate := newTestGate(t, store.UsageTotals{TotalTokens: 1001}, nil,
+		Limits{TokenLimit: 1000, Period: "none"})
+	err := gate.Check(context.Background())
+	var quotaErr *QuotaExceededError
+	if !errors.As(err, &quotaErr) {
+		t.Fatalf("err = %v, want QuotaExceededError", err)
+	}
+	if quotaErr.ResetAt != nil {
+		t.Fatalf("reset = %v, want nil for unbounded period", quotaErr.ResetAt)
+	}
+}
+
+func TestQuotaGateFailsOpenOnUsageError(t *testing.T) {
+	var logged []string
+	gate := newTestGate(t, store.UsageTotals{}, errors.New("db down"),
+		Limits{TokenLimit: 1, CostLimitMicros: 1, Period: "none"})
+	gate.logger = slog.New(slog.NewTextHandler(&lineWriter{lines: &logged}, nil))
+	if err := gate.Check(context.Background()); err != nil {
+		t.Fatalf("usage error should fail open, got %v", err)
+	}
+	if len(logged) != 1 || !strings.Contains(logged[0], "quota check failed") {
+		t.Fatalf("logged = %v, want one fail-open warning", logged)
+	}
+}
+
+type lineWriter struct{ lines *[]string }
+
+func (w *lineWriter) Write(p []byte) (int, error) {
+	*w.lines = append(*w.lines, string(p))
+	return len(p), nil
+}
+
+func TestQuotaGateNilUsageFailsOpen(t *testing.T) {
+	gate := NewQuotaGate(QuotaOptions{TokenLimit: 1, Period: "none"}) // no Usage fn
+	if err := gate.Check(context.Background()); err != nil {
+		t.Fatalf("nil usage fn should fail open, got %v", err)
+	}
+}
+
+func TestQuotaExceededErrorMessage(t *testing.T) {
+	err := &QuotaExceededError{
+		Period: "daily",
+		Token:  &Dimension{Limit: 1000, Observed: 1234},
+	}
+	got := err.Error()
+	if want := "quota exceeded: daily; token 1234/1000"; got != want {
+		t.Fatalf("message = %q, want %q", got, want)
+	}
+}

@@ -84,6 +84,7 @@ type Service struct {
 	logger       *slog.Logger
 	historyLimit int
 	locks        *keyedLocker
+	quota        *QuotaGate // nil disables the quota check
 }
 
 const defaultHistoryLimit = 20
@@ -103,6 +104,21 @@ func New(st Store, chatter Chatter, logger *slog.Logger, historyLimit ...int) (*
 		limit = historyLimit[0]
 	}
 	return &Service{store: st, chatter: chatter, logger: logger, historyLimit: limit, locks: newKeyedLocker()}, nil
+}
+
+// SetQuotaGate installs the budget check applied at the start of every new
+// turn. A nil gate (the default) disables the check; see quota.go.
+func (s *Service) SetQuotaGate(gate *QuotaGate) {
+	s.quota = gate
+}
+
+// checkQuota runs after the idempotency replay decision and before any model
+// call. Replays return earlier and never reach this point (spec D7).
+func (s *Service) checkQuota(ctx context.Context) error {
+	if s.quota == nil {
+		return nil
+	}
+	return s.quota.Check(ctx)
 }
 
 // ChatInput is one user turn. ProjectPath is a workspace-validated absolute
@@ -207,6 +223,10 @@ func (s *Service) Chat(ctx context.Context, input ChatInput) (_ *ChatOutput, ret
 	defer release()
 	if replay != nil {
 		return replay, nil
+	}
+
+	if err := s.checkQuota(ctx); err != nil {
+		return nil, err
 	}
 
 	session, history, err := s.prepareTurn(ctx, input)
@@ -462,6 +482,10 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 	defer release()
 	if replay != nil {
 		return s.replayStream(ctx, replay, emit)
+	}
+
+	if err := s.checkQuota(ctx); err != nil {
+		return s.streamFailure(emit, err)
 	}
 
 	session, history, err := s.prepareTurn(ctx, input)
