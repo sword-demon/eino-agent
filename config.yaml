@@ -39,6 +39,17 @@ deepseek:
   model: "deepseek-flash"
   timeout: 60s
 
+embedding:
+  # RAG 的向量化后端（可选）。必须是 OpenAI 兼容的 /embeddings 端点；
+  # DeepSeek 本身没有 embedding API，需自备供应商（siliconflow / dashscope / OpenAI 等）。
+  # 不配 api_key 时 RAG 降级为纯 BM25 检索（启动记 Info 日志，不是静默失败）。
+  base_url: "https://api.siliconflow.cn/v1"
+  api_key: ""
+  # 常见免费档示例：siliconflow 的 "BAAI/bge-m3"、"Qwen/Qwen3-Embedding-0.6B"。
+  model: ""
+  # 单次请求的文本条数上限；批量 embedding 时按这个数分批。
+  batch_size: 16
+
 workspace:
   root: "./workspace"
 

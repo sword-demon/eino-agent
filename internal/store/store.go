@@ -156,7 +156,7 @@ func Open(path string, busyTimeout time.Duration) (*Store, error) {
 			return nil, fmt.Errorf("sqlite path %q: apply %q: %w", path, pragma, err)
 		}
 	}
-	if err := db.AutoMigrate(&Session{}, &Message{}, &Profile{}, &Approval{}, &Checkpoint{}, &IdempotencyRecord{}, &ModelCall{}, &Span{}); err != nil {
+	if err := db.AutoMigrate(&Session{}, &Message{}, &Profile{}, &Approval{}, &Checkpoint{}, &IdempotencyRecord{}, &ModelCall{}, &Span{}, &RAGChunk{}); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("sqlite path %q: migrate schema: %w", path, err)
 	}

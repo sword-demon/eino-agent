@@ -39,6 +39,7 @@ type Config struct {
 	CORS      CORSConfig      `mapstructure:"cors"`
 	SQLite    SQLiteConfig    `mapstructure:"sqlite"`
 	DeepSeek  DeepSeekConfig  `mapstructure:"deepseek"`
+	Embedding EmbeddingConfig `mapstructure:"embedding"`
 	Workspace WorkspaceConfig `mapstructure:"workspace"`
 	History   HistoryConfig   `mapstructure:"history"`
 	Agent     AgentConfig     `mapstructure:"agent"`
@@ -46,6 +47,16 @@ type Config struct {
 	Telemetry TelemetryConfig `mapstructure:"telemetry"`
 	Pricing   PricingConfig   `mapstructure:"pricing"`
 	Logging   LoggingConfig   `mapstructure:"logging"`
+}
+
+// EmbeddingConfig configures the optional embedding backend used by RAG.
+// It must be an OpenAI-compatible /embeddings endpoint; without api_key RAG
+// degrades to pure BM25 (explicit, logged — not silent).
+type EmbeddingConfig struct {
+	BaseURL   string `mapstructure:"base_url"`
+	APIKey    string `mapstructure:"api_key"`
+	Model     string `mapstructure:"model"`
+	BatchSize int    `mapstructure:"batch_size"`
 }
 
 // TelemetryConfig configures tracing, metrics and retention. Observability is
@@ -223,6 +234,12 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("deepseek.base_url", "https://api.deepseek.com/v1")
 	v.SetDefault("deepseek.model", "deepseek-flash")
 	v.SetDefault("deepseek.timeout", 60*time.Second)
+	// DeepSeek itself has no embedding API; the default points at a common
+	// OpenAI-compatible provider so a key is the only required step.
+	v.SetDefault("embedding.base_url", "https://api.siliconflow.cn/v1")
+	v.SetDefault("embedding.api_key", "")
+	v.SetDefault("embedding.model", "")
+	v.SetDefault("embedding.batch_size", 16)
 	v.SetDefault("workspace.root", "./workspace")
 	v.SetDefault("history.max_messages", 20)
 	v.SetDefault("agent.system_prompt", defaultSystemPrompt)
@@ -260,6 +277,9 @@ func applyEnv(cfg *Config) error {
 	}
 	if value, ok := os.LookupEnv("DEEPSEEK_MODEL"); ok {
 		cfg.DeepSeek.Model = value
+	}
+	if value, ok := os.LookupEnv("EMBEDDING_API_KEY"); ok {
+		cfg.Embedding.APIKey = value
 	}
 	if value, ok := os.LookupEnv("SERVER_ADDR"); ok {
 		cfg.Server.Addr = value
@@ -473,6 +493,9 @@ func (c *Config) Validate() error {
 	if err := c.validateQuota(); err != nil {
 		return err
 	}
+	if err := c.validateEmbedding(); err != nil {
+		return err
+	}
 	if c.CORS.MaxAge < 0 {
 		return errors.New("cors max_age must not be negative")
 	}
@@ -591,6 +614,32 @@ func (c *Config) validateTelemetryAndPricing() error {
 		return err
 	}
 	return c.validatePricing()
+}
+
+// validateEmbedding checks the optional embedding section. Without api_key the
+// whole section is inert (RAG degrades to pure BM25), so nothing else is
+// validated; with a key the section must actually be usable.
+func (c *Config) validateEmbedding() error {
+	c.Embedding.BaseURL = strings.TrimSpace(c.Embedding.BaseURL)
+	c.Embedding.APIKey = strings.TrimSpace(c.Embedding.APIKey)
+	c.Embedding.Model = strings.TrimSpace(c.Embedding.Model)
+	if c.Embedding.APIKey == "" {
+		return nil
+	}
+	if c.Embedding.Model == "" {
+		return errors.New("embedding model is required when embedding api_key is set")
+	}
+	if c.Embedding.BaseURL == "" {
+		return errors.New("embedding base url is required")
+	}
+	parsed, err := url.Parse(c.Embedding.BaseURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return fmt.Errorf("embedding base_url %q must be a valid http(s) URL", c.Embedding.BaseURL)
+	}
+	if c.Embedding.BatchSize <= 0 {
+		return errors.New("embedding batch_size must be positive when embedding api_key is set")
+	}
+	return nil
 }
 
 // validateQuota rejects quota settings that could never take effect or would
