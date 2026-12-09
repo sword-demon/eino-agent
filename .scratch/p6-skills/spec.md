@@ -1,6 +1,6 @@
 # P6 Skills：程序性知识注入
 
-Status: ready-for-agent
+Status: resolved
 
 ## Problem Statement
 
@@ -39,14 +39,14 @@ P5 之后 Agent 的**确定性能力**可以通过 MCP 无限扩展，但**程�
 
 ## Acceptance
 
-- [ ] `internal/skill`：`Load(dir)` 扫描 `skills/*/SKILL.md`，frontmatter 解析（name/description）；name≠目录名、缺 frontmatter、缺字段的文件跳过 + Warn；目录不存在返回空清单不报错。
-- [ ] `read_skill` 工具：进两个子 Agent 工具集；命中清单返回 SKILL.md 全文（受 `read_max_chars` 上限）；未命中返回错误信封；工具经 observed 包装出 tool_call/tool_result 事件。
-- [ ] 提示词注入：子 Agent instruction 含「可用技能」清单（name + description）；零技能时不追加、不挂工具与端点（零开销）。
-- [ ] `GET /api/skills`：`{name, description}[]`；零技能 404 不挂载。
-- [ ] 集成测试：扫描（正常/坏文件混合）、工具读取（命中/未命中/超长截断）、提示词注入、端点信封。
-- [ ] `go test ./...`、`go vet` 通过；`internal/skill` 覆盖率 ≥80%。
-- [ ] e2e（真实 Key）：临时工作区放一个技能（如 `add-practice`，内容是算加法的固定步骤），对话让子 Agent 使用该技能 → 流里出现 `read_skill` 的 tool_call/tool_result → 回答遵循技能正文。
-- [ ] README「P1 不包含」移除 Skills；GLOSSARY 补 Skill 词条；ADR-0006 记录 D1/D3/D4/D6。
+- [x] `internal/skill`：`Load(dir)` 扫描 `skills/*/SKILL.md`，frontmatter 解析（name/description）；name≠目录名、缺 frontmatter、缺字段的文件跳过 + Warn；目录不存在返回空清单不报错。
+- [x] `read_skill` 工具：进两个子 Agent 工具集；命中清单返回 SKILL.md 全文（受 `read_max_chars` 上限）；未命中返回错误信封；工具经 observed 包装出 tool_call/tool_result 事件。
+- [x] 提示词注入：子 Agent instruction 含「可用技能」清单（name + description）；零技能时不追加、不挂工具与端点（零开销）。
+- [x] `GET /api/skills`：`{name, description}[]`；零技能 404 不挂载。
+- [x] 集成测试：扫描（正常/坏文件混合）、工具读取（命中/未命中/超长截断）、提示词注入、端点信封。
+- [x] `go test ./...`、`go vet` 通过；`internal/skill` 覆盖率 ≥80%。
+- [x] e2e（真实 Key）：临时工作区放一个技能（如 `add-practice`，内容是算加法的固定步骤），对话让子 Agent 使用该技能 → 流里出现 `read_skill` 的 tool_call/tool_result → 回答遵循技能正文。
+- [x] README「P1 不包含」移除 Skills；GLOSSARY 补 Skill 词条；ADR-0006 记录 D1/D3/D4/D6。
 
 ## Out of Scope
 

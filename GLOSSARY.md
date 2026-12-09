@@ -114,6 +114,10 @@ _Avoid_: Connection, channel
 桥接后的 **MCP** 工具在**工具**集里的名字：`<server>_<原工具名>`，杜绝跨服务器与内置重名。
 _Avoid_: Namespaced name, qualified name
 
+**Skill（技能）**:
+工作区 `skills/<名称>/SKILL.md` 声明的程序性知识（某类任务的步骤与方法论）；清单进**子 Agent** 提示词，正文经 `read_skill` 按需读取。
+_Avoid_: Prompt template, playbooks
+
 ### Observability & Cost
 
 **Telemetry（遥测）**:

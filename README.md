@@ -146,6 +146,23 @@ mcp:
 - **桥接**：经 eino-ext `officialmcp` 拉取并转换工具清单；工具描述带 `[MCP:<server> 原工具名 <orig>]` 头，参数 schema 原样透传。
 - **降级**：任一 server 连不上或桥接失败只记 Warn，服务照常启动、其余工具可用（`GET /api/mcp/servers` 可见 `connected=false`）；MCP 工具调用失败以错误信封返回给模型（与内置工具一致），不会中断 Agent 回合。stdio 子进程挂掉不自动重启（重连 = 重启服务）。
 
+## Skills（技能注入）
+
+在工作区放 `skills/<名称>/SKILL.md`（Claude Code 同款格式），重启后该技能进入两个子 Agent 的「可用技能」清单；模型需要某类任务的步骤与方法论时用 `read_skill` 工具读取正文并照做（见 `docs/adr/0006`）。
+
+```markdown
+<!-- workspace/skills/go-review/SKILL.md -->
+---
+name: go-review          # 必须与目录名一致
+description: "评审 Go 代码的步骤与方法论"
+---
+（正文：给模型看的步骤，按需读取，不占启动上下文）
+```
+
+- **清单**：`GET /api/skills` 返回已加载技能（name/description）；启动扫描一次，改技能 = 重启服务。frontmatter 只认 `name`/`description` 两个扁平字段；name 与目录名不一致、缺字段或围栏不完整的文件跳过 + Warn，不阻塞启动。
+- **读取**：`read_skill` 只接受清单里已注册的技能名（白名单语义，路径永不来自模型输入）；返回 SKILL.md 全文，超 `read_max_chars` 截断。
+- **关闭**：无 `skills/` 目录时特性整体关闭——无工具、无提示词段、端点 404。
+
 ## 终端隔离
 
 `terminal_exec` 有三层约束：
@@ -196,6 +213,7 @@ mcp:
 | POST | `/api/rag/index` | （重新）索引工作区（或其子路径），返回 `{files, chunks, skipped, duration_ms}` |
 | GET | `/api/rag/status` | 索引状态 `{indexed_files, chunks, has_embedding, model, dimensions, last_indexed_at}` |
 | GET | `/api/mcp/servers` | MCP 服务器状态 `{name, transport, connected, tools[]}`；未配置 MCP 服务器时该端点不存在（404） |
+| GET | `/api/skills` | 已加载技能清单 `{skills: [{name, description}]}`；无技能目录时该端点不存在（404） |
 | GET | `/api/traces` | 会话的 trace 列表 |
 | GET | `/api/traces/:trace_id` | 单条 trace 的 span 树 |
 | GET | `/metrics` | Prometheus 指标（无鉴权） |
@@ -507,7 +525,7 @@ go vet ./...
 
 ## P1 不包含
 
-React 前端与 Markdown/Mermaid 渲染、审批弹窗；Skills；数据库报表子 Agent；JWT 与多用户鉴权（配额已按全局单用户落地，见「配额（预算上限）」，多用户分域随 JWT 一起做）；etcd 热更新；容器化与 CI/CD；Windows 支持；模型自动重试与故障转移。RAG 已随 P4 落地（见「检索增强（RAG）」）；MCP 客户端已随 P5 落地（见「MCP 工具接入」）。
+React 前端与 Markdown/Mermaid 渲染、审批弹窗；数据库报表子 Agent；JWT 与多用户鉴权（配额已按全局单用户落地，见「配额（预算上限）」，多用户分域随 JWT 一起做）；etcd 热更新；容器化与 CI/CD；Windows 支持；模型自动重试与故障转移。RAG 已随 P4 落地（见「检索增强（RAG）」）；MCP 客户端已随 P5 落地（见「MCP 工具接入」）；Skills 已随 P6 落地（见「Skills（技能注入）」）。
 
 ## 目录
 
@@ -519,6 +537,7 @@ internal/httpx/       Gin 路由、SSE、会话接口、中间件
 internal/egress/      HTTP 出站域名白名单
 internal/rag/         RAG：分块、BM25、向量、RRF 融合、索引器
 internal/mcp/         MCP 客户端、工具桥接、状态管理
+internal/skill/       技能扫描（SKILL.md）、read_skill 工具
 internal/store/       SQLite 持久化（会话、消息、审批、检查点、RAG chunk）
 internal/telemetry/   OTel 追踪、Prometheus 指标、成本计价、HTTP 中间件
 internal/tool/        工作区、终端、HTTP 工具与安全限制
