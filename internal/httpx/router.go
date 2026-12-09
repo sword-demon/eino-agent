@@ -59,6 +59,9 @@ type Deps struct {
 	// those endpoints are not registered at all (404) — main.go always wires
 	// it, so the nil case exists only for tests and degraded deployments.
 	RAG ragIndexer
+	// MCP mounts GET /api/mcp/servers. When nil the endpoint is not
+	// registered (404) — the MCP feature is off without configured servers.
+	MCP mcpStatuser
 }
 
 type handler struct {
@@ -72,6 +75,7 @@ type handler struct {
 	sseHeartbeat  time.Duration
 	telemetry     *store.Store
 	rag           ragIndexer
+	mcp           mcpStatuser
 }
 
 func NewRouter(deps Deps) http.Handler {
@@ -129,6 +133,7 @@ func NewRouter(deps Deps) http.Handler {
 		sseHeartbeat: sseHeartbeat,
 		telemetry:    deps.Telemetry,
 		rag:          deps.RAG,
+		mcp:          deps.MCP,
 	}
 	router.GET("/healthz", h.health)
 	router.GET("/api/version", h.versionHandler)
@@ -150,6 +155,9 @@ func NewRouter(deps Deps) http.Handler {
 	if deps.RAG != nil {
 		router.POST("/api/rag/index", h.ragIndex)
 		router.GET("/api/rag/status", h.ragStatus)
+	}
+	if deps.MCP != nil {
+		router.GET("/api/mcp/servers", h.mcpServers)
 	}
 	return router
 }

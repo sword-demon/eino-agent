@@ -22,6 +22,7 @@ import (
 	"eino-agent/internal/conversation"
 	"eino-agent/internal/dto"
 	"eino-agent/internal/httpx"
+	"eino-agent/internal/mcp"
 	"eino-agent/internal/rag"
 	"eino-agent/internal/store"
 	"eino-agent/internal/telemetry"
@@ -213,6 +214,63 @@ func run() error {
 	// keep it that way if the source slice ever gains spare capacity.
 	subAgentTools := append(workspaceTools, knowledgeSearch)
 
+	// MCP wiring (spec D2/D4): connect every enabled server, bridge its tools
+	// into the sub-agent toolset. One failing server is a warning, not a
+	// startup error — the rest of the system works without it. No configured
+	// servers means this block is skipped entirely (zero overhead).
+	var mcpManager *mcp.Manager
+	if len(cfg.MCP.Servers) > 0 {
+		mcpConfigs := make([]mcp.ServerConfig, 0, len(cfg.MCP.Servers))
+		for _, server := range cfg.MCP.Servers {
+			if !server.IsEnabled() {
+				logger.Info("mcp server disabled by config", "server", server.Name)
+				continue
+			}
+			mcpConfigs = append(mcpConfigs, mcp.ServerConfig{
+				Name:      server.Name,
+				Transport: server.Transport,
+				Command:   server.Command,
+				Args:      server.Args,
+				Env:       server.Env,
+				URL:       server.URL,
+			})
+		}
+		clients := make(map[string]*mcp.Client, len(mcpConfigs))
+		bridged := make(map[string][]string, len(mcpConfigs))
+		for _, serverCfg := range mcpConfigs {
+			client, err := mcp.NewClient(context.Background(), serverCfg)
+			if err != nil {
+				logger.Warn("mcp server connect failed; continuing without it",
+					"server", serverCfg.Name, "transport", serverCfg.Transport, "error", err)
+				continue
+			}
+			clients[serverCfg.Name] = client
+			tools, err := mcp.BridgeTools(context.Background(), client, nil, logger)
+			if err != nil {
+				logger.Warn("mcp tool bridging failed; continuing without it",
+					"server", serverCfg.Name, "error", err)
+				continue
+			}
+			prefixed := make([]string, 0, len(tools))
+			for _, base := range tools {
+				if invokable, ok := base.(einoTool.InvokableTool); ok {
+					if info, infoErr := invokable.Info(context.Background()); infoErr == nil {
+						prefixed = append(prefixed, info.Name)
+					}
+				}
+			}
+			bridged[serverCfg.Name] = prefixed
+			subAgentTools = append(subAgentTools, tools...)
+			logger.Info("mcp server connected", "server", serverCfg.Name, "tools", len(tools))
+		}
+		mcpManager = mcp.NewManager(mcpConfigs, clients, bridged)
+		defer func() {
+			if err := mcpManager.Close(); err != nil {
+				logger.Warn("close mcp sessions", "error", err)
+			}
+		}()
+	}
+
 	mainAgent, err := agent.NewWithSubAgentsAndOptions(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations, mainTools, agent.Options{
 		CheckPointStore: st.Checkpoints(),
 		ApprovalStore:   st,
@@ -279,6 +337,7 @@ func run() error {
 			MaxAge:           cfg.CORS.MaxAge,
 		},
 		RAG:       ragPipeline,
+		MCP:       mcpManager,
 		Recorder:  recorder,
 		Telemetry: st,
 	})
