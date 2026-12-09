@@ -187,23 +187,46 @@ func run() error {
 	}
 	ragPipeline.CheckWorkspaceSwitch(context.Background()) // D5 startup check
 
+	// knowledge_search is the tool-shaped access to retrieval (D6); both
+	// sub-agents get it alongside the workspace tools. rag.Retriever satisfies
+	// tool.KnowledgeRetriever directly.
+	ragRetriever, err := rag.NewRetriever(rag.RetrieverOptions{
+		BM25:          ragPipeline.BM25Index(),
+		Vector:        ragPipeline.VectorIndex(),
+		Embedder:      embedder,
+		EmbedModel:    cfg.Embedding.Model,
+		Chunks:        ragPipeline.Chunks(),
+		ChunkCount:    ragPipeline.Status().Chunks,
+		IndexedFiles:  ragPipeline.Status().IndexedFiles,
+		LastIndexedAt: ragPipeline.Status().LastIndexedAt,
+		Logger:        logger,
+	})
+	if err != nil {
+		return fmt.Errorf("build rag retriever: %w", err)
+	}
+	knowledgeSearch, err := tool.NewKnowledgeSearchTool(ragRetriever)
+	if err != nil {
+		return fmt.Errorf("build knowledge_search tool: %w", err)
+	}
+	subAgentTools := append(workspaceTools, knowledgeSearch)
+
 	mainAgent, err := agent.NewWithSubAgentsAndOptions(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations, mainTools, agent.Options{
 		CheckPointStore: st.Checkpoints(),
 		ApprovalStore:   st,
 	},
 		agent.SubAgent{
 			Name:          "repo_analyzer",
-			Description:   "分析工作区仓库并输出结构化 Markdown 报告",
+			Description:   "分析工作区仓库并输出结构化 Markdown 报告（工具含语义检索 knowledge_search）",
 			Instruction:   agent.RepoAnalyzerInstruction,
 			MaxIterations: cfg.Agent.RepoAnalyzerMaxIterations,
-			Tools:         workspaceTools,
+			Tools:         subAgentTools,
 		},
 		agent.SubAgent{
 			Name:          "project_qa",
-			Description:   "基于仓库代码回答具体模块、函数或流程的追问",
+			Description:   "基于仓库代码回答具体模块、函数或流程的追问（工具含语义检索 knowledge_search）",
 			Instruction:   agent.ProjectQAInstruction,
 			MaxIterations: cfg.Agent.ProjectQAMaxIterations,
-			Tools:         workspaceTools,
+			Tools:         subAgentTools,
 		},
 	)
 	if err != nil {

@@ -219,6 +219,23 @@ func TestRetrieverDegradesOnDimensionMismatch(t *testing.T) {
 	}
 }
 
+func TestVectorSearchSkipsStaleDimensionDocs(t *testing.T) {
+	// Stale-index detection at the vector-index level (02 评审记债): docs with
+	// a dimension other than the query are skipped, not panicked on; the
+	// caller detects staleness via Dimensions() vs the embedder's output.
+	idx := NewVectorIndex()
+	_ = idx.Add("fresh", []float64{1, 0})
+	_ = idx.Add("stale", []float64{1, 0, 0, 0}) // old model, 4-dim
+
+	ranked := idx.Search([]float64{1, 0}, 5)
+	if len(ranked) != 1 || ranked[0].ID != "fresh" {
+		t.Fatalf("ranked = %+v, want only fresh (stale skipped)", ranked)
+	}
+	if idx.Dimensions() != 2 {
+		t.Fatalf("dimensions = %d, want 2 (first stored doc)", idx.Dimensions())
+	}
+}
+
 func TestRetrieverDegradesOnEmbedderFailure(t *testing.T) {
 	r := newTestRetriever(t)
 	r.embedder = &fakeEmbedder{err: errors.New("provider down")}
