@@ -28,6 +28,7 @@ type ServerConfig struct {
 	Args      []string
 	Env       []string // stdio child process env; nil inherits the parent
 	URL       string
+	Tools     []string // optional whitelist bridled at bridge time; nil = all
 }
 
 // NewClient connects to the server described by cfg and returns a ready

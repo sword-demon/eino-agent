@@ -214,61 +214,25 @@ func run() error {
 	// keep it that way if the source slice ever gains spare capacity.
 	subAgentTools := append(workspaceTools, knowledgeSearch)
 
-	// MCP wiring (spec D2/D4): connect every enabled server, bridge its tools
-	// into the sub-agent toolset. One failing server is a warning, not a
-	// startup error — the rest of the system works without it. No configured
-	// servers means this block is skipped entirely (zero overhead).
+	// MCP wiring (spec D2/D4): connect every enabled server and bridge its
+	// tools into the sub-agent toolset. One failing server is a warning, not
+	// a startup error — the rest of the system works without it. No
+	// configured servers means no manager and the status endpoint is not
+	// mounted (the interface must stay a true nil, hence the separate var).
+	var mcpStatus httpxDepsMCP
 	var mcpManager *mcp.Manager
+	var mcpTools []einoTool.BaseTool
 	if len(cfg.MCP.Servers) > 0 {
-		mcpConfigs := make([]mcp.ServerConfig, 0, len(cfg.MCP.Servers))
-		for _, server := range cfg.MCP.Servers {
-			if !server.IsEnabled() {
-				logger.Info("mcp server disabled by config", "server", server.Name)
-				continue
-			}
-			mcpConfigs = append(mcpConfigs, mcp.ServerConfig{
-				Name:      server.Name,
-				Transport: server.Transport,
-				Command:   server.Command,
-				Args:      server.Args,
-				Env:       server.Env,
-				URL:       server.URL,
-			})
-		}
-		clients := make(map[string]*mcp.Client, len(mcpConfigs))
-		bridged := make(map[string][]string, len(mcpConfigs))
-		for _, serverCfg := range mcpConfigs {
-			client, err := mcp.NewClient(context.Background(), serverCfg)
-			if err != nil {
-				logger.Warn("mcp server connect failed; continuing without it",
-					"server", serverCfg.Name, "transport", serverCfg.Transport, "error", err)
-				continue
-			}
-			clients[serverCfg.Name] = client
-			tools, err := mcp.BridgeTools(context.Background(), client, nil, logger)
-			if err != nil {
-				logger.Warn("mcp tool bridging failed; continuing without it",
-					"server", serverCfg.Name, "error", err)
-				continue
-			}
-			prefixed := make([]string, 0, len(tools))
-			for _, base := range tools {
-				if invokable, ok := base.(einoTool.InvokableTool); ok {
-					if info, infoErr := invokable.Info(context.Background()); infoErr == nil {
-						prefixed = append(prefixed, info.Name)
-					}
+		mcpManager, mcpTools = connectMCPServers(context.Background(), cfg.MCP.Servers, logger)
+		if mcpManager != nil {
+			defer func() {
+				if err := mcpManager.Close(); err != nil {
+					logger.Warn("close mcp sessions", "error", err)
 				}
-			}
-			bridged[serverCfg.Name] = prefixed
-			subAgentTools = append(subAgentTools, tools...)
-			logger.Info("mcp server connected", "server", serverCfg.Name, "tools", len(tools))
+			}()
+			subAgentTools = append(subAgentTools, mcpTools...)
+			mcpStatus = mcpManager
 		}
-		mcpManager = mcp.NewManager(mcpConfigs, clients, bridged)
-		defer func() {
-			if err := mcpManager.Close(); err != nil {
-				logger.Warn("close mcp sessions", "error", err)
-			}
-		}()
 	}
 
 	mainAgent, err := agent.NewWithSubAgentsAndOptions(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations, mainTools, agent.Options{
@@ -337,7 +301,7 @@ func run() error {
 			MaxAge:           cfg.CORS.MaxAge,
 		},
 		RAG:       ragPipeline,
-		MCP:       mcpManager,
+		MCP:       mcpStatus,
 		Recorder:  recorder,
 		Telemetry: st,
 	})
@@ -406,4 +370,61 @@ func newLogger(cfg config.LoggingConfig) (*slog.Logger, error) {
 		return slog.New(slog.NewJSONHandler(os.Stdout, options)), nil
 	}
 	return slog.New(slog.NewTextHandler(os.Stdout, options)), nil
+}
+
+// httpxDepsMCP is the interface httpx.Deps.MCP expects; naming it here keeps
+// the typed-nil guard in run() honest — mcpStatus must be a true nil
+// interface when the MCP feature is off, otherwise the router mounts the
+// status endpoint against a nil manager.
+type httpxDepsMCP = interface {
+	Status() []mcp.ServerState
+}
+
+// connectMCPServers connects every enabled server and bridges its tools.
+// Per-server failures (connect or bridge) degrade to a Warn; the surviving
+// servers' tools are returned for the agent toolset, along with a manager
+// for the status endpoint. A nil manager means nothing connected.
+func connectMCPServers(ctx context.Context, servers []config.MCPServerConfig, logger *slog.Logger) (*mcp.Manager, []einoTool.BaseTool) {
+	configs := make([]mcp.ServerConfig, 0, len(servers))
+	for _, server := range servers {
+		if !server.IsEnabled() {
+			logger.Info("mcp server disabled by config", "server", server.Name)
+			continue
+		}
+		configs = append(configs, mcp.ServerConfig{
+			Name:      server.Name,
+			Transport: server.Transport,
+			Command:   server.Command,
+			Args:      server.Args,
+			Env:       server.Env,
+			URL:       server.URL,
+			Tools:     server.Tools,
+		})
+	}
+
+	clients := make(map[string]*mcp.Client, len(configs))
+	bridged := make(map[string][]string, len(configs))
+	var tools []einoTool.BaseTool
+	for _, serverCfg := range configs {
+		client, err := mcp.NewClient(ctx, serverCfg)
+		if err != nil {
+			logger.Warn("mcp server connect failed; continuing without it",
+				"server", serverCfg.Name, "transport", serverCfg.Transport, "error", err)
+			continue
+		}
+		clients[serverCfg.Name] = client
+		serverTools, names, err := mcp.BridgeTools(ctx, client, serverCfg.Tools, logger)
+		if err != nil {
+			logger.Warn("mcp tool bridging failed; continuing without it",
+				"server", serverCfg.Name, "error", err)
+			continue
+		}
+		bridged[serverCfg.Name] = names
+		tools = append(tools, serverTools...)
+		logger.Info("mcp server connected", "server", serverCfg.Name, "tools", len(serverTools))
+	}
+	if len(clients) == 0 {
+		return nil, nil
+	}
+	return mcp.NewManager(configs, clients, bridged), tools
 }

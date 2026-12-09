@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"eino-agent/internal/dto"
@@ -58,10 +57,7 @@ func TestMCPServersNotMountedWithoutDeps(t *testing.T) {
 	router := httpx.NewRouter(httpx.Deps{WorkspaceRoot: t.TempDir(), Logger: ragTestLogger()})
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/mcp/servers", nil))
-	if !strings.Contains(w.Body.String(), "404") && w.Code != http.StatusNotFound {
-		// gin's no-route handler returns 404 JSON; be lenient about the shape.
-		if w.Code == http.StatusOK {
-			t.Fatalf("endpoint mounted without MCP deps: %s", w.Body.String())
-		}
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("code = %d, want 404 (route must not be registered without MCP deps)", w.Code)
 	}
 }

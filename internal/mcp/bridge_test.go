@@ -75,7 +75,7 @@ func TestBridgeToolsPrefixesAndForwards(t *testing.T) {
 	client := connectedHTTPClient(t)
 	ctx := context.Background()
 
-	tools, err := mcp.BridgeTools(ctx, client, []string{"add"}, nil)
+	tools, _, err := mcp.BridgeTools(ctx, client, []string{"add"}, nil)
 	if err != nil {
 		t.Fatalf("bridge: %v", err)
 	}
@@ -99,7 +99,7 @@ func TestBridgeToolsPrefixesAndForwards(t *testing.T) {
 	}
 
 	// Whitelist filtering: without it both tools bridge.
-	all, err := mcp.BridgeTools(ctx, client, nil, nil)
+	all, _, err := mcp.BridgeTools(ctx, client, nil, nil)
 	if err != nil {
 		t.Fatalf("bridge all: %v", err)
 	}
@@ -124,7 +124,7 @@ func TestBridgeToolsSameNameDifferentServers(t *testing.T) {
 	ctx := context.Background()
 
 	first := connectNamedHTTPClient(t, "calc")
-	firstTools, err := mcp.BridgeTools(ctx, first, []string{"add"}, nil)
+	firstTools, _, err := mcp.BridgeTools(ctx, first, []string{"add"}, nil)
 	if err != nil {
 		t.Fatalf("bridge calc: %v", err)
 	}
@@ -134,7 +134,7 @@ func TestBridgeToolsSameNameDifferentServers(t *testing.T) {
 	}
 
 	second := connectNamedHTTPClient(t, "calc2")
-	secondTools, err := mcp.BridgeTools(ctx, second, []string{"add"}, nil)
+	secondTools, _, err := mcp.BridgeTools(ctx, second, []string{"add"}, nil)
 	if err != nil {
 		t.Fatalf("bridge calc2: %v", err)
 	}
@@ -158,7 +158,7 @@ func TestBridgeToolsErrorDegradesToResult(t *testing.T) {
 	}
 	defer client.Close()
 
-	tools, err := mcp.BridgeTools(ctx, client, []string{"secret"}, nil)
+	tools, _, err := mcp.BridgeTools(ctx, client, []string{"secret"}, nil)
 	if err != nil {
 		t.Fatalf("bridge: %v", err)
 	}
@@ -188,7 +188,7 @@ func TestBridgeToolsFailsOnClosedClient(t *testing.T) {
 	_ = client.Close()
 	ctx := context.Background()
 
-	if _, err := mcp.BridgeTools(ctx, client, nil, nil); err == nil {
+	if _, _, err := mcp.BridgeTools(ctx, client, nil, nil); err == nil {
 		t.Fatal("bridge on closed client: want error")
 	}
 }
