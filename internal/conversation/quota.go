@@ -15,21 +15,17 @@ import (
 // budget. Use errors.As with *QuotaExceededError for the details.
 var ErrQuotaExceeded = errors.New("quota exceeded")
 
-// Limits is the configured budget: at least one dimension must be set, the
-// other stays zero meaning "no limit on this dimension".
-type Limits struct {
-	TokenLimit      int64
-	CostLimitMicros int64
-	Period          string // "none" or "daily", normalized by config validation
-}
+// QuotaScope is the single quota domain of this single-user service: the
+// global ledger (spec D2). Multi-user quotas would widen this later.
+const QuotaScope = "global"
 
 // UsageFunc aggregates the model-call ledger over [from, to). Zero from/to
 // mean unbounded. It is the seam that keeps the gate free of store details.
 type UsageFunc func(ctx context.Context, from, to time.Time) (store.UsageTotals, error)
 
-// Dimension is one exceeded quota dimension: the configured limit and what
-// the ledger already shows.
-type Dimension struct {
+// QuotaDimension is one exceeded quota dimension: the configured limit and
+// what the ledger already shows.
+type QuotaDimension struct {
 	Limit    int64 `json:"limit"`
 	Observed int64 `json:"observed"`
 }
@@ -38,9 +34,10 @@ type Dimension struct {
 // rejection: which dimension tripped, what was observed against the limit,
 // and when a daily window resets. Token and Cost are nil when not exceeded.
 type QuotaExceededError struct {
+	Scope   string
 	Period  string
-	Token   *Dimension
-	Cost    *Dimension
+	Token   *QuotaDimension
+	Cost    *QuotaDimension
 	ResetAt *time.Time
 }
 
@@ -115,12 +112,12 @@ func (g *QuotaGate) Check(ctx context.Context) error {
 		g.logger.Warn("quota check failed; failing open", "error", err, "period", g.period)
 		return nil
 	}
-	exceeded := &QuotaExceededError{Period: g.period}
+	exceeded := &QuotaExceededError{Scope: QuotaScope, Period: g.period}
 	if g.tokenLimit > 0 && totals.TotalTokens > g.tokenLimit {
-		exceeded.Token = &Dimension{Limit: g.tokenLimit, Observed: totals.TotalTokens}
+		exceeded.Token = &QuotaDimension{Limit: g.tokenLimit, Observed: totals.TotalTokens}
 	}
 	if g.costLimitMicros > 0 && totals.CostMicros > g.costLimitMicros {
-		exceeded.Cost = &Dimension{Limit: g.costLimitMicros, Observed: totals.CostMicros}
+		exceeded.Cost = &QuotaDimension{Limit: g.costLimitMicros, Observed: totals.CostMicros}
 	}
 	if exceeded.Token == nil && exceeded.Cost == nil {
 		return nil
@@ -136,7 +133,9 @@ func (g *QuotaGate) window(now time.Time) (time.Time, time.Time, *time.Time) {
 		return time.Time{}, time.Time{}, nil
 	}
 	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	dayEnd := dayStart.Add(24 * time.Hour)
+	// Normalizing through time.Date keeps reset_at at midnight even on DST
+	// days, where adding 24 hours would land at 23:00 or 01:00.
+	dayEnd := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location())
 	return dayStart, dayEnd, &dayEnd
 }
 

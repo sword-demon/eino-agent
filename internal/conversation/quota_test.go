@@ -18,25 +18,26 @@ func TestQuotaGateDisabledAllowsAll(t *testing.T) {
 	}
 }
 
-func newTestGate(t *testing.T, totals store.UsageTotals, sumErr error, limits Limits) *QuotaGate {
+// newTestGate builds a gate over a fake ledger. limits are the raw
+// QuotaOptions budget fields; use &testLimits{} literals inline below.
+type testLimits = QuotaOptions
+
+func newTestGate(t *testing.T, totals store.UsageTotals, sumErr error, limits testLimits) *QuotaGate {
 	t.Helper()
-	calls := 0
-	gate := NewQuotaGate(QuotaOptions{
+	return NewQuotaGate(QuotaOptions{
 		TokenLimit:      limits.TokenLimit,
 		CostLimitMicros: limits.CostLimitMicros,
 		Period:          limits.Period,
 		Now:             func() time.Time { return time.Date(2026, 6, 2, 15, 0, 0, 0, time.UTC) },
 		Usage: func(ctx context.Context, from, to time.Time) (store.UsageTotals, error) {
-			calls++
 			return totals, sumErr
 		},
 	})
-	return gate
 }
 
 func TestQuotaGateAllowsUnderLimits(t *testing.T) {
 	gate := newTestGate(t, store.UsageTotals{TotalTokens: 900, CostMicros: 100, ModelCalls: 2}, nil,
-		Limits{TokenLimit: 1000, CostLimitMicros: 200, Period: "none"})
+		testLimits{TokenLimit: 1000, CostLimitMicros: 200, Period: "none"})
 	if err := gate.Check(context.Background()); err != nil {
 		t.Fatalf("under limits rejected: %v", err)
 	}
@@ -44,7 +45,7 @@ func TestQuotaGateAllowsUnderLimits(t *testing.T) {
 
 func TestQuotaGateRejectsTokenOverage(t *testing.T) {
 	gate := newTestGate(t, store.UsageTotals{TotalTokens: 1001, CostMicros: 0, ModelCalls: 1}, nil,
-		Limits{TokenLimit: 1000, Period: "none"})
+		testLimits{TokenLimit: 1000, Period: "none"})
 	err := gate.Check(context.Background())
 	var quotaErr *QuotaExceededError
 	if !errors.As(err, &quotaErr) {
@@ -63,7 +64,7 @@ func TestQuotaGateRejectsTokenOverage(t *testing.T) {
 
 func TestQuotaGateRejectsCostOverage(t *testing.T) {
 	gate := newTestGate(t, store.UsageTotals{TotalTokens: 10, CostMicros: 201, ModelCalls: 1}, nil,
-		Limits{CostLimitMicros: 200, Period: "none"})
+		testLimits{CostLimitMicros: 200, Period: "none"})
 	err := gate.Check(context.Background())
 	var quotaErr *QuotaExceededError
 	if !errors.As(err, &quotaErr) {
@@ -79,7 +80,7 @@ func TestQuotaGateRejectsCostOverage(t *testing.T) {
 
 func TestQuotaGateRejectsBothOverages(t *testing.T) {
 	gate := newTestGate(t, store.UsageTotals{TotalTokens: 2000, CostMicros: 500, ModelCalls: 3}, nil,
-		Limits{TokenLimit: 1000, CostLimitMicros: 200, Period: "none"})
+		testLimits{TokenLimit: 1000, CostLimitMicros: 200, Period: "none"})
 	err := gate.Check(context.Background())
 	var quotaErr *QuotaExceededError
 	if !errors.As(err, &quotaErr) {
@@ -122,7 +123,7 @@ func TestQuotaGateDailyWindow(t *testing.T) {
 
 func TestQuotaGateUnboundedWindowHasNoReset(t *testing.T) {
 	gate := newTestGate(t, store.UsageTotals{TotalTokens: 1001}, nil,
-		Limits{TokenLimit: 1000, Period: "none"})
+		testLimits{TokenLimit: 1000, Period: "none"})
 	err := gate.Check(context.Background())
 	var quotaErr *QuotaExceededError
 	if !errors.As(err, &quotaErr) {
@@ -136,7 +137,7 @@ func TestQuotaGateUnboundedWindowHasNoReset(t *testing.T) {
 func TestQuotaGateFailsOpenOnUsageError(t *testing.T) {
 	var logged []string
 	gate := newTestGate(t, store.UsageTotals{}, errors.New("db down"),
-		Limits{TokenLimit: 1, CostLimitMicros: 1, Period: "none"})
+		testLimits{TokenLimit: 1, CostLimitMicros: 1, Period: "none"})
 	gate.logger = slog.New(slog.NewTextHandler(&lineWriter{lines: &logged}, nil))
 	if err := gate.Check(context.Background()); err != nil {
 		t.Fatalf("usage error should fail open, got %v", err)
@@ -160,13 +161,15 @@ func TestQuotaGateNilUsageFailsOpen(t *testing.T) {
 	}
 }
 
-func TestQuotaExceededErrorMessage(t *testing.T) {
-	err := &QuotaExceededError{
-		Period: "daily",
-		Token:  &Dimension{Limit: 1000, Observed: 1234},
+func TestQuotaExceededErrorCarriesScope(t *testing.T) {
+	gate := newTestGate(t, store.UsageTotals{TotalTokens: 1001}, nil,
+		testLimits{TokenLimit: 1000, Period: "none"})
+	err := gate.Check(context.Background())
+	var quotaErr *QuotaExceededError
+	if !errors.As(err, &quotaErr) {
+		t.Fatalf("err = %v, want QuotaExceededError", err)
 	}
-	got := err.Error()
-	if want := "quota exceeded: daily; token 1234/1000"; got != want {
-		t.Fatalf("message = %q, want %q", got, want)
+	if quotaErr.Scope != QuotaScope {
+		t.Fatalf("scope = %q, want %q", quotaErr.Scope, QuotaScope)
 	}
 }

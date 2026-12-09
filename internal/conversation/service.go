@@ -112,15 +112,6 @@ func (s *Service) SetQuotaGate(gate *QuotaGate) {
 	s.quota = gate
 }
 
-// checkQuota runs after the idempotency replay decision and before any model
-// call. Replays return earlier and never reach this point (spec D7).
-func (s *Service) checkQuota(ctx context.Context) error {
-	if s.quota == nil {
-		return nil
-	}
-	return s.quota.Check(ctx)
-}
-
 // ChatInput is one user turn. ProjectPath is a workspace-validated absolute
 // path that overrides the path stored on the session.
 type ChatInput struct {
@@ -225,7 +216,7 @@ func (s *Service) Chat(ctx context.Context, input ChatInput) (_ *ChatOutput, ret
 		return replay, nil
 	}
 
-	if err := s.checkQuota(ctx); err != nil {
+	if err := s.quota.Check(ctx); err != nil {
 		return nil, err
 	}
 
@@ -484,7 +475,7 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 		return s.replayStream(ctx, replay, emit)
 	}
 
-	if err := s.checkQuota(ctx); err != nil {
+	if err := s.quota.Check(ctx); err != nil {
 		return s.streamFailure(emit, err)
 	}
 
