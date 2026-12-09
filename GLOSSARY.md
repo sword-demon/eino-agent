@@ -96,6 +96,24 @@ _Avoid_: Vectorization, feature
 混合**检索**的合并算法：每路召回的贡献取倒数排名之和（1/(k+rank)），只看名次不看原始分，BM25 与向量两路因此可比。
 _Avoid_: Fusion, rerank
 
+### External Tools
+
+**MCP（Model Context Protocol）**:
+连接外部工具服务器的开放协议；本项目只做客户端——把 **MCP 服务器**暴露的**工具**桥接进**子 Agent** 工具集。
+_Avoid_: Plugin system, integration
+
+**MCP 服务器（MCP Server）**:
+按 MCP 协议提供**工具**清单与执行的外部进程或 HTTP 服务；在 `mcp.servers` 配置段声明，连不上时**降级**不阻塞启动。
+_Avoid_: MCP backend, tool provider
+
+**Transport（传输通道）**:
+与 **MCP 服务器**通信的方式：`stdio`（子进程标准输入输出）或 `http`（streamable HTTP）。
+_Avoid_: Connection, channel
+
+**前缀名（Prefixed Tool Name）**:
+桥接后的 **MCP** 工具在**工具**集里的名字：`<server>_<原工具名>`，杜绝跨服务器与内置重名。
+_Avoid_: Namespaced name, qualified name
+
 ### Observability & Cost
 
 **Telemetry（遥测）**:

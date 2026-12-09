@@ -1,6 +1,6 @@
 # P5 MCP：外部工具生态接入
 
-Status: ready-for-agent
+Status: resolved
 
 ## Problem Statement
 

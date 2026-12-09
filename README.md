@@ -52,7 +52,7 @@ curl -s http://127.0.0.1:8088/api/version
 
 ## 配置
 
-- `config.yaml`：端口、限流、配额（`quota`）、CORS、SQLite、工作区、历史条数、Agent 迭代上限、工具限制、可观测性（`telemetry`）、价格表（`pricing`）、embedding（`embedding`）、日志。
+- `config.yaml`：端口、限流、配额（`quota`）、CORS、SQLite、工作区、历史条数、Agent 迭代上限、工具限制、可观测性（`telemetry`）、价格表（`pricing`）、embedding（`embedding`）、MCP 服务器（`mcp`）、日志。
 - `.env`：`DEEPSEEK_API_KEY` 必填；其余环境变量覆盖 YAML 的同名项。
 - `telemetry` 与 `pricing` **只能**在 `config.yaml` 里配置，没有对应的环境变量。详见「可观测性与成本」。
 - `CONFIG_PATH` 可指定其他 YAML 文件。
@@ -116,6 +116,36 @@ Agent 迭代达到上限减一时，下一轮不再暴露工具并追加一条�
 - **检索**：两个子 Agent（`repo_analyzer`/`project_qa`）都带 `knowledge_search` 工具——自然语言问题优先用它拿语义相关证据（返回 `path`/`start_line`/`end_line`/`score`），精确符号定位仍用 `project_search`；`project_qa` 提示词已引导该优先级。
 - **降级**：`EMBEDDING_API_KEY` 未配置时 RAG 降级为纯 BM25（启动 Info 日志显式说明，不是静默失败）；embedding 调用失败或向量维度不匹配（换过 embedding 模型）时检索同样退回 BM25 + Warn，问答能力不整体失效。DeepSeek 自身无 embedding API，需自备 OpenAI 兼容供应商（siliconflow/dashscope/OpenAI 等）。
 
+## MCP 工具接入
+
+在 `config.yaml` 里声明外部 MCP（Model Context Protocol）server，重启后其工具以 `<server>_<工具名>` 的前缀名进入两个子 Agent（`repo_analyzer`/`project_qa`）的工具集，像内置工具一样被调用、被审批、出现在 SSE 的 `tool_call`/`tool_result` 事件里（见 `docs/adr/0005`）。
+
+```yaml
+mcp:
+  servers:
+    - name: calc                      # 必填且不可重复；也是工具名前缀
+      transport: stdio                # stdio | http
+      command: "uvx"                  # stdio：子进程命令
+      args: ["mcp-server-fetch"]      # stdio：命令参数
+      env: ["KEY=value"]              # stdio：子进程环境变量（KEY=VALUE）；缺省继承父进程
+      # url: "http://127.0.0.1:9100/mcp"  # http（streamable）：端点地址
+      # tools: ["fetch"]              # 可选白名单；缺省桥接全部工具
+      # enabled: false                # 可选开关；缺省 true
+```
+
+| YAML 键 | 必填 | 说明 |
+| --- | --- | --- |
+| `name` | 是 | 服务器名，配置内不可重复；工具以 `<name>_<原工具名>` 前缀化，杜绝跨 server 冲突 |
+| `transport` | 是 | `stdio`（子进程）或 `http`（streamable HTTP） |
+| `command` / `args` / `env` | stdio 必填 `command` | stdio 子进程的命令、参数与环境变量 |
+| `url` | http 必填 | streamable HTTP 端点 |
+| `tools` | 否 | 原工具名白名单；空表示全部 |
+| `enabled` | 否 | 设为 `false` 跳过该服务器（不连接） |
+
+- **连接**：客户端基于官方 `github.com/modelcontextprotocol/go-sdk`，会话随服务启动建立、随进程退出关闭；无 `mcp.servers` 配置时特性整体关闭（零开销，状态端点不挂载）。
+- **桥接**：经 eino-ext `officialmcp` 拉取并转换工具清单；工具描述带 `[MCP:<server> 原工具名 <orig>]` 头，参数 schema 原样透传。
+- **降级**：任一 server 连不上或桥接失败只记 Warn，服务照常启动、其余工具可用（`GET /api/mcp/servers` 可见 `connected=false`）；MCP 工具调用失败以错误信封返回给模型（与内置工具一致），不会中断 Agent 回合。stdio 子进程挂掉不自动重启（重连 = 重启服务）。
+
 ## 终端隔离
 
 `terminal_exec` 有三层约束：
@@ -165,6 +195,7 @@ Agent 迭代达到上限减一时，下一轮不再暴露工具并追加一条�
 | GET | `/api/quota` | 当前配额预算、窗口用量与剩余量（未启用时 `{"enabled":false}`） |
 | POST | `/api/rag/index` | （重新）索引工作区（或其子路径），返回 `{files, chunks, skipped, duration_ms}` |
 | GET | `/api/rag/status` | 索引状态 `{indexed_files, chunks, has_embedding, model, dimensions, last_indexed_at}` |
+| GET | `/api/mcp/servers` | MCP 服务器状态 `{name, transport, connected, tools[]}`；未配置 MCP 服务器时该端点不存在（404） |
 | GET | `/api/traces` | 会话的 trace 列表 |
 | GET | `/api/traces/:trace_id` | 单条 trace 的 span 树 |
 | GET | `/metrics` | Prometheus 指标（无鉴权） |
@@ -476,7 +507,7 @@ go vet ./...
 
 ## P1 不包含
 
-React 前端与 Markdown/Mermaid 渲染、审批弹窗；MCP 客户端；Skills；数据库报表子 Agent；JWT 与多用户鉴权（配额已按全局单用户落地，见「配额（预算上限）」，多用户分域随 JWT 一起做）；etcd 热更新；容器化与 CI/CD；Windows 支持；模型自动重试与故障转移。RAG 已随 P4 落地（见「检索增强（RAG）」）。
+React 前端与 Markdown/Mermaid 渲染、审批弹窗；Skills；数据库报表子 Agent；JWT 与多用户鉴权（配额已按全局单用户落地，见「配额（预算上限）」，多用户分域随 JWT 一起做）；etcd 热更新；容器化与 CI/CD；Windows 支持；模型自动重试与故障转移。RAG 已随 P4 落地（见「检索增强（RAG）」）；MCP 客户端已随 P5 落地（见「MCP 工具接入」）。
 
 ## 目录
 
@@ -487,6 +518,7 @@ internal/conversation/ 会话编排、事件映射、历史与画像
 internal/httpx/       Gin 路由、SSE、会话接口、中间件
 internal/egress/      HTTP 出站域名白名单
 internal/rag/         RAG：分块、BM25、向量、RRF 融合、索引器
+internal/mcp/         MCP 客户端、工具桥接、状态管理
 internal/store/       SQLite 持久化（会话、消息、审批、检查点、RAG chunk）
 internal/telemetry/   OTel 追踪、Prometheus 指标、成本计价、HTTP 中间件
 internal/tool/        工作区、终端、HTTP 工具与安全限制
