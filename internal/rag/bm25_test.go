@@ -1,6 +1,7 @@
 package rag
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -8,7 +9,7 @@ import (
 func TestChunkLinesWindows(t *testing.T) {
 	lines := make([]string, 0, 130)
 	for i := 1; i <= 130; i++ {
-		lines = append(lines, "line "+strings.Repeat("x", 1)+" "+itoa(i))
+		lines = append(lines, "line "+strings.Repeat("x", 1)+" "+strconv.Itoa(i))
 	}
 	content := strings.Join(lines, "\n")
 
@@ -132,21 +133,9 @@ func TestBM25RepeatedQueryTermsDoNotPanic(t *testing.T) {
 func TestBM25TopKCapsResults(t *testing.T) {
 	idx := NewBM25Index()
 	for i := 0; i < 10; i++ {
-		idx.Add("d"+itoa(i), "common target word here")
+		idx.Add("d"+strconv.Itoa(i), "common target word here")
 	}
 	if got := idx.Search("target", 3); len(got) != 3 {
 		t.Fatalf("results = %d, want capped at 3", len(got))
 	}
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	digits := ""
-	for n > 0 {
-		digits = string(rune('0'+n%10)) + digits
-		n /= 10
-	}
-	return digits
 }

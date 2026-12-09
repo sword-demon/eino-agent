@@ -191,11 +191,7 @@ func (idx *BM25Index) Add(id, text string) {
 		docs[id] = count
 	}
 
-	total := 0
-	for _, length := range idx.docLen {
-		total += length
-	}
-	idx.avgLen = float64(total) / float64(len(idx.docLen))
+	idx.recomputeAvgLen()
 }
 
 // Remove drops one document from the index.
