@@ -190,15 +190,16 @@ func run() error {
 	// knowledge_search is the tool-shaped access to retrieval (D6); both
 	// sub-agents get it alongside the workspace tools. rag.Retriever satisfies
 	// tool.KnowledgeRetriever directly.
+	ragStatus := ragPipeline.Status()
 	ragRetriever, err := rag.NewRetriever(rag.RetrieverOptions{
 		BM25:          ragPipeline.BM25Index(),
 		Vector:        ragPipeline.VectorIndex(),
 		Embedder:      embedder,
 		EmbedModel:    cfg.Embedding.Model,
 		Chunks:        ragPipeline.Chunks(),
-		ChunkCount:    ragPipeline.Status().Chunks,
-		IndexedFiles:  ragPipeline.Status().IndexedFiles,
-		LastIndexedAt: ragPipeline.Status().LastIndexedAt,
+		ChunkCount:    ragStatus.Chunks,
+		IndexedFiles:  ragStatus.IndexedFiles,
+		LastIndexedAt: ragStatus.LastIndexedAt,
 		Logger:        logger,
 	})
 	if err != nil {
@@ -208,6 +209,8 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("build knowledge_search tool: %w", err)
 	}
+	// NewWorkspaceTools returns an exact-cap slice, so this append copies;
+	// keep it that way if the source slice ever gains spare capacity.
 	subAgentTools := append(workspaceTools, knowledgeSearch)
 
 	mainAgent, err := agent.NewWithSubAgentsAndOptions(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations, mainTools, agent.Options{

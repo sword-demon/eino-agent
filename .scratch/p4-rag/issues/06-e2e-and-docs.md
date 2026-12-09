@@ -13,6 +13,7 @@
 - [ ] `GLOSSARY.md` 补 **Chunk（分块）**、**Embedding（向量化）**、**RRF（倒数排名融合）** 三词条。
 - [ ] `docs/adr/0004-retrieval-in-process-sqlite-over-vector-db.md`：记录 D1（SQLite+内存暴力检索）、D3（BM25 自实现）、D5（手动索引生命周期）、D6（工具化而非 graph 节点）。
 - [ ] 整体验收：`go test ./...`、`go test -race ./internal/rag`、`go vet`、coverage、`./scripts/e2e.sh` 全通过后置 spec `resolved`（沿用 P2/P3 收尾流程：先跑整体核对再改状态）。
+- [ ] spec 张力裁决（05 评审记债）：验收第 51 行「维度不匹配→返回空结果」与 D7「降级不影响问答」冲突——现实现（Warn + 弃向量路 + BM25 照常）符合 D7 精神，在本票收尾时二选一：改实现按字面「空结果」，或改 spec 验收文字为「向量路返回空、BM25 照常」，并在 ADR-0004 记一句。
 
 ## Answer
 

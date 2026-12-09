@@ -2,6 +2,7 @@ package tool
 
 import (
 	"context"
+	"strings"
 
 	"github.com/cloudwego/eino/components/retriever"
 	"github.com/cloudwego/eino/components/tool"
@@ -65,7 +66,7 @@ func NewKnowledgeSearchTool(retr KnowledgeRetriever) (tool.InvokableTool, error)
 }
 
 func runKnowledgeSearch(ctx context.Context, retr KnowledgeRetriever, args knowledgeSearchArgs) (knowledgeSearchResult, error) {
-	if isBlank(args.Query) {
+	if strings.TrimSpace(args.Query) == "" {
 		return knowledgeSearchResult{Code: 400, Error: "query is required"}, nil
 	}
 	topK := args.TopK
@@ -79,9 +80,10 @@ func runKnowledgeSearch(ctx context.Context, retr KnowledgeRetriever, args knowl
 	docs, err := retr.Retrieve(ctx, args.Query, retriever.WithTopK(topK))
 	if err != nil {
 		// D7: retrieval failure degrades to empty + note, never a tool error.
+		// The raw error is redacted: provider messages can carry URLs.
 		return knowledgeSearchResult{
 			Results: []knowledgeSnippet{},
-			Note:    "检索暂时不可用（" + err.Error() + "）；可改用 project_search 做字面量定位。",
+			Note:    "检索暂时不可用（" + Redact(err.Error()) + "）；可改用 project_search 做字面量定位。",
 		}, nil
 	}
 	if len(docs) == 0 {
@@ -110,13 +112,4 @@ func runKnowledgeSearch(ctx context.Context, retr KnowledgeRetriever, args knowl
 		results = append(results, snippet)
 	}
 	return knowledgeSearchResult{Results: results}, nil
-}
-
-func isBlank(s string) bool {
-	for _, r := range s {
-		if r != ' ' && r != '\t' && r != '\n' && r != '\r' {
-			return false
-		}
-	}
-	return true
 }
