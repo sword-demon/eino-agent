@@ -3,6 +3,7 @@ package report_test
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -112,6 +113,7 @@ func TestQueryRejectsWritesAndSystemTables(t *testing.T) {
 		"ATTACH DATABASE 'other.db' AS other",
 		"SELECT 1; DELETE FROM model_calls",
 		"SELECT * FROM sqlite_master",
+		"SELECT * FROM sqlite_sequence",
 		"WITH x AS (SELECT 1) DELETE FROM model_calls",
 	}
 	for _, query := range cases {
@@ -124,6 +126,10 @@ func TestQueryRejectsWritesAndSystemTables(t *testing.T) {
 	}
 	if _, err := rep.Query(context.Background(), "SELECT 1;"); err != nil {
 		t.Fatalf("single trailing semicolon should be accepted: %v", err)
+	}
+	// Literals and comments must not trip the keyword scan.
+	if _, err := rep.Query(context.Background(), "SELECT 'delete' AS word -- drop table x"); err != nil {
+		t.Fatalf("literal keyword was rejected: %v", err)
 	}
 }
 
@@ -141,25 +147,50 @@ func TestQueryRowLimitAndCellTruncation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Query: %v", err)
 	}
-	if got := long.Rows[0][0]; got != "abc…" {
-		t.Fatalf("truncated cell = %q, want %q", got, "abc…")
+	if got := long.Rows[0][0]; got != "ab…" {
+		t.Fatalf("truncated cell = %q, want %q", got, "ab…")
 	}
 }
 
 func TestQueryTimesOut(t *testing.T) {
-	rep := openReporter(t, newTestDB(t), report.Options{Timeout: 10 * time.Millisecond})
+	rep := openReporter(t, newTestDB(t), report.Options{Timeout: 20 * time.Millisecond})
+	started := time.Now()
 	_, err := rep.Query(context.Background(),
-		"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 100000000) SELECT count(*) FROM c")
+		"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 20000000) SELECT count(*) FROM c")
 	if err == nil {
 		t.Fatal("expected a timeout error")
 	}
 	if !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("error = %v, want a timeout message", err)
 	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("Query returned after %v, want under 1s (deadline must not wait for the query)", elapsed)
+	}
 }
 
-func TestOpenRejectsMissingFile(t *testing.T) {
-	if _, err := report.Open(filepath.Join(t.TempDir(), "missing.db"), report.Options{}); err == nil {
+func TestOpenRejectsMissingOrInvalidFile(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := report.Open(filepath.Join(dir, "missing.db"), report.Options{}); err == nil {
 		t.Fatal("Open accepted a missing database file")
+	}
+	textPath := filepath.Join(dir, "not-a-db.txt")
+	if err := os.WriteFile(textPath, []byte("hello, not sqlite"), 0o600); err != nil {
+		t.Fatalf("write text file: %v", err)
+	}
+	if _, err := report.Open(textPath, report.Options{}); err == nil {
+		t.Fatal("Open accepted a non-SQLite file")
+	}
+}
+
+func TestOpenRejectsNegativeOptions(t *testing.T) {
+	path := newTestDB(t)
+	for _, opts := range []report.Options{
+		{Timeout: -time.Second},
+		{MaxRows: -1},
+		{MaxCellChars: -1},
+	} {
+		if _, err := report.Open(path, opts); err == nil {
+			t.Fatalf("Open accepted negative options %+v", opts)
+		}
 	}
 }
