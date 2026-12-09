@@ -23,6 +23,33 @@ type Skill struct {
 
 const skillFileName = "SKILL.md"
 
+// Registry is the loaded skill set: what the prompt injection, the read_skill
+// tool and the status endpoint all render from. A nil *Registry is the
+// feature-off state and safe to call List on.
+type Registry struct {
+	skills []Skill
+}
+
+// NewRegistry bundles the scanned skills; nil means none loaded.
+func NewRegistry(skills []Skill) *Registry {
+	if len(skills) == 0 {
+		return nil
+	}
+	copied := make([]Skill, len(skills))
+	copy(copied, skills)
+	return &Registry{skills: copied}
+}
+
+// List returns the scanned skills sorted by name (Load's order).
+func (r *Registry) List() []Skill {
+	if r == nil {
+		return nil
+	}
+	out := make([]Skill, len(r.skills))
+	copy(out, r.skills)
+	return out
+}
+
 // Load scans dir for skills/<name>/SKILL.md and parses each file's YAML
 // frontmatter (the flat name/description pair only, see D6). A missing or
 // empty dir yields a nil slice and nil error — no skills configured is the

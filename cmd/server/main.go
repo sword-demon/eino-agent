@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"eino-agent/internal/httpx"
 	"eino-agent/internal/mcp"
 	"eino-agent/internal/rag"
+	"eino-agent/internal/skill"
 	"eino-agent/internal/store"
 	"eino-agent/internal/telemetry"
 	"eino-agent/internal/tool"
@@ -235,6 +237,21 @@ func run() error {
 		}
 	}
 
+	// Skills wiring (P6): scan workspace skills/ once at startup. No skills
+	// means no tool, no prompt section and no endpoint — feature off, zero
+	// overhead (the *skill.Registry stays a true nil pointer).
+	skills := loadSkills(cfg.Workspace.Root, logger)
+	var skillStatus httpxDepsSkills
+	if skills != nil {
+		readSkill, err := skill.NewSkillTool(skills.List(), cfg.Tools.ReadMaxChars)
+		if err != nil {
+			return fmt.Errorf("build read_skill tool: %w", err)
+		}
+		subAgentTools = append(subAgentTools, readSkill)
+		skillStatus = skills
+		logger.Info("skills loaded", "count", len(skills.List()))
+	}
+
 	mainAgent, err := agent.NewWithSubAgentsAndOptions(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations, mainTools, agent.Options{
 		CheckPointStore: st.Checkpoints(),
 		ApprovalStore:   st,
@@ -242,14 +259,14 @@ func run() error {
 		agent.SubAgent{
 			Name:          "repo_analyzer",
 			Description:   "分析工作区仓库并输出结构化 Markdown 报告（工具含语义检索 knowledge_search）",
-			Instruction:   agent.RepoAnalyzerInstruction,
+			Instruction:   agent.RepoAnalyzerInstruction + skillSection(skills),
 			MaxIterations: cfg.Agent.RepoAnalyzerMaxIterations,
 			Tools:         subAgentTools,
 		},
 		agent.SubAgent{
 			Name:          "project_qa",
 			Description:   "基于仓库代码回答具体模块、函数或流程的追问（工具含语义检索 knowledge_search）",
-			Instruction:   agent.ProjectQAInstruction,
+			Instruction:   agent.ProjectQAInstruction + skillSection(skills),
 			MaxIterations: cfg.Agent.ProjectQAMaxIterations,
 			Tools:         subAgentTools,
 		},
@@ -302,6 +319,7 @@ func run() error {
 		},
 		RAG:       ragPipeline,
 		MCP:       mcpStatus,
+		Skills:    skillStatus,
 		Recorder:  recorder,
 		Telemetry: st,
 	})
@@ -378,6 +396,34 @@ func newLogger(cfg config.LoggingConfig) (*slog.Logger, error) {
 // status endpoint against a nil manager.
 type httpxDepsMCP = interface {
 	Status() []mcp.ServerState
+}
+
+// httpxDepsSkills is the interface httpx.Deps.Skills expects; same typed-nil
+// reasoning as httpxDepsMCP — skillStatus must be a true nil interface when
+// no skills loaded, otherwise the router mounts /api/skills against nil.
+type httpxDepsSkills = interface {
+	List() []skill.Skill
+}
+
+// loadSkills scans the workspace skills/ directory once at startup. A missing
+// or empty directory is the feature-off state (nil registry); scan errors on
+// individual files are already degraded to Warns inside skill.Load.
+func loadSkills(workspaceRoot string, logger *slog.Logger) *skill.Registry {
+	loaded, err := skill.Load(filepath.Join(workspaceRoot, "skills"), logger)
+	if err != nil {
+		logger.Warn("skills scan failed; continuing without skills", "error", err)
+		return nil
+	}
+	return skill.NewRegistry(loaded)
+}
+
+// skillSection renders the prompt-side skill list; empty for a nil registry
+// so the sub-agent instructions stay untouched when the feature is off.
+func skillSection(registry *skill.Registry) string {
+	if registry == nil {
+		return ""
+	}
+	return skill.Names(registry.List())
 }
 
 // connectMCPServers connects every enabled server and bridges its tools.

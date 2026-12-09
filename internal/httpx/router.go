@@ -62,6 +62,9 @@ type Deps struct {
 	// MCP mounts GET /api/mcp/servers. When nil the endpoint is not
 	// registered (404) — the MCP feature is off without configured servers.
 	MCP mcpStatuser
+	// Skills mounts GET /api/skills. When nil the endpoint is not registered
+	// (404) — the skills feature is off without scanned skills.
+	Skills skillLister
 }
 
 type handler struct {
@@ -76,6 +79,7 @@ type handler struct {
 	telemetry     *store.Store
 	rag           ragIndexer
 	mcp           mcpStatuser
+	skillsSource  skillLister
 }
 
 func NewRouter(deps Deps) http.Handler {
@@ -134,6 +138,7 @@ func NewRouter(deps Deps) http.Handler {
 		telemetry:    deps.Telemetry,
 		rag:          deps.RAG,
 		mcp:          deps.MCP,
+		skillsSource: deps.Skills,
 	}
 	router.GET("/healthz", h.health)
 	router.GET("/api/version", h.versionHandler)
@@ -158,6 +163,9 @@ func NewRouter(deps Deps) http.Handler {
 	}
 	if deps.MCP != nil {
 		router.GET("/api/mcp/servers", h.mcpServers)
+	}
+	if deps.Skills != nil {
+		router.GET("/api/skills", h.skills)
 	}
 	return router
 }
