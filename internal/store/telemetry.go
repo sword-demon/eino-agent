@@ -136,8 +136,16 @@ func (s *Store) SaveTelemetry(ctx context.Context, calls []ModelCall, spans []Sp
 		}
 	}
 	// Copy so filling the attributes default does not mutate the caller's slice.
+	// started_at is normalised to UTC here: SQLite compares it as text, so every
+	// stored row must share one format or the time-window queries silently miss
+	// rows written with a different offset.
+	calls = append([]ModelCall(nil), calls...)
+	for i := range calls {
+		calls[i].StartedAt = calls[i].StartedAt.UTC()
+	}
 	spans = append([]Span(nil), spans...)
 	for i := range spans {
+		spans[i].StartedAt = spans[i].StartedAt.UTC()
 		if err := spans[i].validate(); err != nil {
 			return fmt.Errorf("span %d: %w", i, err)
 		}
@@ -293,10 +301,10 @@ func (s *Store) AggregateModelCalls(ctx context.Context, query AggregateQuery) (
 		Group(column).
 		Order("group_key ASC")
 	if !query.From.IsZero() {
-		db = db.Where("started_at >= ?", query.From)
+		db = db.Where("started_at >= ?", query.From.UTC())
 	}
 	if !query.To.IsZero() {
-		db = db.Where("started_at <= ?", query.To)
+		db = db.Where("started_at <= ?", query.To.UTC())
 	}
 	if sessionID := strings.TrimSpace(query.SessionID); sessionID != "" {
 		db = db.Where("session_id = ?", sessionID)
@@ -320,10 +328,10 @@ func (s *Store) SumModelCallUsage(ctx context.Context, query SumQuery) (UsageTot
 			"COALESCE(SUM(cost_micros), 0) AS cost_micros, " +
 			"COUNT(*) AS model_calls")
 	if !query.From.IsZero() {
-		db = db.Where("started_at >= ?", query.From)
+		db = db.Where("started_at >= ?", query.From.UTC())
 	}
 	if !query.To.IsZero() {
-		db = db.Where("started_at < ?", query.To)
+		db = db.Where("started_at < ?", query.To.UTC())
 	}
 
 	var totals UsageTotals
@@ -445,6 +453,9 @@ func (s *Store) DeleteTelemetryBefore(ctx context.Context, cutoff time.Time) (in
 		return 0, 0, errors.New("cutoff is required")
 	}
 	var calls, spans int64
+	// Compare in UTC: started_at is stored as a UTC string and SQLite compares
+	// text byte-wise, so a local-time cutoff would be off by the UTC offset.
+	cutoff = cutoff.UTC()
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		callResult := tx.Where("started_at < ?", cutoff).Delete(&ModelCall{})
 		if callResult.Error != nil {
