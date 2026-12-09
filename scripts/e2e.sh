@@ -797,14 +797,16 @@ PY
 
 post_stream /api/chat/stream '{"content":"请调用 project_qa 子 Agent 回答：这个仓库是做什么的？回答前先按可用技能的约定读取并遵循 answer-style 技能。"}' "$TMP/g.sse"
 require_event "$TMP/g.sse" done "场景 G 调用"
+SKILL_CALLS=$(sse_tool_events "$TMP/g.sse" tool_call read_skill)
+require_nonempty "$SKILL_CALLS" "场景 G read_skill tool_call"
 SKILL_RESULTS=$(sse_tool_events "$TMP/g.sse" tool_result read_skill)
 require_nonempty "$SKILL_RESULTS" "场景 G read_skill tool_result"
 grep -q 'SKILLMARK-E2E-8271' <<<"$SKILL_RESULTS" ||
-  fail "场景 G: read_skill 结果未携带技能正文（标记短语缺失）"
+  fail "场景 G: read_skill 结果未携带技能正文（标记缺失），载荷 = $(head -c 300 <<<"$SKILL_RESULTS")"
 TEXT_G=$(sse_text "$TMP/g.sse")
 require_nonempty "$TEXT_G" "场景 G 回答"
 grep -q 'SKILLMARK-E2E-8271' <<<"$TEXT_G" ||
-  fail "场景 G: 回答未遵循技能正文的标记短语"
+  fail "场景 G: 回答未遵循技能正文的标记短语，回答 = $(head -c 300 <<<"$TEXT_G")"
 
 echo "== 场景 D：配额预算触顶与恢复 =="
 # 配额是进程内 gate（QUOTA_* 在启动时读取，运行中无法热更），且真实模型一回合
