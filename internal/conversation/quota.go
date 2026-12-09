@@ -142,7 +142,7 @@ func (g *QuotaGate) Check(ctx context.Context) error {
 		attrs = append(attrs, "token_limit", exceeded.Token.Limit, "token_observed", exceeded.Token.Observed)
 	}
 	if exceeded.Cost != nil {
-		attrs = append(attrs, "cost_limit", exceeded.Cost.Limit, "cost_observed", exceeded.Cost.Observed)
+		attrs = append(attrs, "cost_limit_micros", exceeded.Cost.Limit, "cost_observed_micros", exceeded.Cost.Observed)
 	}
 	if resetAt != nil {
 		attrs = append(attrs, "reset_at", resetAt.Format(time.RFC3339))

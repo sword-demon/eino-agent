@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -18,27 +17,13 @@ import (
 	"eino-agent/internal/telemetry"
 )
 
-// safeBuffer is a concurrency-safe byte buffer for log capture.
-type safeBuffer struct {
-	mu  sync.Mutex
-	buf strings.Builder
-}
-
-func (b *safeBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *safeBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
+// safeBuffer is an alias of the existing log capture buffer from the
+// telemetry integration tests; the name keeps the call sites readable.
+type safeBuffer = logBuffer
 
 // quotaMetricsRouter wires the full stack with a recorder (for /metrics) and
 // a quota gate whose ledger is independent of the store.
-func quotaMetricsRouter(t *testing.T, fake *fakeModel, gate *conversation.QuotaGate, logSink *safeBuffer) http.Handler {
+func quotaMetricsRouter(t *testing.T, fake *fakeModel, gate *conversation.QuotaGate, logSink *logBuffer) http.Handler {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "agent.db"), 5*time.Second)
 	if err != nil {
@@ -121,7 +106,10 @@ func TestQuotaRejectionLogsDetails(t *testing.T) {
 	postChat(t, handler, `{"content":"你好"}`, nil)
 
 	text := logs.String()
-	for _, want := range []string{"quota exceeded", "global", "daily", "200", "100"} {
+	for _, want := range []string{
+		"quota exceeded", `scope=global`, `period=daily`,
+		`token_observed=200`, `token_limit=100`, `reset_at=`,
+	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("log %q lacks %q", text, want)
 		}
