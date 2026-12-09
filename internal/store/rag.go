@@ -159,6 +159,19 @@ func (s *Store) RAGChunkCount(ctx context.Context, rootHash string) (int, error)
 	return int(count), nil
 }
 
+// DistinctRAGRootHashes lists every workspace root hash that has chunks
+// stored. More than one distinct hash — or one different from the current
+// workspace — means the index is stale relative to the workspace (D5).
+func (s *Store) DistinctRAGRootHashes(ctx context.Context) ([]string, error) {
+	var hashes []string
+	if err := s.db.WithContext(ctx).Model(&RAGChunk{}).
+		Distinct("root_hash").
+		Pluck("root_hash", &hashes).Error; err != nil {
+		return nil, fmt.Errorf("list rag root hashes: %w", err)
+	}
+	return hashes, nil
+}
+
 // DeleteRAGChunksByPath drops every chunk of one file under a root hash.
 func (s *Store) DeleteRAGChunksByPath(ctx context.Context, rootHash, path string) error {
 	rootHash = strings.TrimSpace(rootHash)

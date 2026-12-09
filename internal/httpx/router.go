@@ -55,6 +55,10 @@ type Deps struct {
 	// Telemetry serves the usage, cost and trace queries. It is optional; when
 	// nil those endpoints report an internal error.
 	Telemetry *store.Store
+	// RAG serves the index and status endpoints. It is optional; when nil
+	// those endpoints report an internal error (main.go wires it whenever
+	// the rag pipeline builds, which is always in practice).
+	RAG ragIndexer
 }
 
 type handler struct {
@@ -67,6 +71,7 @@ type handler struct {
 	maxBodyBytes  int64
 	sseHeartbeat  time.Duration
 	telemetry     *store.Store
+	rag           ragIndexer
 }
 
 func NewRouter(deps Deps) http.Handler {
@@ -123,6 +128,7 @@ func NewRouter(deps Deps) http.Handler {
 		maxBodyBytes: maxBodyBytes,
 		sseHeartbeat: sseHeartbeat,
 		telemetry:    deps.Telemetry,
+		rag:          deps.RAG,
 	}
 	router.GET("/healthz", h.health)
 	router.GET("/api/version", h.versionHandler)
@@ -141,6 +147,10 @@ func NewRouter(deps Deps) http.Handler {
 	router.GET("/api/quota", h.quotaStatus)
 	router.GET("/api/traces", h.listTraces)
 	router.GET("/api/traces/:trace_id", h.traceDetail)
+	if deps.RAG != nil {
+		router.POST("/api/rag/index", h.ragIndex)
+		router.GET("/api/rag/status", h.ragStatus)
+	}
 	return router
 }
 

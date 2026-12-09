@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cloudwego/eino-ext/components/model/openai"
+	einoEmbedding "github.com/cloudwego/eino/components/embedding"
 	einoTool "github.com/cloudwego/eino/components/tool"
 	"github.com/gin-gonic/gin"
 
@@ -21,6 +22,7 @@ import (
 	"eino-agent/internal/conversation"
 	"eino-agent/internal/dto"
 	"eino-agent/internal/httpx"
+	"eino-agent/internal/rag"
 	"eino-agent/internal/store"
 	"eino-agent/internal/telemetry"
 	"eino-agent/internal/tool"
@@ -148,6 +150,43 @@ func run() error {
 	mainTools = append(mainTools, workspaceTools...)
 	mainTools = append(mainTools, terminalTool, httpTool)
 
+	// RAG wiring: without an embedding key the retriever degrades to pure
+	// BM25 (explicit, logged — not silent).
+	var embedder einoEmbedding.Embedder
+	if cfg.Embedding.APIKey != "" {
+		embedder, err = rag.NewOpenAIEmbedder(context.Background(), rag.EmbedderOptions{
+			BaseURL:   cfg.Embedding.BaseURL,
+			APIKey:    cfg.Embedding.APIKey,
+			Model:     cfg.Embedding.Model,
+			BatchSize: cfg.Embedding.BatchSize,
+		})
+		if err != nil {
+			return fmt.Errorf("build embedding client: %w", err)
+		}
+		logger.Info("embedding enabled",
+			"model", cfg.Embedding.Model,
+			"base_url", cfg.Embedding.BaseURL,
+			"batch_size", cfg.Embedding.BatchSize,
+		)
+	} else {
+		logger.Info("embedding not configured; RAG degrades to pure BM25")
+	}
+	ragIndexes := rag.NewBM25Index()
+	ragVector := rag.NewVectorIndex()
+	ragPipeline, err := rag.NewIndexer(rag.IndexerOptions{
+		Store:         st,
+		Embedder:      embedder,
+		EmbedModel:    cfg.Embedding.Model,
+		WorkspaceRoot: cfg.Workspace.Root,
+		BM25:          ragIndexes,
+		Vector:        ragVector,
+		Logger:        logger,
+	})
+	if err != nil {
+		return fmt.Errorf("build rag indexer: %w", err)
+	}
+	ragPipeline.CheckWorkspaceSwitch(context.Background()) // D5 startup check
+
 	mainAgent, err := agent.NewWithSubAgentsAndOptions(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations, mainTools, agent.Options{
 		CheckPointStore: st.Checkpoints(),
 		ApprovalStore:   st,
@@ -213,6 +252,7 @@ func run() error {
 			AllowCredentials: cfg.CORS.AllowCredentials,
 			MaxAge:           cfg.CORS.MaxAge,
 		},
+		RAG:       ragPipeline,
 		Recorder:  recorder,
 		Telemetry: st,
 	})
