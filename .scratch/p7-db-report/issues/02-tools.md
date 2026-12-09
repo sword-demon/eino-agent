@@ -21,8 +21,6 @@
 - 失败语义：`Query` 返回的错误按 `errors.Is(err, ErrInvalidQuery)` 分 400 / 其余 500，`tool.Redact` 后装入结果 JSON；`Schema` 失败一律 500；函数始终返回 `(result, nil)`，由模型读信封重试。
 - 观测：两工具都经 `tool.NewObserved` 包装；`observed` 会把坏 JSON 参数等运行错误转成 500 信封（不中断 run），并保证 tool_call/tool_result 事件与内置工具同形。
 
-**测试**：5 例（累计 12 例）——db_schema 表清单（model_calls/2 行）、db_query 正常查询列与行、写语句与多语句 400 信封、坏 JSON 自动 500 信封、db_query 的 tool_call+tool_result 事件内容。`internal/report` 覆盖率 84.4%。
-
-## Comments
+**测试**：6 例（累计 13 例）——db_schema 表清单（model_calls/2 行）、db_query 正常查询列与行、写语句与多语句 400 信封、坏 JSON 自动 500 信封、nil reporter fail fast、两工具的 tool_call+tool_result 事件内容。`internal/report` 覆盖率 84.4%。
 
 ## Comments

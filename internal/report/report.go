@@ -211,6 +211,9 @@ func (r *Reporter) Query(ctx context.Context, query string) (QueryResult, error)
 	}()
 	select {
 	case <-ctx.Done():
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return QueryResult{}, ctx.Err()
+		}
 		return QueryResult{}, fmt.Errorf("report: query timed out after %s: %w", r.opts.Timeout, ctx.Err())
 	case outcome := <-done:
 		return outcome.result, outcome.err

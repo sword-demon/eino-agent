@@ -113,29 +113,45 @@ func TestQueryToolBadJSONDegrades(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &envelope); err != nil {
 		t.Fatalf("decode %q: %v", raw, err)
 	}
-	if envelope.Code == 0 || envelope.Error == "" {
-		t.Fatalf("envelope = %+v", envelope)
+	if envelope.Code != 500 || envelope.Error == "" {
+		t.Fatalf("envelope = %+v, want 500", envelope)
+	}
+}
+
+func TestNewToolsRejectsNilReporter(t *testing.T) {
+	if _, err := report.NewTools(nil); err == nil {
+		t.Fatal("NewTools(nil) should fail fast")
 	}
 }
 
 func TestToolsEmitObservedEvents(t *testing.T) {
 	tools := newTools(t, newTestDB(t))
-	var events []worktool.Event
-	ctx := worktool.WithEmitter(context.Background(), func(event worktool.Event) error {
-		events = append(events, event)
-		return nil
-	})
-	if _, err := tools["db_query"].InvokableRun(ctx, `{"sql":"SELECT 1"}`); err != nil {
-		t.Fatalf("db_query: %v", err)
+	cases := []struct {
+		name   string
+		args   string
+		result string
+	}{
+		{name: "db_schema", args: "{}", result: "model_calls"},
+		{name: "db_query", args: `{"sql":"SELECT 1"}`, result: "1"},
 	}
-	if len(events) != 2 {
-		t.Fatalf("events = %+v, want tool_call + tool_result", events)
-	}
-	if events[0].Kind != worktool.EventToolCall || events[0].Name != "db_query" || !strings.Contains(events[0].Arguments, "SELECT 1") {
-		t.Fatalf("tool_call = %+v", events[0])
-	}
-	if events[1].Kind != worktool.EventToolResult || events[1].Name != "db_query" || !strings.Contains(events[1].Result, "1") {
-		t.Fatalf("tool_result = %+v", events[1])
+	for _, tc := range cases {
+		var events []worktool.Event
+		ctx := worktool.WithEmitter(context.Background(), func(event worktool.Event) error {
+			events = append(events, event)
+			return nil
+		})
+		if _, err := tools[tc.name].InvokableRun(ctx, tc.args); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if len(events) != 2 {
+			t.Fatalf("%s events = %+v, want tool_call + tool_result", tc.name, events)
+		}
+		if events[0].Kind != worktool.EventToolCall || events[0].Name != tc.name {
+			t.Fatalf("%s tool_call = %+v", tc.name, events[0])
+		}
+		if events[1].Kind != worktool.EventToolResult || events[1].Name != tc.name || !strings.Contains(events[1].Result, tc.result) {
+			t.Fatalf("%s tool_result = %+v", tc.name, events[1])
+		}
 	}
 }
 

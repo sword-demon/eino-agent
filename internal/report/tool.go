@@ -27,20 +27,17 @@ type queryArgs struct {
 // schemaToolResult is db_schema's whole output; Code/Error carry the shared
 // error envelope on failure.
 type schemaToolResult struct {
-	Tables []Table `json:"tables,omitempty"`
-	Code   int     `json:"code,omitempty"`
-	Error  string  `json:"error,omitempty"`
+	SchemaResult
+	Code  int    `json:"code,omitempty"`
+	Error string `json:"error,omitempty"`
 }
 
-// queryToolResult is db_query's whole output. RowCount is kept on errors too
-// so the shape stays stable for the model.
+// queryToolResult is db_query's whole output. The embedded QueryResult keeps
+// rows and truncated present even when empty (the model should not guess).
 type queryToolResult struct {
-	Columns   []string `json:"columns,omitempty"`
-	Rows      [][]any  `json:"rows,omitempty"`
-	RowCount  int      `json:"row_count"`
-	Truncated bool     `json:"truncated,omitempty"`
-	Code      int      `json:"code,omitempty"`
-	Error     string   `json:"error,omitempty"`
+	QueryResult
+	Code  int    `json:"code,omitempty"`
+	Error string `json:"error,omitempty"`
 }
 
 // NewTools builds the db_schema and db_query tools over one reporter. Both
@@ -55,9 +52,12 @@ func NewTools(reporter *Reporter) ([]einoTool.InvokableTool, error) {
 		func(ctx context.Context, _ schemaArgs) (schemaToolResult, error) {
 			result, err := reporter.Schema(ctx)
 			if err != nil {
+				if ctx.Err() != nil {
+					return schemaToolResult{}, ctx.Err()
+				}
 				return schemaToolResult{Code: 500, Error: tool.Redact(err.Error())}, nil
 			}
-			return schemaToolResult{Tables: result.Tables}, nil
+			return schemaToolResult{SchemaResult: result}, nil
 		},
 	)
 	if err != nil {
@@ -65,22 +65,21 @@ func NewTools(reporter *Reporter) ([]einoTool.InvokableTool, error) {
 	}
 	query, err := utils.InferTool(
 		queryToolName,
-		"执行一条只读 SQL 查询：仅允许单条 SELECT，最多 200 行，超时 5 秒；先用 db_schema 了解表结构。",
+		fmt.Sprintf("执行一条只读 SQL 查询：仅允许单条 SELECT，最多 %d 行，超时 %s；先用 db_schema 了解表结构。",
+			reporter.opts.MaxRows, reporter.opts.Timeout),
 		func(ctx context.Context, args queryArgs) (queryToolResult, error) {
 			result, err := reporter.Query(ctx, args.SQL)
 			if err != nil {
+				if ctx.Err() != nil {
+					return queryToolResult{}, ctx.Err()
+				}
 				code := 500
 				if errors.Is(err, ErrInvalidQuery) {
 					code = 400
 				}
 				return queryToolResult{Code: code, Error: tool.Redact(err.Error())}, nil
 			}
-			return queryToolResult{
-				Columns:   result.Columns,
-				Rows:      result.Rows,
-				RowCount:  result.RowCount,
-				Truncated: result.Truncated,
-			}, nil
+			return queryToolResult{QueryResult: result}, nil
 		},
 	)
 	if err != nil {
