@@ -13,14 +13,17 @@ import (
 
 // RAGChunk is one indexed slice of a workspace file, optionally carrying its
 // embedding. Vector is nil for chunks indexed without an embedding backend.
+// ContentHash is the chunker's SHA-256 (first 8 bytes hex): the rebuild
+// pipeline compares it to skip files whose content did not change.
 type RAGChunk struct {
-	ID        uint   `gorm:"primaryKey"`
-	RootHash  string `gorm:"column:root_hash;type:text;not null;index:idx_rag_chunks_root_path,priority:1"`
-	Path      string `gorm:"type:text;not null;index:idx_rag_chunks_root_path,priority:2;index:idx_rag_chunks_path"`
-	StartLine int    `gorm:"not null"`
-	EndLine   int    `gorm:"not null"`
-	Content   string `gorm:"type:text;not null"`
-	Vector    []byte `gorm:"type:blob"`
+	ID          uint   `gorm:"primaryKey"`
+	RootHash    string `gorm:"column:root_hash;type:text;not null;index:idx_rag_chunks_root_path,priority:1"`
+	Path        string `gorm:"type:text;not null;index:idx_rag_chunks_root_path,priority:2;index:idx_rag_chunks_path"`
+	StartLine   int    `gorm:"not null"`
+	EndLine     int    `gorm:"not null"`
+	ContentHash string `gorm:"column:content_hash;type:text;not null;default:''"`
+	Content     string `gorm:"type:text;not null"`
+	Vector      []byte `gorm:"type:blob"`
 }
 
 func (RAGChunk) TableName() string {
@@ -29,11 +32,12 @@ func (RAGChunk) TableName() string {
 
 // StoredRAGChunk is a loaded chunk with its vector decoded back to floats.
 type StoredRAGChunk struct {
-	Path      string
-	StartLine int
-	EndLine   int
-	Content   string
-	Vector    []float64
+	Path        string
+	StartLine   int
+	EndLine     int
+	ContentHash string
+	Content     string
+	Vector      []float64
 }
 
 // StoreRAGChunks replaces every stored chunk of one file path: the old rows
@@ -69,11 +73,12 @@ func (s *Store) StoreRAGChunks(ctx context.Context, rootHash string, chunks []RA
 		}
 		for i := range chunks {
 			row := RAGChunk{
-				RootHash:  rootHash,
-				Path:      chunks[i].Path,
-				StartLine: chunks[i].StartLine,
-				EndLine:   chunks[i].EndLine,
-				Content:   chunks[i].Content,
+				RootHash:    rootHash,
+				Path:        chunks[i].Path,
+				StartLine:   chunks[i].StartLine,
+				EndLine:     chunks[i].EndLine,
+				ContentHash: chunks[i].ContentHash,
+				Content:     chunks[i].Content,
 			}
 			if chunks[i].Vector != nil {
 				blob, err := encodeVector(chunks[i].Vector)
@@ -97,11 +102,12 @@ func (s *Store) StoreRAGChunks(ctx context.Context, rootHash string, chunks []RA
 
 // RAGChunkInput is one chunk as the indexing pipeline hands it in.
 type RAGChunkInput struct {
-	Path      string
-	StartLine int
-	EndLine   int
-	Content   string
-	Vector    []float64
+	Path        string
+	StartLine   int
+	EndLine     int
+	ContentHash string
+	Content     string
+	Vector      []float64
 }
 
 // LoadRAGChunks loads every chunk stored under a root hash, vectors decoded.
@@ -120,10 +126,11 @@ func (s *Store) LoadRAGChunks(ctx context.Context, rootHash string) ([]StoredRAG
 	out := make([]StoredRAGChunk, 0, len(rows))
 	for _, row := range rows {
 		chunk := StoredRAGChunk{
-			Path:      row.Path,
-			StartLine: row.StartLine,
-			EndLine:   row.EndLine,
-			Content:   row.Content,
+			Path:        row.Path,
+			StartLine:   row.StartLine,
+			EndLine:     row.EndLine,
+			ContentHash: row.ContentHash,
+			Content:     row.Content,
 		}
 		if len(row.Vector) > 0 {
 			vec, err := decodeVector(row.Vector)

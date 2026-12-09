@@ -263,22 +263,8 @@ func (idx *BM25Index) Search(query string, topK int) []RankedDoc {
 	for id, score := range scores {
 		ranked = append(ranked, RankedDoc{ID: id, Score: score})
 	}
-	// Insertion sort by score desc, capped at topK: the candidate set is at
-	// most the whole corpus but callers want only the first few.
-	top := ranked[:0]
-	for _, r := range ranked {
-		pos := len(top)
-		if pos == topK && top[pos-1].Score >= r.Score {
-			continue
-		}
-		if pos < topK {
-			top = append(top, r)
-		} else {
-			top[pos-1] = r
-		}
-		for i := len(top) - 1; i > 0 && top[i].Score > top[i-1].Score; i-- {
-			top[i], top[i-1] = top[i-1], top[i]
-		}
-	}
-	return top
+	return topKCapped(ranked, topK)
 }
+
+func (d RankedDoc) getID() string     { return d.ID }
+func (d RankedDoc) getScore() float64 { return d.Score }

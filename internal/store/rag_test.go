@@ -11,9 +11,9 @@ func TestRAGChunkRoundTrip(t *testing.T) {
 	ctx := context.Background()
 
 	chunks := []RAGChunkInput{
-		{Path: "a.go", StartLine: 1, EndLine: 60, Content: "package a", Vector: []float64{0.5, -0.25, 1.0}},
-		{Path: "a.go", StartLine: 51, EndLine: 110, Content: "func b()", Vector: nil},
-		{Path: "b.md", StartLine: 1, EndLine: 30, Content: "# title", Vector: []float64{1, 2, 3}},
+		{Path: "a.go", StartLine: 1, EndLine: 60, ContentHash: "h1", Content: "package a", Vector: []float64{0.5, -0.25, 1.0}},
+		{Path: "a.go", StartLine: 51, EndLine: 110, ContentHash: "h2", Content: "func b()", Vector: nil},
+		{Path: "b.md", StartLine: 1, EndLine: 30, ContentHash: "h3", Content: "# title", Vector: []float64{1, 2, 3}},
 	}
 	ids, err := st.StoreRAGChunks(ctx, "/repo", chunks)
 	if err != nil {
@@ -31,7 +31,7 @@ func TestRAGChunkRoundTrip(t *testing.T) {
 		t.Fatalf("loaded = %d, want 3", len(loaded))
 	}
 	if loaded[0].Path != "a.go" || loaded[0].StartLine != 1 || loaded[0].EndLine != 60 ||
-		loaded[0].Content != "package a" {
+		loaded[0].ContentHash != "h1" || loaded[0].Content != "package a" {
 		t.Fatalf("chunk0 = %+v", loaded[0])
 	}
 	if len(loaded[0].Vector) != 3 || loaded[0].Vector[1] != -0.25 {

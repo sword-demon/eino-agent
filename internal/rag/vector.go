@@ -73,24 +73,11 @@ func (idx *VectorIndex) Search(query []float64, topK int) []RankedChunk {
 		}
 		ranked = append(ranked, RankedChunk{ID: id, Score: score})
 	}
-	// Insertion sort descending, capped at topK — same shape as BM25Index.
-	top := make([]RankedChunk, 0, min(topK, len(ranked)))
-	for _, r := range ranked {
-		pos := len(top)
-		if pos == topK && top[pos-1].Score >= r.Score {
-			continue
-		}
-		if pos < topK {
-			top = append(top, r)
-		} else {
-			top[pos-1] = r
-		}
-		for i := len(top) - 1; i > 0 && top[i].Score > top[i-1].Score; i-- {
-			top[i], top[i-1] = top[i-1], top[i]
-		}
-	}
-	return top
+	return topKCapped(ranked, topK)
 }
+
+func (c RankedChunk) getID() string     { return c.ID }
+func (c RankedChunk) getScore() float64 { return c.Score }
 
 // Dimensions reports the vector length the index currently holds, or 0 when
 // empty. Callers use it to detect a stale index after the embedding model
