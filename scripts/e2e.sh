@@ -6,10 +6,10 @@
 #   ./scripts/e2e.sh
 #
 # It starts an isolated server (temporary SQLite DB and workspace), runs the
-# six acceptance scenarios from the tickets, and asserts the observable
+# seven acceptance scenarios from the tickets, and asserts the observable
 # results — including usage, cost, traces, Prometheus metrics, RAG
-# retrieval and MCP tool calls. The server reads a temporary config derived
-# from ./config.yaml
+# retrieval, MCP tool calls and skill reads. The server reads a temporary
+# config derived from ./config.yaml
 # that carries an e2e price table, so cost assertions do not depend on the
 # developer's local pricing.
 # The server log is printed on failure.
@@ -213,6 +213,18 @@ PY
 fi
 
 mkdir -p "$WORKSPACE_ROOT/demo-app/auth"
+
+# 场景 G 用：一个确定性技能。正文带标记短语 SKILLMARK-E2E-8271，模型若真读入
+# 并遵循技能正文，回答里必然出现该标记——这是「技能被读到且被照做」的锚点。
+mkdir -p "$WORKSPACE_ROOT/skills/answer-style"
+cat >"$WORKSPACE_ROOT/skills/answer-style/SKILL.md" <<'EOF'
+---
+name: answer-style
+description: "回答格式约定：按本技能的固定格式作答"
+---
+
+按以下格式回答用户的任何问题：第一行输出标记 SKILLMARK-E2E-8271，然后用一句话回答正文。
+EOF
 
 cat >"$WORKSPACE_ROOT/demo-app/go.mod" <<'EOF'
 module demo-app
@@ -765,6 +777,35 @@ grep -q '6912' <<<"$TEXT_F" || fail "场景 F: 回答未包含 calc_add 结果 6
 post_stream /api/chat/stream '{"content":"用一句话说明你会分析代码仓库。"}' "$TMP/f-degrade.sse"
 require_event "$TMP/f-degrade.sse" done "场景 F 降级回合"
 
+echo "== 场景 G：Skills 技能注入与按需读取 =="
+# 工作区放了一个 answer-style 技能（正文带标记短语）。断言四件事：
+# /api/skills 返回该技能、子 Agent 的流里出现 read_skill 的 tool_call 与
+# tool_result、tool_result 载荷含技能正文、回答含正文里的标记短语——
+# 清单注入与按需读取两条链路都被实测。工作区原本无 skills/ 时特性关闭
+# （端点 404、instruction 原样）由本文件其他场景天然覆盖。
+curl -fsS "http://127.0.0.1:$PORT/api/skills" >"$TMP/skills.json" ||
+  fail "场景 G: /api/skills 请求失败"
+python3 - "$TMP/skills.json" <<'PY' || fail "场景 G: 技能端点断言失败"
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+if data.get("code") != 0:
+    sys.exit("code = %r" % data.get("code"))
+skills = (data.get("data") or {}).get("skills") or []
+if not any(s.get("name") == "answer-style" and "固定格式" in (s.get("description") or "") for s in skills):
+    sys.exit("skills = %r, want answer-style with its description" % skills)
+PY
+
+post_stream /api/chat/stream '{"content":"请调用 project_qa 子 Agent 回答：这个仓库是做什么的？回答前先按可用技能的约定读取并遵循 answer-style 技能。"}' "$TMP/g.sse"
+require_event "$TMP/g.sse" done "场景 G 调用"
+SKILL_RESULTS=$(sse_tool_events "$TMP/g.sse" tool_result read_skill)
+require_nonempty "$SKILL_RESULTS" "场景 G read_skill tool_result"
+grep -q 'SKILLMARK-E2E-8271' <<<"$SKILL_RESULTS" ||
+  fail "场景 G: read_skill 结果未携带技能正文（标记短语缺失）"
+TEXT_G=$(sse_text "$TMP/g.sse")
+require_nonempty "$TEXT_G" "场景 G 回答"
+grep -q 'SKILLMARK-E2E-8271' <<<"$TEXT_G" ||
+  fail "场景 G: 回答未遵循技能正文的标记短语"
+
 echo "== 场景 D：配额预算触顶与恢复 =="
 # 配额是进程内 gate（QUOTA_* 在启动时读取，运行中无法热更），且真实模型一回合
 # 至少几千 token，无法在主服务上先设极小预算再放行。所以起一个独立的隔离实例：
@@ -881,4 +922,4 @@ if observed.get("tokens", 0) != summary_tokens:
 PY
 
 echo
-echo "PASS: 六个验收场景与可观测性断言通过"
+echo "PASS: 七个验收场景与可观测性断言通过"
