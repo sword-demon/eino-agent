@@ -28,6 +28,10 @@ type Agent struct {
 type Options struct {
 	CheckPointStore adk.CheckPointStore
 	ApprovalStore   ApprovalStore
+	// ModelRetry and ModelFailover come from ModelRetryConfig and
+	// ModelFailoverConfig; nil leaves that layer off.
+	ModelRetry    *adk.ModelRetryConfig
+	ModelFailover *adk.ModelFailoverConfig[*schema.Message]
 }
 
 // ErrInterrupted reports that the run stopped for a user approval decision.
@@ -102,12 +106,14 @@ func NewWithSubAgentsAndOptions(ctx context.Context, chatModel model.BaseModel[*
 			childInstruction += readToolInstruction
 		}
 		childConfig := &adk.ChatModelAgentConfig{
-			Name:          sub.Name,
-			Description:   sub.Description,
-			Instruction:   childInstruction,
-			Model:         chatModel,
-			MaxIterations: adkIterationCeiling,
-			Handlers:      []adk.ChatModelAgentMiddleware{newForceAnswerMiddleware(sub.MaxIterations)},
+			Name:                sub.Name,
+			Description:         sub.Description,
+			Instruction:         childInstruction,
+			Model:               chatModel,
+			MaxIterations:       adkIterationCeiling,
+			Handlers:            []adk.ChatModelAgentMiddleware{newForceAnswerMiddleware(sub.MaxIterations)},
+			ModelRetryConfig:    options.ModelRetry,
+			ModelFailoverConfig: options.ModelFailover,
 		}
 		if len(sub.Tools) > 0 {
 			childConfig.ToolsConfig = adk.ToolsConfig{
@@ -134,12 +140,14 @@ func NewWithSubAgentsAndOptions(ctx context.Context, chatModel model.BaseModel[*
 	}
 
 	config := &adk.ChatModelAgentConfig{
-		Name:          mainAgentName,
-		Description:   "代码学习与项目分析助手",
-		Instruction:   instruction,
-		Model:         chatModel,
-		MaxIterations: adkIterationCeiling,
-		Handlers:      []adk.ChatModelAgentMiddleware{newForceAnswerMiddleware(maxIterations)},
+		Name:                mainAgentName,
+		Description:         "代码学习与项目分析助手",
+		Instruction:         instruction,
+		Model:               chatModel,
+		MaxIterations:       adkIterationCeiling,
+		Handlers:            []adk.ChatModelAgentMiddleware{newForceAnswerMiddleware(maxIterations)},
+		ModelRetryConfig:    options.ModelRetry,
+		ModelFailoverConfig: options.ModelFailover,
 	}
 	if len(allTools) > 0 {
 		toolsConfig := compose.ToolsNodeConfig{Tools: allTools, ExecuteSequentially: true}

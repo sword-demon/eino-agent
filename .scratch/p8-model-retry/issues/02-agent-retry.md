@@ -6,17 +6,30 @@
 
 **Blocked by:** 无
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] 新增 `internal/agent/retry.go`：
+- [x] 新增 `internal/agent/retry.go`：
   - `isRetryable(ctx, err) bool`：`ctx.Err() != nil` 或 `context.Canceled` → false；`*openai.APIError` 的 `HTTPStatusCode == 429 || >= 500` → true，其余 4xx → false；非 APIError → true（网络/IO）。
   - `ModelRetryConfig(maxRetries int) *adk.ModelRetryConfig`：`MaxRetries <= 0` 返回 nil；`ShouldRetry` 委托 `isRetryable`，返回 `&adk.TypedRetryDecision[*schema.Message]{Retry: ...}`。
   - `ModelFailoverConfig(fallback model.BaseModel[*schema.Message]) *adk.ModelFailoverConfig[*schema.Message]`：`fallback == nil` 返回 nil；`MaxRetries: 1`；`ShouldFailover` 剥离 `*adk.RetryExhaustedError` 后用 `isRetryable` 判定；`GetFailoverModel` 返回备用模型 + nil 输入。
-- [ ] `Options` 新增 `ModelRetry *adk.ModelRetryConfig` 与 `ModelFailover *adk.ModelFailoverConfig[*schema.Message]`，同时写入主 Agent 与每个子 Agent 的 `adk.ChatModelAgentConfig`。
-- [ ] 单元测试（`internal/agent/retry_test.go`）：`isRetryable` 表驱动（429/500/503/400/401/403/context.Canceled/ctx 已取消/普通 error）；构造器 nil 语义；`ShouldFailover` 能解包 `RetryExhaustedError`。
-- [ ] 单元测试（`internal/agent/agent_test.go` 补）：带重试配置的 Agent 在 stub 模型首次报 500、第二次成功时返回成功结果；400 时不重试。
-- [ ] `go test ./internal/agent/...`、`go vet` 通过。
+- [x] `Options` 新增 `ModelRetry *adk.ModelRetryConfig` 与 `ModelFailover *adk.ModelFailoverConfig[*schema.Message]`，同时写入主 Agent 与每个子 Agent 的 `adk.ChatModelAgentConfig`。
+- [x] 单元测试（`internal/agent/retry_test.go`）：`isRetryable` 表驱动（429/500/503/400/401/403/context.Canceled/ctx 已取消/普通 error）；构造器 nil 语义；`ShouldFailover` 能解包 `RetryExhaustedError`。
+- [x] 单元测试（`internal/agent/agent_test.go` 补）：带重试配置的 Agent 在 stub 模型首次报 500、第二次成功时返回成功结果；400 时不重试。
+- [x] `go test ./internal/agent/...`、`go vet` 通过。
 
 ## Answer
+
+**实现**：
+
+- 新增 `internal/agent/retry.go`（约 70 行）：
+  - `isRetryable(ctx, err)`：`ctx.Err() != nil` → false；`context.Canceled`/`DeadlineExceeded` → false；`*openai.APIError` 的 `HTTPStatusCode` 为 429 或 ≥500 → true，其余状态码（含无状态码的 APIError）→ false；非 APIError（网络/IO）→ true。
+  - `ModelRetryConfig(maxRetries)`：`<= 0` 返回 nil（不包重试层）；否则 `MaxRetries` + `ShouldRetry` 委托 `isRetryable`。`BackoffFunc` 留空，用 ADK 默认指数退避 + 抖动。
+  - `ModelFailoverConfig(fallback)`：`nil` 返回 nil；`MaxRetries: 1`；`ShouldFailover` 先 `errors.As` 解包 `*adk.RetryExhaustedError` 再分类；`GetFailoverModel` 恒返回备用模型与 nil 输入。
+- `Options` 增 `ModelRetry` / `ModelFailover`，同时写入主 Agent 与每个子 Agent 的 `adk.ChatModelAgentConfig`（四条链路一致）。
+- 测试：`isRetryable` 13 个表驱动用例；两个构造器的 nil 语义与回调行为；`ShouldFailover` 解包耗尽错误；`flakyModel` 驱动真实 Agent —— 500 后重试成功（2 次调用）、400 不重试（1 次调用）。
+- `retry.go` 语句覆盖率 100%。
+
+**结果**：`go test ./internal/agent/` 35 passed，`go vet`/`gofmt` 干净。
+
 
 ## Comments
