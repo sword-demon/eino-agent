@@ -164,6 +164,19 @@ description: "评审 Go 代码的步骤与方法论"
 - **读取**：`read_skill` 只接受清单里已注册的技能名（白名单语义，路径永不来自模型输入）；返回 SKILL.md 全文，超 `read_max_chars` 截断。
 - **关闭**：零技能（无 `skills/` 目录或目录为空）时特性整体关闭——无工具、无提示词段、端点 404。
 
+## 数据库报表（db_report）
+
+`db_report` 子 Agent 把自然语言的数据问题翻译成 SQL，查询**本服务自己的 SQLite 数据库**并输出 Markdown 报表（见 `docs/adr/0007`）。它不连接 MySQL 等外部报表库——clone 下来就能跑，库里的会话、消息、模型调用、Span、RAG 分块就是现成的数据集。
+
+```text
+用户：统计 model_calls 里每个模型的调用次数和总 token
+主 Agent → db_report → db_schema（看表结构）→ db_query（单条 SELECT）→ Markdown 表格 + 结论
+```
+
+- **只读双保险**：独立连接以 `mode=ro` + `PRAGMA query_only=ON` 打开；语句只允许单条 `SELECT`/`WITH`，写关键词与 `sqlite_*` 系统表被拒——模型写不进任何数据。
+- **上限**：单次最多返回 200 行、单元格超 300 字符截断、查询超时 5 秒；`cost_micros` 按微单位换算成元展示。
+- **隔离**：`db_schema`/`db_query` 只挂在 `db_report` 子 Agent；repo_analyzer/project_qa 不持有 SQL 能力。
+
 ## 终端隔离
 
 `terminal_exec` 有三层约束：
@@ -414,7 +427,7 @@ curl -sS 'http://127.0.0.1:8088/api/traces/<trace_id>'
 - 审批中断后恢复的回合在 `/api/traces` 里是**两条 trace**（共享同一个 `turn_id`）；需要合并时按 `turn_id` 聚合，`/api/sessions/:id/usage` 已经这样做了。
 - 没有告警、Grafana 面板和采样配置；改价不会回溯重算历史成本。
 
-## 三个验收场景
+## 验收场景
 
 ### 手工 curl 示例
 
@@ -473,6 +486,7 @@ cp .env.example .env   # 填入真实 Key
 - 场景 B：同一会话追问 `auth.Login`，回答引用 `auth/auth.go` 行号；追问不存在的支付模块时明确说没有证据。
 - 场景 C：`rm -rf marker.txt` 触发 `interrupt`；批准后文件删除；另一次拒绝后文件保留，两次运行都以 `done` 结束。
 - 场景 E（RAG）：索引 demo 仓库 → `/api/rag/status` 字段一致 → `knowledge_search` 检索返回带路径行号的结果 → `project_qa` 回答引用检索命中的真实路径。配了 `EMBEDDING_API_KEY` 时断言 `has_embedding=true` 的语义检索；未配置时断言降级链路（`has_embedding=false`、检索仍返回 BM25 结果）后跳过语义断言——两种模式都必须 PASS。
+- 场景 H（数据库报表）：预置一条标记 `model_calls` 记录 → `db_report` 先 `db_schema` 后 `db_query` → 查询结果与回答都含标记模型，回答为 Markdown 表格。
 - 可观测性：真实回合的 `done` 事件带 `usage`（四个 token 字段，`total_tokens > 0`）与 `cost`（`amount_micros`/`currency`/`unpriced`，且 `unpriced` 为 false、`amount_micros > 0`）；场景 A 用 `curl -D` 记下响应头 `X-Request-ID`，再断言 `/api/traces?session_id=...` 里存在与该请求 ID 对应的 `trace_id`（即按「请求 ID → trace ID」规则换算后的值），从而证明请求与 trace 真的关联上了；trace 列表按开始时间倒序（解析成时间后比较）；`/api/traces/:trace_id` 返回带 `parent_span_id` 的 span 树；`/metrics` 暴露 `agent_turns_total{status="ok"}`、`model_tokens_total` 与大于 0 的 `cost_micros_total{model="<当前模型>"}`。
 
 脚本从 `./config.yaml` 派生一份临时配置（只替换 `telemetry` 与 `pricing` 两块）并通过 `CONFIG_PATH` 指给服务，其中带一张 `version: "e2e"` 的价格表，模型名取 `DEEPSEEK_MODEL`、`.env` 或 `config.yaml` 里的 `deepseek.model`。所以成本断言不依赖本地是否配了价格，也不会把数据发到 OTLP 后端。
@@ -526,7 +540,7 @@ go vet ./...
 
 ## P1 不包含
 
-React 前端与 Markdown/Mermaid 渲染、审批弹窗；数据库报表子 Agent；JWT 与多用户鉴权（配额已按全局单用户落地，见「配额（预算上限）」，多用户分域随 JWT 一起做）；etcd 热更新；容器化与 CI/CD；Windows 支持；模型自动重试与故障转移。RAG 已随 P4 落地（见「检索增强（RAG）」）；MCP 客户端已随 P5 落地（见「MCP 工具接入」）；Skills 已随 P6 落地（见「Skills（技能注入）」）。
+React 前端与 Markdown/Mermaid 渲染、审批弹窗；JWT 与多用户鉴权（配额已按全局单用户落地，见「配额（预算上限）」，多用户分域随 JWT 一起做）；etcd 热更新；容器化与 CI/CD；Windows 支持；模型自动重试与故障转移。RAG 已随 P4 落地（见「检索增强（RAG）」）；MCP 客户端已随 P5 落地（见「MCP 工具接入」）；Skills 已随 P6 落地（见「Skills（技能注入）」）；数据库报表已随 P7 落地（见「数据库报表（db_report）」）。
 
 ## 目录
 
@@ -539,6 +553,7 @@ internal/egress/      HTTP 出站域名白名单
 internal/rag/         RAG：分块、BM25、向量、RRF 融合、索引器
 internal/mcp/         MCP 客户端、工具桥接、状态管理
 internal/skill/       技能扫描（SKILL.md）、read_skill 工具
+internal/report/      只读 SQLite 报表查询（db_schema / db_query）
 internal/store/       SQLite 持久化（会话、消息、审批、检查点、RAG chunk）
 internal/telemetry/   OTel 追踪、Prometheus 指标、成本计价、HTTP 中间件
 internal/tool/        工作区、终端、HTTP 工具与安全限制

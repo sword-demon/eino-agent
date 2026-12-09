@@ -1,6 +1,6 @@
 # P7 db_report：只读数据库报表子 Agent
 
-Status: ready-for-agent
+Status: resolved
 
 ## Problem Statement
 
@@ -38,14 +38,14 @@ P1 的 Out of Scope 里点名了「`db_report` 子 Agent、MySQL 连接、数据
 
 ## Acceptance
 
-- [ ] `internal/report`：`Open` 只读打开（`mode=ro` + `query_only`）；`Schema` 返回用户表/列/行数；`Query` 仅接受单条 SELECT/WITH，拒绝写语句与系统表，最多 200 行、单元格超 300 字符截断、查询超时 5s（可由 Options 覆盖）。
-- [ ] `db_schema` / `db_query` 工具：经 observed 包装产生 tool_call/tool_result 事件；参数与执行失败返回错误信封（400/500），不返回 Go error 中断 run。
-- [ ] `db_report` 子 Agent 注册：instruction 固定先 schema 后 query、输出 Markdown 报表；工具集仅 DB 两件套；主 Agent 提示词包含 db_report 路由规则。
-- [ ] 配置 `agent.db_report_max_iterations`（默认 10、>0 校验、env 覆盖）。
-- [ ] 集成测试：真实 SQLite 上 Schema/Query/写拒绝/多语句/行数上限/超时；工具信封与事件。
-- [ ] `go test ./...`、`go vet` 通过；`internal/report` 覆盖率 ≥80%。
-- [ ] e2e（真实 Key）：预置一条标记 model_calls 记录 → 对话让 `db_report` 统计各模型调用次数 → 流里有 `db_schema`/`db_query` 的 tool_call 与 tool_result、回答含标记记录与 Markdown 表格。
-- [ ] README「P1 不包含」移除数据库报表子 Agent；GLOSSARY 补词条；ADR-0007 记录 D1/D2/D3/D4。
+- [x] `internal/report`：`Open` 只读打开（`mode=ro` + `query_only`）；`Schema` 返回用户表/列/行数；`Query` 仅接受单条 SELECT/WITH，拒绝写语句与系统表，最多 200 行、单元格超 300 字符截断、查询超时 5s（可由 Options 覆盖）。
+- [x] `db_schema` / `db_query` 工具：经 observed 包装产生 tool_call/tool_result 事件；参数与执行失败返回错误信封（400/500），不返回 Go error 中断 run。
+- [x] `db_report` 子 Agent 注册：instruction 固定先 schema 后 query、输出 Markdown 报表；工具集仅 DB 两件套；主 Agent 提示词包含 db_report 路由规则。
+- [x] 配置 `agent.db_report_max_iterations`（默认 10、>0 校验、env 覆盖）。
+- [x] 集成测试：真实 SQLite 上 Schema/Query/写拒绝/多语句/行数上限/超时；工具信封与事件。
+- [x] `go test ./...`、`go vet` 通过；`internal/report` 覆盖率 ≥80%。
+- [x] e2e（真实 Key）：预置一条标记 model_calls 记录 → 对话让 `db_report` 统计各模型调用次数 → 流里有 `db_schema`/`db_query` 的 tool_call 与 tool_result、回答含标记记录与 Markdown 表格。
+- [x] README「P1 不包含」移除数据库报表子 Agent；GLOSSARY 补词条；ADR-0007 记录 D1/D2/D3/D4。
 
 ## Out of Scope
 

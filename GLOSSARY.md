@@ -15,12 +15,16 @@ _Avoid_: Bot, assistant
 _Avoid_: Orchestrator, router
 
 **子 Agent（Sub-agent）**:
-通过 **AgentTool** 暴露给**主 Agent** 的独立 **Agent**，专注一类任务，例如仓库分析或项目问答。
+通过 **AgentTool** 暴露给**主 Agent** 的独立 **Agent**，专注一类任务，例如仓库分析、项目问答或数据库报表。
 _Avoid_: Worker, helper agent
 
 **AgentTool**:
 把**子 Agent** 包装成**工具**供父 **Agent** 调用的适配器。
 _Avoid_: Sub-agent tool, agent wrapper
+
+**数据库报表（DB Report）**:
+由 `db_report` **子 Agent** 把自然语言数据问题翻译成只读 SQL、查询服务自身 SQLite 并以 Markdown 表格呈现的任务；`db_schema`/`db_query` 只挂在该子 Agent 上。
+_Avoid_: SQL agent, report bot
 
 **Tool（工具）**:
 模型可调用的确定性能力，例如扫描仓库、读取文件、执行终端命令。
