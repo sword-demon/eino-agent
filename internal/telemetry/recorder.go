@@ -281,6 +281,16 @@ func RecorderFrom(ctx context.Context) *Recorder {
 	return recorder
 }
 
+// RecordQuotaRejected counts one turn the quota gate turned away. It is safe
+// on a nil recorder (metrics off) and never fails: observability must not
+// change the rejection response.
+func (r *Recorder) RecordQuotaRejected(ctx context.Context, scope string) {
+	if r == nil {
+		return
+	}
+	r.metrics.recordQuotaRejected(ctx, scope)
+}
+
 func turnFrom(ctx context.Context) *Turn {
 	turn, _ := ctx.Value(turnKey{}).(*Turn)
 	return turn

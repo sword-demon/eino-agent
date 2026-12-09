@@ -23,6 +23,7 @@ const (
 	labelMethod = "method"
 	labelRoute  = "route"
 	labelStatus = "status"
+	labelScope  = "scope"
 	labelAgent  = "agent"
 	labelModel  = "model"
 	labelKind   = "kind"
@@ -55,6 +56,7 @@ type metrics struct {
 	costMicros    metric.Int64Counter
 	toolCalls     metric.Int64Counter
 	toolDuration  metric.Float64Histogram
+	quotaRejected metric.Int64Counter
 }
 
 // newMetrics registers every instrument on the recorder's meter. The set is
@@ -111,7 +113,19 @@ func newMetrics(provider metric.MeterProvider) (*metrics, error) {
 		"Tool call duration in seconds"); err != nil {
 		return nil, err
 	}
+	if m.quotaRejected, err = meter.Int64Counter("quota.rejected",
+		metric.WithDescription("Turns rejected by the quota gate, by quota scope")); err != nil {
+		return nil, fmt.Errorf("create quota.rejected: %w", err)
+	}
 	return &m, nil
+}
+
+// recordQuotaRejected counts one turn the quota gate turned away.
+func (m *metrics) recordQuotaRejected(ctx context.Context, scope string) {
+	if m == nil {
+		return
+	}
+	m.quotaRejected.Add(ctx, 1, metric.WithAttributes(attribute.String(labelScope, scope)))
 }
 
 // recordHTTP counts one finished HTTP request.

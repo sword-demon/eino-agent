@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"eino-agent/internal/store"
+	"eino-agent/internal/telemetry"
 )
 
 // ErrQuotaExceeded rejects a turn that would spend beyond the configured
@@ -136,6 +137,20 @@ func (g *QuotaGate) Check(ctx context.Context) error {
 		return nil
 	}
 	exceeded.ResetAt = resetAt
+	attrs := []any{"scope", exceeded.Scope, "period", g.period}
+	if exceeded.Token != nil {
+		attrs = append(attrs, "token_limit", exceeded.Token.Limit, "token_observed", exceeded.Token.Observed)
+	}
+	if exceeded.Cost != nil {
+		attrs = append(attrs, "cost_limit", exceeded.Cost.Limit, "cost_observed", exceeded.Cost.Observed)
+	}
+	if resetAt != nil {
+		attrs = append(attrs, "reset_at", resetAt.Format(time.RFC3339))
+	}
+	g.logger.Warn("quota exceeded", attrs...)
+	if recorder := telemetry.RecorderFrom(ctx); recorder != nil {
+		recorder.RecordQuotaRejected(ctx, exceeded.Scope)
+	}
 	return exceeded
 }
 
