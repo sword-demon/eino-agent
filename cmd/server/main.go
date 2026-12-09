@@ -117,7 +117,7 @@ func run() error {
 		return fmt.Errorf("build deepseek chat model: %w", err)
 	}
 
-	modelOptions, err := modelReliabilityOptions(context.Background(), cfg.DeepSeek, logger)
+	modelOptions, err := modelReliabilityOptions(cfg.DeepSeek, logger)
 	if err != nil {
 		return err
 	}
@@ -410,32 +410,34 @@ func run() error {
 
 // modelReliabilityOptions turns the deepseek config into ADK retry/failover
 // configs. Both are off (nil) unless configured, keeping P1 behaviour.
-func modelReliabilityOptions(ctx context.Context, cfg config.DeepSeekConfig, logger *slog.Logger) (agent.Options, error) {
+func modelReliabilityOptions(cfg config.DeepSeekConfig, logger *slog.Logger) (agent.Options, error) {
 	options := agent.Options{ModelRetry: agent.ModelRetryConfig(cfg.MaxRetries)}
 	if options.ModelRetry != nil {
 		logger.Info("model retry enabled", "max_retries", cfg.MaxRetries)
 	}
-	if strings.TrimSpace(cfg.FallbackModel) == "" {
+	fallbackModel := strings.TrimSpace(cfg.FallbackModel)
+	if fallbackModel == "" {
 		return options, nil
 	}
-	baseURL, apiKey := cfg.FallbackBaseURL, cfg.FallbackAPIKey
-	if strings.TrimSpace(baseURL) == "" {
+	baseURL := strings.TrimSpace(cfg.FallbackBaseURL)
+	if baseURL == "" {
 		baseURL = cfg.BaseURL
 	}
-	if strings.TrimSpace(apiKey) == "" {
+	apiKey := strings.TrimSpace(cfg.FallbackAPIKey)
+	if apiKey == "" {
 		apiKey = cfg.APIKey
 	}
-	fallback, err := openai.NewChatModel(ctx, &openai.ChatModelConfig{
+	fallback, err := openai.NewChatModel(context.Background(), &openai.ChatModelConfig{
 		APIKey:  apiKey,
 		BaseURL: baseURL,
-		Model:   cfg.FallbackModel,
+		Model:   fallbackModel,
 		Timeout: cfg.Timeout,
 	})
 	if err != nil {
-		return agent.Options{}, fmt.Errorf("build fallback chat model: %w", err)
+		return options, fmt.Errorf("build fallback chat model: %w", err)
 	}
 	options.ModelFailover = agent.ModelFailoverConfig(fallback)
-	logger.Info("model failover enabled", "fallback_model", cfg.FallbackModel)
+	logger.Info("model failover enabled", "fallback_model", fallbackModel)
 	return options, nil
 }
 
