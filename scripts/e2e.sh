@@ -6,10 +6,11 @@
 #   ./scripts/e2e.sh
 #
 # It starts an isolated server (temporary SQLite DB and workspace), runs the
-# three acceptance scenarios from the ticket, and asserts the observable
-# results — including usage, cost, traces and Prometheus metrics. The server
-# reads a temporary config derived from ./config.yaml that carries an e2e price
-# table, so cost assertions do not depend on the developer's local pricing.
+# five acceptance scenarios from the tickets, and asserts the observable
+# results — including usage, cost, traces, Prometheus metrics and RAG
+# retrieval. The server reads a temporary config derived from ./config.yaml
+# that carries an e2e price table, so cost assertions do not depend on the
+# developer's local pricing.
 # The server log is printed on failure.
 set -euo pipefail
 
@@ -435,6 +436,114 @@ if not any(k.startswith("model_tokens_total{") for k in samples):
     sys.exit("model_tokens_total missing")
 PY
 
+echo "== 场景 E：RAG 混合检索与 project_qa 接入 =="
+# 双模式：配了 EMBEDDING_API_KEY 走语义检索断言（has_embedding=true）；
+# 未配置时断言降级链路（has_embedding=false、检索仍返回 BM25 结果）后
+# 跳过语义断言——两种模式都必须 PASS。
+curl -fsS "http://127.0.0.1:$PORT/api/rag/status" >"$TMP/rag-before.json" ||
+  fail "场景 E: /api/rag/status 请求失败"
+python3 - "$TMP/rag-before.json" <<'PY' || fail "场景 E: 索引前状态断言失败"
+import json, sys
+status = (json.load(open(sys.argv[1], encoding="utf-8")).get("data") or {})
+if status.get("indexed_files") != 0 or status.get("chunks") != 0:
+    sys.exit("fresh workspace should be unindexed: %r" % status)
+PY
+
+curl -fsS -X POST "http://127.0.0.1:$PORT/api/rag/index" \
+  -H 'Content-Type: application/json' -d '{}' >"$TMP/rag-index.json" ||
+  fail "场景 E: /api/rag/index 请求失败"
+python3 - "$TMP/rag-index.json" "$WORKSPACE_ROOT" <<'PY' || fail "场景 E: 索引结果断言失败"
+import json, sys
+result = (json.load(open(sys.argv[1], encoding="utf-8")).get("data") or {})
+# 三个文件（go.mod、main.go、auth/auth.go）各切出至少一个 chunk。
+if result.get("files", 0) < 3 or result.get("chunks", 0) < 3:
+    sys.exit("index result too small: %r" % result)
+if result.get("skipped") != 0:
+    sys.exit("first index should not skip anything: %r" % result)
+PY
+
+# 幂等：第二次索引应全部 skipped。
+curl -fsS -X POST "http://127.0.0.1:$PORT/api/rag/index" \
+  -H 'Content-Type: application/json' -d '{}' >"$TMP/rag-index2.json" ||
+  fail "场景 E: 第二次 /api/rag/index 请求失败"
+python3 - "$TMP/rag-index2.json" <<'PY' || fail "场景 E: 重建幂等断言失败"
+import json, sys
+result = (json.load(open(sys.argv[1], encoding="utf-8")).get("data") or {})
+if result.get("chunks", 0) > 0 or result.get("skipped", 0) < 3:
+    sys.exit("second index should skip everything: %r" % result)
+PY
+
+curl -fsS "http://127.0.0.1:$PORT/api/rag/status" >"$TMP/rag-status.json" ||
+  fail "场景 E: 索引后 /api/rag/status 请求失败"
+python3 - "$TMP/rag-status.json" "$TMP/rag-index.json" <<'PY' || fail "场景 E: 索引后状态断言失败"
+import json, sys
+status = (json.load(open(sys.argv[1], encoding="utf-8")).get("data") or {})
+indexed = (json.load(open(sys.argv[2], encoding="utf-8")).get("data") or {})
+if status.get("indexed_files") != indexed.get("files") or status.get("chunks") != indexed.get("chunks"):
+    sys.exit("status %r disagrees with index result %r" % (status, indexed))
+if not status.get("last_indexed_at"):
+    sys.exit("last_indexed_at is empty after indexing: %r" % status)
+if status.get("has_embedding"):
+    if not status.get("model") or not status.get("dimensions"):
+        sys.exit("has_embedding=true but model/dimensions empty: %r" % status)
+PY
+HAS_EMBEDDING=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8"))["data"]["has_embedding"])' "$TMP/rag-status.json")
+
+# knowledge_search 语义/关键词检索：让 project_qa 提问，断言流里出现
+# knowledge_search 的 tool_result 且携带真实路径与行号；回答引用检索命中
+# 的路径。embedding 未配置时该提问本身就是降级链路的验收（BM25 仍返回结果）。
+post_stream /api/chat/stream '{"content":"这个项目里 Login 是怎么校验密码的？请优先用 knowledge_search 检索，再用真实路径:行号 引用证据。"}' "$TMP/e.sse"
+require_event "$TMP/e.sse" done "场景 E project_qa"
+TEXT_E=$(sse_text "$TMP/e.sse")
+require_nonempty "$TEXT_E" "场景 E 回答"
+
+# tool_result 事件里必须出现 auth/auth.go（knowledge_search 真正返回了带路径的结果）。
+python3 - "$TMP/e.sse" <<'PY' || fail "场景 E: knowledge_search 结果缺真实路径"
+import json, sys
+hits = []
+for line in open(sys.argv[1], encoding="utf-8"):
+    if not line.startswith("data: "):
+        continue
+    try:
+        event = json.loads(line[6:])
+    except json.JSONDecodeError:
+        continue
+    if event.get("type") == "tool_result" and event.get("name") == "knowledge_search":
+        hits.append(event.get("result") or "")
+if not hits:
+    sys.exit("no knowledge_search tool_result event")
+if not any("auth/auth.go" in h for h in hits):
+    sys.exit("knowledge_search result lacks auth/auth.go path: %r" % hits[0][:400])
+PY
+
+# 回答必须引用检索命中的真实路径:行号。
+grep -qE 'auth/auth\.go:[0-9]+' <<<"$TEXT_E" ||
+  fail "场景 E: 回答未引用 auth/auth.go:行号"
+
+if [[ "$HAS_EMBEDDING" == "true" ]]; then
+  # 语义断言：同义改写（不含 Login 字样）也能召回密码校验块——向量路生效。
+  post_stream /api/chat/stream '{"content":"用 knowledge_search 检索：用户身份凭证验证的逻辑在哪里？只报告检索结果，不要读文件。"}' "$TMP/e-sem.sse"
+  require_event "$TMP/e-sem.sse" done "场景 E 语义检索"
+  python3 - "$TMP/e-sem.sse" <<'PY' || fail "场景 E: 语义检索未命中凭证校验块"
+import json, sys
+found = False
+for line in open(sys.argv[1], encoding="utf-8"):
+    if not line.startswith("data: "):
+        continue
+    try:
+        event = json.loads(line[6:])
+    except json.JSONDecodeError:
+        continue
+    if event.get("type") == "tool_result" and event.get("name") == "knowledge_search":
+        found = "passwords" in (event.get("result") or "") or "credentials" in (event.get("result") or "")
+        break
+if not found:
+    sys.exit("semantic query did not surface the credential-check chunk")
+PY
+else
+  echo "（未配置 EMBEDDING_API_KEY：跳过语义检索断言，降级链路已通过上面的 BM25 断言验证）"
+fi
+
 echo "== 场景 D：配额预算触顶与恢复 =="
 # 配额是进程内 gate（QUOTA_* 在启动时读取，运行中无法热更），且真实模型一回合
 # 至少几千 token，无法在主服务上先设极小预算再放行。所以起一个独立的隔离实例：
@@ -551,4 +660,4 @@ if observed.get("tokens", 0) != summary_tokens:
 PY
 
 echo
-echo "PASS: 四个验收场景与可观测性断言通过"
+echo "PASS: 五个验收场景与可观测性断言通过"

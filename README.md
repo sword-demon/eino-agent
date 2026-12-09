@@ -52,7 +52,7 @@ curl -s http://127.0.0.1:8088/api/version
 
 ## 配置
 
-- `config.yaml`：端口、限流、配额（`quota`）、CORS、SQLite、工作区、历史条数、Agent 迭代上限、工具限制、可观测性（`telemetry`）、价格表（`pricing`）、日志。
+- `config.yaml`：端口、限流、配额（`quota`）、CORS、SQLite、工作区、历史条数、Agent 迭代上限、工具限制、可观测性（`telemetry`）、价格表（`pricing`）、embedding（`embedding`）、日志。
 - `.env`：`DEEPSEEK_API_KEY` 必填；其余环境变量覆盖 YAML 的同名项。
 - `telemetry` 与 `pricing` **只能**在 `config.yaml` 里配置，没有对应的环境变量。详见「可观测性与成本」。
 - `CONFIG_PATH` 可指定其他 YAML 文件。
@@ -75,6 +75,9 @@ curl -s http://127.0.0.1:8088/api/version
 | `CORS_ALLOWED_ORIGINS` | 空 | 允许的浏览器源，逗号分隔；空表示不启用 CORS |
 | `CORS_ALLOW_CREDENTIALS` | `false` | 是否允许跨域请求携带凭据 |
 | `CORS_MAX_AGE` | `12h` | 预检结果缓存时长 |
+| `EMBEDDING_API_KEY` | 空 | embedding 供应商的 Key；不配则 RAG 降级为纯 BM25（见「检索增强（RAG）」） |
+| `EMBEDDING_BASE_URL` | `https://api.siliconflow.cn/v1` | OpenAI 兼容 embedding 地址 |
+| `EMBEDDING_MODEL` | 空 | embedding 模型名（配了 Key 则必填，如 `BAAI/bge-m3`） |
 | `HTTP_ALLOWED_HOSTS` | 空 | `http_request` 出站域名白名单，逗号分隔；空表示允许任意公网域名 |
 | `SQLITE_PATH` | `./data/agent.db` | 数据库文件 |
 | `WORKSPACE_ROOT` | `./workspace` | 工具可访问的根目录；不存在时服务启动会自动创建 |
@@ -104,6 +107,14 @@ curl -s http://127.0.0.1:8088/api/version
 | `http_allowed_hosts` | 空 | — | 出站域名白名单；支持精确域名和 `*.example.com` 子域通配 |
 
 Agent 迭代达到上限减一时，下一轮不再暴露工具并追加一条系统消息要求直接回答；硬上限为配置值加一。恢复运行会重新开始计数（见「已知限制」）。
+
+## 检索增强（RAG）
+
+工作区代码与 Markdown 被切成带真实路径与行号的 **chunk**，索引在进程内做混合检索（BM25 关键词 + 向量语义，RRF 融合，见 `docs/adr/0004`）。向量库不引入外部中间件：向量存 SQLite、启动时加载进内存、查询暴力余弦扫描（千级 chunk 足够）。
+
+- **索引**：`POST /api/rag/index`（body 可选 `path`，默认工作区根）触发（重新）索引，按 chunk 内容哈希跳过未变文件，第二次调用应全部 `skipped`；`GET /api/rag/status` 查看索引状态。服务启动时若发现索引指向的工作区根与当前不符会记 Warn 提示重建。
+- **检索**：两个子 Agent（`repo_analyzer`/`project_qa`）都带 `knowledge_search` 工具——自然语言问题优先用它拿语义相关证据（返回 `path`/`start_line`/`end_line`/`score`），精确符号定位仍用 `project_search`；`project_qa` 提示词已引导该优先级。
+- **降级**：`EMBEDDING_API_KEY` 未配置时 RAG 降级为纯 BM25（启动 Info 日志显式说明，不是静默失败）；embedding 调用失败或向量维度不匹配（换过 embedding 模型）时检索同样退回 BM25 + Warn，问答能力不整体失效。DeepSeek 自身无 embedding API，需自备 OpenAI 兼容供应商（siliconflow/dashscope/OpenAI 等）。
 
 ## 终端隔离
 
@@ -154,6 +165,8 @@ Agent 迭代达到上限减一时，下一轮不再暴露工具并追加一条�
 | GET | `/api/quota` | 当前配额预算、窗口用量与剩余量（未启用时 `{"enabled":false}`） |
 | GET | `/api/traces` | 会话的 trace 列表 |
 | GET | `/api/traces/:trace_id` | 单条 trace 的 span 树 |
+| POST | `/api/rag/index` | （重新）索引工作区（或其子路径），返回 `{files, chunks, skipped, duration_ms}` |
+| GET | `/api/rag/status` | 索引状态 `{indexed_files, chunks, has_embedding, model, dimensions, last_indexed_at}` |
 | GET | `/metrics` | Prometheus 指标（无鉴权） |
 
 非流式对话：
@@ -409,6 +422,7 @@ cp .env.example .env   # 填入真实 Key
 - 场景 A：`repo_analyzer` 返回八个二级标题、Mermaid 代码块和 `路径:行号` 引用。
 - 场景 B：同一会话追问 `auth.Login`，回答引用 `auth/auth.go` 行号；追问不存在的支付模块时明确说没有证据。
 - 场景 C：`rm -rf marker.txt` 触发 `interrupt`；批准后文件删除；另一次拒绝后文件保留，两次运行都以 `done` 结束。
+- 场景 E（RAG）：索引 demo 仓库 → `/api/rag/status` 字段一致 → `knowledge_search` 检索返回带路径行号的结果 → `project_qa` 回答引用检索命中的真实路径。配了 `EMBEDDING_API_KEY` 时断言 `has_embedding=true` 的语义检索；未配置时断言降级链路（`has_embedding=false`、检索仍返回 BM25 结果）后跳过语义断言——两种模式都必须 PASS。
 - 可观测性：真实回合的 `done` 事件带 `usage`（四个 token 字段，`total_tokens > 0`）与 `cost`（`amount_micros`/`currency`/`unpriced`，且 `unpriced` 为 false、`amount_micros > 0`）；场景 A 用 `curl -D` 记下响应头 `X-Request-ID`，再断言 `/api/traces?session_id=...` 里存在与该请求 ID 对应的 `trace_id`（即按「请求 ID → trace ID」规则换算后的值），从而证明请求与 trace 真的关联上了；trace 列表按开始时间倒序（解析成时间后比较）；`/api/traces/:trace_id` 返回带 `parent_span_id` 的 span 树；`/metrics` 暴露 `agent_turns_total{status="ok"}`、`model_tokens_total` 与大于 0 的 `cost_micros_total{model="<当前模型>"}`。
 
 脚本从 `./config.yaml` 派生一份临时配置（只替换 `telemetry` 与 `pricing` 两块）并通过 `CONFIG_PATH` 指给服务，其中带一张 `version: "e2e"` 的价格表，模型名取 `DEEPSEEK_MODEL`、`.env` 或 `config.yaml` 里的 `deepseek.model`。所以成本断言不依赖本地是否配了价格，也不会把数据发到 OTLP 后端。
@@ -462,7 +476,7 @@ go vet ./...
 
 ## P1 不包含
 
-React 前端与 Markdown/Mermaid 渲染、审批弹窗；RAG（Milvus、embedding、BM25/RRF）；MCP 客户端；Skills；数据库报表子 Agent；JWT 与多用户鉴权（配额已按全局单用户落地，见「配额（预算上限）」，多用户分域随 JWT 一起做）；etcd 热更新；容器化与 CI/CD；Windows 支持；模型自动重试与故障转移。
+React 前端与 Markdown/Mermaid 渲染、审批弹窗；MCP 客户端；Skills；数据库报表子 Agent；JWT 与多用户鉴权（配额已按全局单用户落地，见「配额（预算上限）」，多用户分域随 JWT 一起做）；etcd 热更新；容器化与 CI/CD；Windows 支持；模型自动重试与故障转移。RAG 已随 P4 落地（见「检索增强（RAG）」）。
 
 ## 目录
 
@@ -472,7 +486,8 @@ internal/agent/       ADK 装配、提示词、审批中间件、ForceAnswer
 internal/conversation/ 会话编排、事件映射、历史与画像
 internal/httpx/       Gin 路由、SSE、会话接口、中间件
 internal/egress/      HTTP 出站域名白名单
-internal/store/       SQLite 持久化（会话、消息、审批、检查点）
+internal/rag/         RAG：分块、BM25、向量、RRF 融合、索引器
+internal/store/       SQLite 持久化（会话、消息、审批、检查点、RAG chunk）
 internal/telemetry/   OTel 追踪、Prometheus 指标、成本计价、HTTP 中间件
 internal/tool/        工作区、终端、HTTP 工具与安全限制
 scripts/              e2e.sh（真实 Key）、coverage.sh（覆盖率门槛）

@@ -78,6 +78,20 @@ _Avoid_: Fallback, cutoff
 **子 Agent** 的结果不再交回父 **Agent** 改写、直接作为最终回答返回给用户的模式。
 _Avoid_: Early return, short-circuit
 
+### Retrieval
+
+**Chunk（分块）**:
+索引前把仓库文件按行窗口（带重叠）切成的检索单元，带真实路径与起止行号；**检索**返回的最小单位。
+_Avoid_: Segment, slice
+
+**Embedding（向量化）**:
+把**分块**文本映射成定长向量的过程，语义相近的文本向量距离更近；由可插拔的 OpenAI 兼容供应商完成，未配置时**检索**降级为纯 BM25。
+_Avoid_: Vectorization, feature
+
+**RRF（倒数排名融合）**:
+混合**检索**的合并算法：每路召回的贡献取倒数排名之和（1/(k+rank)），只看名次不看原始分，BM25 与向量两路因此可比。
+_Avoid_: Fusion, rerank
+
 ### Observability & Cost
 
 **Telemetry（遥测）**:

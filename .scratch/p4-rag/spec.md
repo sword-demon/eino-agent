@@ -1,6 +1,6 @@
 # P4 RAG：仓库混合检索与检索增强问答
 
-Status: ready-for-agent
+Status: resolved
 
 ## Problem Statement
 
@@ -45,16 +45,16 @@ P1 的 `project_qa` 依赖 `project_search`（字面量匹配）+ `read_files` �
 
 ## Acceptance
 
-- [ ] `embedding` 配置段：`base_url`、`api_key`、`model`、`batch_size`；无 api_key 时启动成功但 RAG 降级为纯 BM25 并记 Info 日志；非法 URL 启动失败。
-- [ ] 索引：`POST /api/rag/index`（body 可选 `path`，默认工作区根）返回 `{files, chunks, skipped, duration_ms}`；重建幂等（连续两次，第二次全部 skipped）；只读 workspace 内路径，越界 400。
-- [ ] `GET /api/rag/status`：`{indexed_files, chunks, has_embedding, model, dimensions, last_indexed_at}`。
-- [ ] 检索：`knowledge_search` 工具（query 必填、`top_k` 可选默认 6）；返回片段带 `path`、`start_line`、`end_line`、`score`、来源标记（`bm25`/`vector`/`fused`）；向量维度不匹配的旧索引能被检出并提示重建（记 Warn，返回空结果，不 panic）。
-- [ ] 混合检索质量：BM25 单路（无 embedding 配置）对关键词查询返回相关块；有 embedding 时语义查询（同义改写）能召回字面量搜索找不到的块；RRF 融合结果包含两路 top 结果。
-- [ ] `project_qa` 提示词更新且 e2e 中检索结果被引用（回答含检索命中的真实路径）。
-- [ ] 降级：无 embedding 配置时全链路可用（索引跳过向量化、检索纯 BM25、e2e 断言检索仍返回结果）；embedding API 故障时检索降级为纯 BM25 + Warn 日志。
-- [ ] `go test ./...`、`go test -race ./internal/rag`、`go vet` 通过；`internal/rag` 覆盖率 ≥80%。
-- [ ] e2e（真实 Key）：真实供应商 embedding 索引 demo 仓库 → 语义查询返回带路径行号的结果 → `/api/rag/status` 一致 → `project_qa` 回答引用检索路径。
-- [ ] README「P1 不包含」移除 RAG；GLOSSARY 补 Chunk/Embedding/RRF 词条；ADR-0004 记录 D1/D3/D5/D6。
+- [x] `embedding` 配置段：`base_url`、`api_key`、`model`、`batch_size`；无 api_key 时启动成功但 RAG 降级为纯 BM25 并记 Info 日志；非法 URL 启动失败。
+- [x] 索引：`POST /api/rag/index`（body 可选 `path`，默认工作区根）返回 `{files, chunks, skipped, duration_ms}`；重建幂等（连续两次，第二次全部 skipped）；只读 workspace 内路径，越界 400。
+- [x] `GET /api/rag/status`：`{indexed_files, chunks, has_embedding, model, dimensions, last_indexed_at}`。
+- [x] 检索：`knowledge_search` 工具（query 必填、`top_k` 可选默认 6）；返回片段带 `path`、`start_line`、`end_line`、`score`、来源标记（`bm25`/`vector`/`fused`）；向量维度不匹配的旧索引能被检出并提示重建（记 Warn，向量路返回空、BM25 照常返回，不 panic——裁决见 ADR-0004）。
+- [x] 混合检索质量：BM25 单路（无 embedding 配置）对关键词查询返回相关块；有 embedding 时语义查询（同义改写）能召回字面量搜索找不到的块；RRF 融合结果包含两路 top 结果。
+- [x] `project_qa` 提示词更新且 e2e 中检索结果被引用（回答含检索命中的真实路径）。
+- [x] 降级：无 embedding 配置时全链路可用（索引跳过向量化、检索纯 BM25、e2e 断言检索仍返回结果）；embedding API 故障时检索降级为纯 BM25 + Warn 日志。
+- [x] `go test ./...`、`go test -race ./internal/rag`、`go vet` 通过；`internal/rag` 覆盖率 ≥80%。
+- [x] e2e（真实 Key）：真实供应商 embedding 索引 demo 仓库 → 语义查询返回带路径行号的结果 → `/api/rag/status` 一致 → `project_qa` 回答引用检索路径。
+- [x] README「P1 不包含」移除 RAG；GLOSSARY 补 Chunk/Embedding/RRF 词条；ADR-0004 记录 D1/D3/D5/D6。
 
 ## Out of Scope
 

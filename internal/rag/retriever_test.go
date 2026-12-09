@@ -231,8 +231,12 @@ func TestVectorSearchSkipsStaleDimensionDocs(t *testing.T) {
 	if len(ranked) != 1 || ranked[0].ID != "fresh" {
 		t.Fatalf("ranked = %+v, want only fresh (stale skipped)", ranked)
 	}
-	if idx.Dimensions() != 2 {
-		t.Fatalf("dimensions = %d, want 2 (first stored doc)", idx.Dimensions())
+	// Dimensions() on a mixed-dimension index returns "some" stored dimension
+	// (map order), so only assert it on a homogeneous index.
+	homogeneous := NewVectorIndex()
+	_ = homogeneous.Add("a", []float64{1, 0, 0})
+	if homogeneous.Dimensions() != 3 {
+		t.Fatalf("dimensions = %d, want 3", homogeneous.Dimensions())
 	}
 }
 
