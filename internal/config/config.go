@@ -526,8 +526,11 @@ func (c *Config) Validate() error {
 		return errors.New("deepseek max_retries must not be negative")
 	}
 	// A fallback base URL without a key would silently reuse the main key
-	// against a different provider; reject the half-configured pair instead.
-	if strings.TrimSpace(c.DeepSeek.FallbackBaseURL) != "" && strings.TrimSpace(c.DeepSeek.FallbackAPIKey) == "" {
+	// against a different provider. Only checked while failover is enabled:
+	// a stray fallback URL with no model is inert, not a misconfiguration.
+	if strings.TrimSpace(c.DeepSeek.FallbackModel) != "" &&
+		strings.TrimSpace(c.DeepSeek.FallbackBaseURL) != "" &&
+		strings.TrimSpace(c.DeepSeek.FallbackAPIKey) == "" {
 		return errors.New("deepseek fallback api key is required when fallback base url is set")
 	}
 	if strings.TrimSpace(c.Server.Addr) == "" {

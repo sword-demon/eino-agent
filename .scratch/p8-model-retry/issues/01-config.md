@@ -31,3 +31,5 @@
 
 
 ## Comments
+
+**评审修复（Standards + Spec 双轴同源）**：`Validate()` 原先漏掉 `FallbackModel != ""` 条件，导致「设了 `fallback_base_url` 但没设 `fallback_model`」这种故障转移关闭状态的配置也会启动失败，违背 D3。已补上该条件并新增 `TestLoadAllowsInertFallbackFieldsWhenFailoverDisabled` 守护禁用态。同时把 `loadConfigWithDeepSeek` 与 `loadConfig` 合并成一个带两个参数的辅助函数，消除重复。

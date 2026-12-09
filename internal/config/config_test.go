@@ -712,21 +712,10 @@ func TestLoadRejectsInvalidRateLimitBool(t *testing.T) {
 	}
 }
 
+// loadConfig appends extra top-level YAML blocks to the baseline config.
 func loadConfig(t *testing.T, extra string) (*config.Config, error) {
 	t.Helper()
-	dir := t.TempDir()
-	t.Chdir(dir)
-	body := fmt.Sprintf(`
-deepseek:
-  model: deepseek-flash
-workspace:
-  root: %s
-sqlite:
-  path: %s
-`, filepath.Join(dir, "workspace"), filepath.Join(dir, "data", "agent.db"))
-	t.Setenv("CONFIG_PATH", writeConfig(t, dir, body+extra))
-	t.Setenv("DEEPSEEK_API_KEY", "test-key")
-	return config.Load()
+	return loadConfigWithDeepSeek(t, "", extra)
 }
 
 func TestLoadTelemetryAndPricingDefaults(t *testing.T) {
@@ -992,7 +981,7 @@ func TestLoadModelRetryAndFailoverFromYAMLAndEnv(t *testing.T) {
   fallback_model: yaml-fallback
   fallback_base_url: https://yaml.example/v1
   fallback_api_key: yaml-key
-`)
+`, "")
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
@@ -1023,7 +1012,7 @@ func TestLoadRejectsInvalidRetryAndFailover(t *testing.T) {
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := loadConfigWithDeepSeek(t, tt.extra)
+			_, err := loadConfigWithDeepSeek(t, tt.extra, "")
 			if err == nil || !strings.Contains(strings.ToLower(err.Error()), tt.wantErr) {
 				t.Fatalf("error = %v, want containing %q", err, tt.wantErr)
 			}
@@ -1031,9 +1020,9 @@ func TestLoadRejectsInvalidRetryAndFailover(t *testing.T) {
 	}
 }
 
-// loadConfigWithDeepSeek appends extra keys under the deepseek: block, since
-// loadConfig's own body already declares it.
-func loadConfigWithDeepSeek(t *testing.T, extra string) (*config.Config, error) {
+// loadConfigWithDeepSeek builds the baseline config with deepseekExtra
+// appended inside the deepseek: block and extra appended as top-level blocks.
+func loadConfigWithDeepSeek(t *testing.T, deepseekExtra, extra string) (*config.Config, error) {
 	t.Helper()
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -1044,8 +1033,21 @@ workspace:
   root: %s
 sqlite:
   path: %s
-`, extra, filepath.Join(dir, "workspace"), filepath.Join(dir, "data", "agent.db"))
+%s
+`, deepseekExtra, filepath.Join(dir, "workspace"), filepath.Join(dir, "data", "agent.db"), extra)
 	t.Setenv("CONFIG_PATH", writeConfig(t, dir, body))
 	t.Setenv("DEEPSEEK_API_KEY", "test-key")
 	return config.Load()
+}
+
+func TestLoadAllowsInertFallbackFieldsWhenFailoverDisabled(t *testing.T) {
+	// D3: failover is off while fallback_model is empty, so a stray fallback
+	// base URL must not fail startup.
+	cfg, err := loadConfigWithDeepSeek(t, "\n  fallback_base_url: https://other.example/v1", "")
+	if err != nil {
+		t.Fatalf("inert fallback fields should load: %v", err)
+	}
+	if cfg.DeepSeek.FallbackModel != "" {
+		t.Fatalf("fallback model = %q, want empty", cfg.DeepSeek.FallbackModel)
+	}
 }
