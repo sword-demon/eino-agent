@@ -968,3 +968,84 @@ func TestValidateAllowsQuotaDisabledByDefault(t *testing.T) {
 		t.Fatalf("period = %q, want normalized to daily", cfg.Quota.Period)
 	}
 }
+
+func TestLoadModelRetryAndFailoverDefaults(t *testing.T) {
+	cfg, err := loadConfig(t, "")
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.DeepSeek.MaxRetries != 2 {
+		t.Fatalf("max_retries = %d, want 2", cfg.DeepSeek.MaxRetries)
+	}
+	if cfg.DeepSeek.FallbackModel != "" || cfg.DeepSeek.FallbackBaseURL != "" || cfg.DeepSeek.FallbackAPIKey != "" {
+		t.Fatalf("fallback should default to empty, got %+v", cfg.DeepSeek)
+	}
+}
+
+func TestLoadModelRetryAndFailoverFromYAMLAndEnv(t *testing.T) {
+	t.Setenv("DEEPSEEK_MAX_RETRIES", "4")
+	t.Setenv("DEEPSEEK_FALLBACK_MODEL", "env-fallback")
+	t.Setenv("DEEPSEEK_FALLBACK_BASE_URL", "https://fallback.example/v1")
+	t.Setenv("DEEPSEEK_FALLBACK_API_KEY", "fallback-key")
+	cfg, err := loadConfigWithDeepSeek(t, `
+  max_retries: 1
+  fallback_model: yaml-fallback
+  fallback_base_url: https://yaml.example/v1
+  fallback_api_key: yaml-key
+`)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.DeepSeek.MaxRetries != 4 {
+		t.Fatalf("max_retries = %d, want env override 4", cfg.DeepSeek.MaxRetries)
+	}
+	if cfg.DeepSeek.FallbackModel != "env-fallback" || cfg.DeepSeek.FallbackBaseURL != "https://fallback.example/v1" || cfg.DeepSeek.FallbackAPIKey != "fallback-key" {
+		t.Fatalf("fallback = %+v, want env values", cfg.DeepSeek)
+	}
+}
+
+func TestLoadRejectsInvalidRetryAndFailover(t *testing.T) {
+	cases := []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{
+			name:    "negative retries",
+			extra:   "\n  max_retries: -1",
+			wantErr: "max_retries",
+		},
+		{
+			name:    "fallback base url without key",
+			extra:   "\n  fallback_model: other-model\n  fallback_base_url: https://other.example/v1",
+			wantErr: "fallback api key",
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := loadConfigWithDeepSeek(t, tt.extra)
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), tt.wantErr) {
+				t.Fatalf("error = %v, want containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// loadConfigWithDeepSeek appends extra keys under the deepseek: block, since
+// loadConfig's own body already declares it.
+func loadConfigWithDeepSeek(t *testing.T, extra string) (*config.Config, error) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Chdir(dir)
+	body := fmt.Sprintf(`
+deepseek:
+  model: deepseek-flash%s
+workspace:
+  root: %s
+sqlite:
+  path: %s
+`, extra, filepath.Join(dir, "workspace"), filepath.Join(dir, "data", "agent.db"))
+	t.Setenv("CONFIG_PATH", writeConfig(t, dir, body))
+	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+	return config.Load()
+}

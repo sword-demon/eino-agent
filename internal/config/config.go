@@ -158,6 +158,14 @@ type DeepSeekConfig struct {
 	APIKey  string        `mapstructure:"api_key"`
 	Model   string        `mapstructure:"model"`
 	Timeout time.Duration `mapstructure:"timeout"`
+	// MaxRetries is the number of model retries after the first attempt; 0
+	// disables the retry wrapper entirely.
+	MaxRetries int `mapstructure:"max_retries"`
+	// FallbackModel enables failover when non-empty. The fallback reuses the
+	// main base_url/api_key unless the two overrides below are set.
+	FallbackModel   string `mapstructure:"fallback_model"`
+	FallbackBaseURL string `mapstructure:"fallback_base_url"`
+	FallbackAPIKey  string `mapstructure:"fallback_api_key"`
 }
 
 type WorkspaceConfig struct {
@@ -264,6 +272,10 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("deepseek.base_url", "https://api.deepseek.com/v1")
 	v.SetDefault("deepseek.model", "deepseek-flash")
 	v.SetDefault("deepseek.timeout", 60*time.Second)
+	v.SetDefault("deepseek.max_retries", 2)
+	v.SetDefault("deepseek.fallback_model", "")
+	v.SetDefault("deepseek.fallback_base_url", "")
+	v.SetDefault("deepseek.fallback_api_key", "")
 	// DeepSeek itself has no embedding API; the default points at a common
 	// OpenAI-compatible provider so a key is the only required step.
 	v.SetDefault("embedding.base_url", "https://api.siliconflow.cn/v1")
@@ -308,6 +320,15 @@ func applyEnv(cfg *Config) error {
 	}
 	if value, ok := os.LookupEnv("DEEPSEEK_MODEL"); ok {
 		cfg.DeepSeek.Model = value
+	}
+	if value, ok := os.LookupEnv("DEEPSEEK_FALLBACK_MODEL"); ok {
+		cfg.DeepSeek.FallbackModel = value
+	}
+	if value, ok := os.LookupEnv("DEEPSEEK_FALLBACK_BASE_URL"); ok {
+		cfg.DeepSeek.FallbackBaseURL = value
+	}
+	if value, ok := os.LookupEnv("DEEPSEEK_FALLBACK_API_KEY"); ok {
+		cfg.DeepSeek.FallbackAPIKey = value
 	}
 	if value, ok := os.LookupEnv("EMBEDDING_API_KEY"); ok {
 		cfg.Embedding.APIKey = value
@@ -369,6 +390,9 @@ func applyEnv(cfg *Config) error {
 		return err
 	}
 	if cfg.DeepSeek.Timeout, err = envDuration("DEEPSEEK_TIMEOUT", cfg.DeepSeek.Timeout); err != nil {
+		return err
+	}
+	if cfg.DeepSeek.MaxRetries, err = envInt("DEEPSEEK_MAX_RETRIES", cfg.DeepSeek.MaxRetries); err != nil {
 		return err
 	}
 	if cfg.Server.ShutdownTimeout, err = envDuration("SERVER_SHUTDOWN_TIMEOUT", cfg.Server.ShutdownTimeout); err != nil {
@@ -497,6 +521,14 @@ func (c *Config) Validate() error {
 	}
 	if c.DeepSeek.Timeout <= 0 {
 		return errors.New("deepseek timeout must be positive")
+	}
+	if c.DeepSeek.MaxRetries < 0 {
+		return errors.New("deepseek max_retries must not be negative")
+	}
+	// A fallback base URL without a key would silently reuse the main key
+	// against a different provider; reject the half-configured pair instead.
+	if strings.TrimSpace(c.DeepSeek.FallbackBaseURL) != "" && strings.TrimSpace(c.DeepSeek.FallbackAPIKey) == "" {
+		return errors.New("deepseek fallback api key is required when fallback base url is set")
 	}
 	if strings.TrimSpace(c.Server.Addr) == "" {
 		return errors.New("server addr is required")

@@ -38,6 +38,12 @@ deepseek:
   base_url: "https://api.deepseek.com/v1"
   model: "deepseek-flash"
   timeout: 60s
+  # 瞬时故障（429/5xx/网络）自动重试次数；0 关闭重试层。
+  max_retries: 2
+  # 备用模型：非空才启用故障转移；默认复用上面的 base_url 与 API key。
+  # fallback_model: "deepseek-chat"
+  # fallback_base_url: "https://other-provider.example/v1"
+  # fallback_api_key: ""
 
 embedding:
   # RAG 的向量化后端（可选）。必须是 OpenAI 兼容的 /embeddings 端点；
