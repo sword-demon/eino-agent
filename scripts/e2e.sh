@@ -6,9 +6,10 @@
 #   ./scripts/e2e.sh
 #
 # It starts an isolated server (temporary SQLite DB and workspace), runs the
-# five acceptance scenarios from the tickets, and asserts the observable
-# results — including usage, cost, traces, Prometheus metrics and RAG
-# retrieval. The server reads a temporary config derived from ./config.yaml
+# six acceptance scenarios from the tickets, and asserts the observable
+# results — including usage, cost, traces, Prometheus metrics, RAG
+# retrieval and MCP tool calls. The server reads a temporary config derived
+# from ./config.yaml
 # that carries an e2e price table, so cost assertions do not depend on the
 # developer's local pricing.
 # The server log is printed on failure.
@@ -357,26 +358,36 @@ sse_text() { # file
   sse_extract "$1" text
 }
 
-assert_knowledge_result() { # file regex label
-  # 场景 E helper：断言流里 knowledge_search 的 tool_result（可能多个）中
-  # 至少一个命中 regex。扫全部事件，不因首个未命中而误判。
-  python3 - "$1" "$2" <<'PY' || fail "$3"
-import json, re, sys
-events = []
-for line in open(sys.argv[1], encoding="utf-8"):
+sse_tool_events() { # file event-type tool-name -> 打印该工具对应事件的 result/arguments（每行一条）
+  # 场景 E/F 共用 helper：从 SSE 流里抽取指定工具的 tool_call/tool_result
+  # 载荷。扫全部事件，不因首个未命中而误判。
+  python3 - "$@" <<'PY'
+import json, sys
+path, want_type, want_name = sys.argv[1], sys.argv[2], sys.argv[3]
+field = "result" if want_type == "tool_result" else "arguments"
+for line in open(path, encoding="utf-8"):
     if not line.startswith("data: "):
         continue
     try:
         event = json.loads(line[6:])
     except json.JSONDecodeError:
         continue
-    if event.get("type") == "tool_result" and event.get("name") == "knowledge_search":
-        events.append(event.get("result") or "")
-if not events:
-    sys.exit("no knowledge_search tool_result event")
-if not any(re.search(sys.argv[2], result) for result in events):
-    sys.exit("no knowledge_search result matches %r: %r" % (sys.argv[2], events[0][:400]))
+    if event.get("type") == want_type and event.get("name") == want_name:
+        print(event.get(field) or "")
 PY
+}
+
+assert_knowledge_result() { # file regex label
+  # 场景 E helper：断言流里 knowledge_search 的 tool_result（可能多个）中
+  # 至少一个命中 regex。
+  local results
+  results=$(sse_tool_events "$1" tool_result knowledge_search)
+  if [[ -z "$results" ]]; then
+    fail "$3: no knowledge_search tool_result event"
+  fi
+  if ! grep -qE "$2" <<<"$results"; then
+    fail "$3: no knowledge_search result matches $2 (first: $(head -c 400 <<<"$results"))"
+  fi
 }
 
 require_event() { # file type label
@@ -670,21 +681,9 @@ require_nonempty "$TEXT_E" "场景 E 回答"
 # tool_result 事件里必须出现 auth/auth.go 带行号（knowledge_search 真正
 # 返回了带路径与行号的结果）。
 assert_knowledge_result "$TMP/e.sse" 'auth/auth\.go' "场景 E: knowledge_search 结果缺真实路径"
-python3 - "$TMP/e.sse" <<'PY' || fail "场景 E: knowledge_search 结果缺行号"
-import json, sys
-results = []
-for line in open(sys.argv[1], encoding="utf-8"):
-    if not line.startswith("data: "):
-        continue
-    try:
-        event = json.loads(line[6:])
-    except json.JSONDecodeError:
-        continue
-    if event.get("type") == "tool_result" and event.get("name") == "knowledge_search":
-        results.append(event.get("result") or "")
-if not any('"start_line"' in r and '"end_line"' in r for r in results):
-    sys.exit("no knowledge_search result carries start_line/end_line: %r" % (results[0][:400] if results else ""))
-PY
+K_LINES=$(sse_tool_events "$TMP/e.sse" tool_result knowledge_search)
+grep -q '"start_line"' <<<"$K_LINES" && grep -q '"end_line"' <<<"$K_LINES" ||
+  fail "场景 E: knowledge_search 结果缺行号"
 
 # 回答必须引用检索命中的真实路径:行号。
 grep -qE 'auth/auth\.go:[0-9]+' <<<"$TEXT_E" ||
@@ -750,32 +749,14 @@ PY
 # tool_result 含正确结果、回答文本含正确结果（模型把工具输出讲给用户）。
 post_stream /api/chat/stream '{"content":"请调用 project_qa 子 Agent，让它用 calc_add 工具计算 1234 加 5678，然后告诉我结果。"}' "$TMP/f.sse"
 require_event "$TMP/f.sse" done "场景 F 调用"
-python3 - "$TMP/f.sse" <<'PY' || fail "场景 F: calc_add 调用断言失败"
-import json, sys
-calls, results = [], []
-for line in open(sys.argv[1], encoding="utf-8"):
-    if not line.startswith("data: "):
-        continue
-    try:
-        event = json.loads(line[6:])
-    except json.JSONDecodeError:
-        continue
-    if event.get("name") != "calc_add":
-        continue
-    if event.get("type") == "tool_call":
-        calls.append(event)
-    elif event.get("type") == "tool_result":
-        results.append(event)
-if not calls:
-    sys.exit("no calc_add tool_call event")
-if not results:
-    sys.exit("no calc_add tool_result event")
-args = calls[0].get("arguments") or ""
-if "1234" not in args or "5678" not in args:
-    sys.exit("calc_add arguments = %r, want 1234 and 5678" % args[:200])
-if not any("6912" in (r.get("result") or "") for r in results):
-    sys.exit("calc_add result = %r, want 6912" % (results[0].get("result") or "")[:300])
-PY
+CALL_ARGS=$(sse_tool_events "$TMP/f.sse" tool_call calc_add)
+require_nonempty "$CALL_ARGS" "场景 F calc_add tool_call"
+grep -q '1234' <<<"$CALL_ARGS" && grep -q '5678' <<<"$CALL_ARGS" ||
+  fail "场景 F: calc_add arguments = $(head -c 200 <<<"$CALL_ARGS")，应含 1234 与 5678"
+CALL_RESULTS=$(sse_tool_events "$TMP/f.sse" tool_result calc_add)
+require_nonempty "$CALL_RESULTS" "场景 F calc_add tool_result"
+grep -q '6912' <<<"$CALL_RESULTS" ||
+  fail "场景 F: calc_add result = $(head -c 300 <<<"$CALL_RESULTS")，应含 6912"
 TEXT_F=$(sse_text "$TMP/f.sse")
 require_nonempty "$TEXT_F" "场景 F 回答"
 grep -q '6912' <<<"$TEXT_F" || fail "场景 F: 回答未包含 calc_add 结果 6912"
