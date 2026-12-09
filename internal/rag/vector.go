@@ -124,7 +124,6 @@ type EmbedderOptions struct {
 	APIKey    string
 	Model     string
 	BatchSize int
-	Timeout   int64 // seconds; 0 picks the client default
 }
 
 // Embedder wraps the eino-ext OpenAI embedder. It satisfies the Eino
