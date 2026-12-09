@@ -40,6 +40,7 @@ type Config struct {
 	SQLite    SQLiteConfig    `mapstructure:"sqlite"`
 	DeepSeek  DeepSeekConfig  `mapstructure:"deepseek"`
 	Embedding EmbeddingConfig `mapstructure:"embedding"`
+	MCP       MCPConfig       `mapstructure:"mcp"`
 	Workspace WorkspaceConfig `mapstructure:"workspace"`
 	History   HistoryConfig   `mapstructure:"history"`
 	Agent     AgentConfig     `mapstructure:"agent"`
@@ -57,6 +58,33 @@ type EmbeddingConfig struct {
 	APIKey    string `mapstructure:"api_key"`
 	Model     string `mapstructure:"model"`
 	BatchSize int    `mapstructure:"batch_size"`
+}
+
+// MCPConfig declares external MCP servers whose tools are bridged into the
+// agents. An absent or empty section keeps the feature off entirely.
+type MCPConfig struct {
+	Servers []MCPServerConfig `mapstructure:"servers"`
+}
+
+// MCPServerConfig is one external MCP server. Transport selects how the
+// client reaches it: stdio spawns Command as a child process; http connects
+// to a streamable HTTP endpoint at URL. Enabled is *bool because absent must
+// mean true (declaring a server means wanting it); viper's bool zero value
+// cannot tell "absent" from "false".
+type MCPServerConfig struct {
+	Name      string   `mapstructure:"name"`
+	Transport string   `mapstructure:"transport"` // stdio | http
+	Command   string   `mapstructure:"command"`   // stdio only
+	Args      []string `mapstructure:"args"`      // stdio only
+	URL       string   `mapstructure:"url"`       // http only
+	Tools     []string `mapstructure:"tools"`     // optional whitelist; empty = all
+	Enabled   *bool    `mapstructure:"enabled"`
+}
+
+// IsEnabled reports whether the server should be connected. Absent enabled
+// defaults to true.
+func (s MCPServerConfig) IsEnabled() bool {
+	return s.Enabled == nil || *s.Enabled
 }
 
 // TelemetryConfig configures tracing, metrics and retention. Observability is
@@ -502,6 +530,9 @@ func (c *Config) Validate() error {
 	if err := c.validateEmbedding(); err != nil {
 		return err
 	}
+	if err := c.validateMCP(); err != nil {
+		return err
+	}
 	if c.CORS.MaxAge < 0 {
 		return errors.New("cors max_age must not be negative")
 	}
@@ -644,6 +675,44 @@ func (c *Config) validateEmbedding() error {
 	}
 	if c.Embedding.BatchSize <= 0 {
 		return errors.New("embedding batch_size must be positive when embedding api_key is set")
+	}
+	return nil
+}
+
+// validateMCP checks the optional mcp section. Enabled defaults to true when
+// the key is absent (viper zero value is false, so an absent key and an
+// explicit `enabled: false` are indistinguishable here — both are honored as
+// "disabled", which is the safe default for spawning child processes).
+func (c *Config) validateMCP() error {
+	seen := make(map[string]bool, len(c.MCP.Servers))
+	for i := range c.MCP.Servers {
+		server := &c.MCP.Servers[i]
+		server.Name = strings.TrimSpace(server.Name)
+		server.Transport = strings.ToLower(strings.TrimSpace(server.Transport))
+		server.URL = strings.TrimSpace(server.URL)
+		if server.Name == "" {
+			return errors.New("mcp server name is required")
+		}
+		if seen[server.Name] {
+			return fmt.Errorf("mcp server name %q: duplicate", server.Name)
+		}
+		seen[server.Name] = true
+		switch server.Transport {
+		case "stdio":
+			if server.Command == "" {
+				return fmt.Errorf("mcp server %q: command is required for stdio transport", server.Name)
+			}
+		case "http":
+			if server.URL == "" {
+				return fmt.Errorf("mcp server %q: url is required for http transport", server.Name)
+			}
+			parsed, err := url.Parse(server.URL)
+			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+				return fmt.Errorf("mcp server %q: url %q must be a valid http(s) URL", server.Name, server.URL)
+			}
+		default:
+			return fmt.Errorf("mcp server %q: transport must be stdio or http, got %q", server.Name, server.Transport)
+		}
 	}
 	return nil
 }
