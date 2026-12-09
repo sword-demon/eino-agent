@@ -33,7 +33,7 @@
 
 **评审修复（Standards + Spec 双轴）**：
 
-1. 硬违规（security.md：不得硬编码密钥）：测试里三处 API key 字面量 → 换成 `test-key` 假值，并合并为表驱动。
+1. 硬违规（全局规则：不得硬编码密钥）：测试里三处 API key 字面量 → 换成 `test-key` 假值，并合并为表驱动。
 2. 未使用的 `ctx` 参数：`modelReliabilityOptions` 去掉 `ctx`，调用点同步。
 3. TrimSpace 只用于判空却转发原值 → trim 一次后转发 trim 值，并加日志断言测试。
 4. 错误分支返回 `agent.Options{}` 丢掉已构造的重试配置 → 改为返回 `options`。

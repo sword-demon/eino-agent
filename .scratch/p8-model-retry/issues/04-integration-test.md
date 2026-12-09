@@ -27,6 +27,8 @@
 
 **结果**：`go test ./internal/agent/` 49 passed；`./scripts/coverage.sh` 全绿（agent 90.5%）。
 
+**与票面措辞的差异**：票面写「`agent.Generate` 成功」，但 `agent.Agent` 只暴露 `Chat` / `ChatWithHistory`（`internal/agent/agent.go:213`），没有 `Generate`。测试走 `a.Chat`，重试/故障转移层在同一模型调用路径上，断言等价。
+
 **踩坑**：最初把 handler 写成阻塞到 `<-r.Context().Done()`，而 `httptest.Server.Close()` 会等所有 handler 返回 → 测试 90s 超时死锁。改为 handler 主动 `cancel()` 后立即返回。
 
 ## Comments

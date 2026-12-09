@@ -15,7 +15,9 @@ import (
 )
 
 // fakeProvider is a minimal OpenAI-compatible endpoint. Each request takes the
-// next scripted status; a 200 answers with a fixed assistant message.
+// next scripted status; the last status repeats for any further request (so a
+// single 500 makes the provider fail forever). A 200 answers with a fixed
+// assistant message.
 type fakeProvider struct {
 	statuses []int
 	requests atomic.Int32
@@ -34,13 +36,17 @@ func newFakeProvider(t *testing.T, statuses ...int) *fakeProvider {
 		if status != http.StatusOK {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(status)
-			_, _ = fmt.Fprintf(w, `{"error":{"message":%q,"type":"api_error"}}`, http.StatusText(status))
+			if _, err := fmt.Fprintf(w, `{"error":{"message":%q,"type":"api_error"}}`, http.StatusText(status)); err != nil {
+				t.Errorf("write error response: %v", err)
+			}
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"1","object":"chat.completion","created":0,"model":"fake",` +
+		if _, err := w.Write([]byte(`{"id":"1","object":"chat.completion","created":0,"model":"fake",` +
 			`"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],` +
-			`"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+			`"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)); err != nil {
+			t.Errorf("write completion: %v", err)
+		}
 	}))
 	t.Cleanup(p.server.Close)
 	return p
@@ -50,9 +56,14 @@ func (p *fakeProvider) count() int { return int(p.requests.Load()) }
 
 func (p *fakeProvider) model(t *testing.T) *openai.ChatModel {
 	t.Helper()
+	return newChatModel(t, p.server.URL)
+}
+
+func newChatModel(t *testing.T, baseURL string) *openai.ChatModel {
+	t.Helper()
 	m, err := openai.NewChatModel(context.Background(), &openai.ChatModelConfig{
 		APIKey:  "test-key",
-		BaseURL: p.server.URL + "/v1",
+		BaseURL: baseURL + "/v1",
 		Model:   "fake",
 		Timeout: 5 * time.Second,
 	})
@@ -129,15 +140,7 @@ func TestRetryIntegrationCanceledNotRetried(t *testing.T) {
 	}))
 	t.Cleanup(provider.Close)
 
-	m, err := openai.NewChatModel(context.Background(), &openai.ChatModelConfig{
-		APIKey:  "test-key",
-		BaseURL: provider.URL + "/v1",
-		Model:   "fake",
-		Timeout: 5 * time.Second,
-	})
-	if err != nil {
-		t.Fatalf("build chat model: %v", err)
-	}
+	m := newChatModel(t, provider.URL)
 	a := newTestAgent(t, m, agent.Options{ModelRetry: agent.ModelRetryConfig(2)})
 
 	if _, err := a.Chat(ctx, "hello"); err == nil {

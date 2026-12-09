@@ -13,7 +13,7 @@ func TestModelReliabilityOptions(t *testing.T) {
 	cases := []struct {
 		name         string
 		cfg          config.DeepSeekConfig
-		wantRetry    int // 0 means the retry layer stays off
+		wantRetry    int // expected MaxRetries; 0 mirrors production, where ModelRetryConfig(0) yields no retry layer
 		wantFailover bool
 	}{
 		{

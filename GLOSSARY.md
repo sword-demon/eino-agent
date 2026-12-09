@@ -163,3 +163,13 @@ _Avoid_: Cleanup, purge job
 **Quota（配额）**:
 按时间窗累计的 token 与金额预算，在**回合**启动时检查；超限拒绝新**回合**，进行中的回合完成。与 Rate Limit 的区别：配额是预算累计，限流是瞬时速率。
 _Avoid_: Budget cap, spending limit, throttle
+
+### Reliability
+
+**模型重试（Model Retry）**:
+模型调用失败后按错误分类自动重发同一请求：429、5xx 与网络错误可重试，其余 4xx、`context.Canceled` 与已取消的 `ctx` 不重试；次数由 `deepseek.max_retries` 控制，退避用 ADK 默认指数 + 抖动。
+_Avoid_: Retry policy, backoff config
+
+**故障转移（Model Failover）**:
+**模型重试**耗尽后切换到 `deepseek.fallback_model` 指定的备用模型再试一次；备用模型默认复用主 `base_url`/`api_key`，可由 `fallback_base_url`/`fallback_api_key` 覆盖。
+_Avoid_: Fallback model（当指整个机制时）, model switchover

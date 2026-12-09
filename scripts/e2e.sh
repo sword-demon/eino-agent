@@ -685,7 +685,9 @@ fi
 # knowledge_search 语义/关键词检索：让 project_qa 提问，断言流里出现
 # knowledge_search 的 tool_result 且携带真实路径与行号；回答引用检索命中
 # 的路径。embedding 未配置时该提问本身就是降级链路的验收（BM25 仍返回结果）。
-post_stream /api/chat/stream '{"content":"这个项目里 Login 是怎么校验密码的？请优先用 knowledge_search 检索，再用真实路径:行号 引用证据。"}' "$TMP/e.sse"
+# query 里必须带英文关键词：demo-app 的源码与注释全是英文，mock embedding 只
+# 对 [a-z0-9]+ 取词面，纯中文 query 在语义路上必然零命中（真实供应商不受影响）。
+post_stream /api/chat/stream '{"content":"这个项目里 Login 是怎么校验密码的？请优先用 knowledge_search 检索，检索 query 里请包含英文关键词（如 Login、password、auth），再用真实路径:行号 引用证据。"}' "$TMP/e.sse"
 require_event "$TMP/e.sse" done "场景 E project_qa"
 TEXT_E=$(sse_text "$TMP/e.sse")
 require_nonempty "$TEXT_E" "场景 E 回答"
