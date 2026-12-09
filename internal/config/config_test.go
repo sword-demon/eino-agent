@@ -881,6 +881,16 @@ quota:
 	}
 }
 
+func TestValidateNormalizesQuotaPeriodCase(t *testing.T) {
+	cfg, err := loadConfig(t, "quota:\n  enabled: true\n  token_limit: 100\n  period: \" Daily \"\n")
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if cfg.Quota.Period != "daily" {
+		t.Fatalf("period = %q, want daily", cfg.Quota.Period)
+	}
+}
+
 func TestQuotaEnvOverrides(t *testing.T) {
 	t.Setenv("QUOTA_ENABLED", "true")
 	t.Setenv("QUOTA_TOKEN_LIMIT", "50000")
@@ -936,7 +946,13 @@ func TestValidateQuota(t *testing.T) {
 func TestValidateAllowsQuotaDisabledByDefault(t *testing.T) {
 	// While disabled, limits and an unknown-shaped period are simply ignored:
 	// validation only constrains a quota that can take effect.
-	if _, err := loadConfig(t, "quota:\n  enabled: false\n  token_limit: 100\n"); err != nil {
+	cfg, err := loadConfig(t, "quota:\n  enabled: false\n  token_limit: 100\n  period: DAILY\n")
+	if err != nil {
 		t.Fatalf("quota limits while disabled should be valid: %v", err)
+	}
+	// The period is normalized even while disabled, so downstream consumers
+	// never see a raw "DAILY" from the YAML.
+	if cfg.Quota.Period != "daily" {
+		t.Fatalf("period = %q, want normalized to daily", cfg.Quota.Period)
 	}
 }

@@ -597,6 +597,7 @@ func (c *Config) validateTelemetryAndPricing() error {
 // cap nothing. While the quota is disabled the limits are ignored, so any
 // values are accepted.
 func (c *Config) validateQuota() error {
+	c.Quota.Period = strings.ToLower(strings.TrimSpace(c.Quota.Period))
 	if !c.Quota.Enabled {
 		return nil
 	}
@@ -609,9 +610,8 @@ func (c *Config) validateQuota() error {
 	if c.Quota.TokenLimit == 0 && c.Quota.CostLimitMicros == 0 {
 		return errors.New("quota needs at least one of token_limit or cost_limit_micros when enabled")
 	}
-	switch strings.ToLower(strings.TrimSpace(c.Quota.Period)) {
+	switch c.Quota.Period {
 	case "none", "daily":
-		c.Quota.Period = strings.ToLower(strings.TrimSpace(c.Quota.Period))
 	default:
 		return fmt.Errorf("quota period %q must be none or daily", c.Quota.Period)
 	}

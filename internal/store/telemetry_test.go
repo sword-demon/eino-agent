@@ -320,6 +320,15 @@ func TestSumModelCallUsageWindow(t *testing.T) {
 	if empty.TotalTokens != 0 || empty.CostMicros != 0 || empty.ModelCalls != 0 {
 		t.Fatalf("empty window row = %+v, want zero values", empty)
 	}
+
+	// A single call in the window sums to its own row.
+	single, err := st.SumModelCallUsage(ctx, SumQuery{From: base.Add(30 * time.Second), To: base.Add(90 * time.Second)})
+	if err != nil {
+		t.Fatalf("SumModelCallUsage single: %v", err)
+	}
+	if single.TotalTokens != 1100 || single.CostMicros != 160 || single.ModelCalls != 1 {
+		t.Fatalf("single row = %+v, want one 1100-token priced call", single)
+	}
 }
 
 func TestTelemetrySurvivesReopen(t *testing.T) {
