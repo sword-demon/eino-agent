@@ -20,7 +20,7 @@
 - 新增「MCP 工具接入」小节（位置照「检索增强（RAG）」惯例，紧跟 RAG）：YAML 示例（stdio 全字段 + http/tools/enabled 注释态）+ 六字段表（name/transport/command·args·env/url/tools/enabled）+ 连接/桥接/降级三段式（官方 go-sdk 生命周期、`<server>_<tool>` 前缀与描述头、三层失败隔离与「stdio 挂掉不自动重启，重连=重启」）。
 - 「P1 不包含」移除 MCP 客户端，补一句「MCP 客户端已随 P5 落地（见「MCP 工具接入」）」；目录段补 `internal/mcp/` 行。
 
-**GLOSSARY.md**：新增 `### External Tools` 组，四个词条——MCP（Model Context Protocol）、MCP 服务器（MCP Server）、Transport（传输通道）、前缀名（Prefixed Tool Name），均按既有格式（加粗术语 + 一句话定义 + `_Avoid_` 行），术语间用既有词（**工具**、**子 Agent**、**降级**）交叉引用。
+**GLOSSARY.md**：新增 `### External Tools` 组，四个词条——MCP（Model Context Protocol）、MCP 服务器（MCP Server）、Transport（传输通道）、前缀名（Prefixed Tool Name），均按既有格式（加粗术语 + 一句话定义 + `_Avoid_` 行），术语间用既有词（**工具**、**子 Agent**）交叉引用。
 
 **docs/adr/0005-mcp-tools-via-official-sdk-and-prefix-naming.md**：照 0004 体例（决策一句话 + Considered Options + Consequences）。Considered 记录 D1（官方 go-sdk vs mark3labs、官方 SDK 桥接 vs 自写）、D3（前缀 vs 映射表）、D4（错误信封 vs run error，含 Redact）、D5（不做 server 角色）；Consequences 记录三层失败隔离、无热插拔、白名单/开关语义、只桥接 tools。
 

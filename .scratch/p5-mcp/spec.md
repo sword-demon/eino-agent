@@ -39,14 +39,14 @@ P1 以来 Agent 的能力边界一直由仓库内置工具决定（project_scan/
 
 ## Acceptance
 
-- [ ] `mcp` 配置段：`servers[]`（name/transport/command/args/url/tools/enabled），校验非法 transport 与重复 name 启动失败；无 servers 时特性关闭、零开销。
-- [ ] 连接：stdio（command+args）与 streamable HTTP（url）两种 transport 均可连上官方 go-sdk 的 server 并拉到工具清单；连接失败 Warn 降级不阻塞启动。
-- [ ] 桥接：MCP 工具以 `<server>_<tool>` 名进入子 Agent 工具集，可被模型调用并返回结果；跨 server 同名工具不冲突；`observed` 事件链完整（tool_call/tool_result/duration_ms）。
-- [ ] `GET /api/mcp/servers`：`{name, transport, connected, tools[]}` 列表；RAG 式 nil 依赖不挂载（404）。
-- [ ] 集成测试：进程内起官方 go-sdk MCP server（streamable HTTP），断言拉取、调用、前缀、失败隔离；stdio 用真实子进程测一条。
-- [ ] `go test ./...`、`go vet` 通过；`internal/mcp` 覆盖率 ≥80%。
-- [ ] e2e（真实 Key）：config 声明一个进程内可见的 MCP server → Agent 实际调用其工具并引用结果 → `/api/mcp/servers` 状态一致。
-- [ ] README「P1 不包含」移除 MCP；GLOSSARY 补 MCP 相关词条；ADR-0005 记录 D1-D4。
+- [x] `mcp` 配置段：`servers[]`（name/transport/command/args/url/tools/enabled），校验非法 transport 与重复 name 启动失败；无 servers 时特性关闭、零开销。
+- [x] 连接：stdio（command+args）与 streamable HTTP（url）两种 transport 均可连上官方 go-sdk 的 server 并拉到工具清单；连接失败 Warn 降级不阻塞启动。
+- [x] 桥接：MCP 工具以 `<server>_<tool>` 名进入子 Agent 工具集，可被模型调用并返回结果；跨 server 同名工具不冲突；`observed` 事件链完整（tool_call/tool_result/duration_ms）。
+- [x] `GET /api/mcp/servers`：`{name, transport, connected, tools[]}` 列表；RAG 式 nil 依赖不挂载（404）。
+- [x] 集成测试：进程内起官方 go-sdk MCP server（streamable HTTP），断言拉取、调用、前缀、失败隔离；stdio 用真实子进程测一条。
+- [x] `go test ./...`、`go vet` 通过；`internal/mcp` 覆盖率 ≥80%。
+- [x] e2e（真实 Key）：config 声明一个进程内可见的 MCP server → Agent 实际调用其工具并引用结果 → `/api/mcp/servers` 状态一致。
+- [x] README「P1 不包含」移除 MCP；GLOSSARY 补 MCP 相关词条；ADR-0005 记录 D1-D4。
 
 ## Out of Scope
 

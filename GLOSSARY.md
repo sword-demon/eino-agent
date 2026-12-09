@@ -103,7 +103,7 @@ _Avoid_: Fusion, rerank
 _Avoid_: Plugin system, integration
 
 **MCP 服务器（MCP Server）**:
-按 MCP 协议提供**工具**清单与执行的外部进程或 HTTP 服务；在 `mcp.servers` 配置段声明，连不上时**降级**不阻塞启动。
+按 MCP 协议提供**工具**清单与执行的外部进程或 HTTP 服务；在 `mcp.servers` 配置段声明，连不上时降级不阻塞启动。
 _Avoid_: MCP backend, tool provider
 
 **Transport（传输通道）**:
