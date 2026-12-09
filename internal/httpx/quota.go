@@ -12,43 +12,21 @@ import (
 	"eino-agent/internal/store"
 )
 
-// quotaSource is the capability behind GET /api/quota: the conversation
-// service exposes its installed gate so the router does not need its own
-// wiring. A nil QuotaGate means the quota is disabled.
+// quotaSource is the capability behind GET /api/quota. The conversation
+// service always implements it (a disabled quota returns enabled=false), so
+// the router type-asserts the chat service it already holds instead of wiring
+// a second capability.
 type quotaSource interface {
-	QuotaStatus(ctx context.Context) (conversation.QuotaStatus, error)
+	QuotaStatus(ctx context.Context) conversation.QuotaStatus
 }
 
 func (h *handler) quotaStatus(c *gin.Context) {
-	source, ok := h.quotaSource(c)
-	if !ok {
-		return
-	}
-	status, err := source.QuotaStatus(c.Request.Context())
-	if err != nil {
-		h.logger.Error("quota status", "error", err, "request_id", traceID(c))
-		c.JSON(http.StatusOK, dto.Error(dto.CodeInternal, "internal server error", traceID(c)))
-		return
-	}
-	c.JSON(http.StatusOK, dto.OK(quotaStatusDTO(status), traceID(c)))
-}
-
-// quotaSource resolves the quota capability from the chat service. Every chat
-// service is a quota source because the conversation service always implements
-// QuotaStatus (a disabled quota returns enabled=false).
-func (h *handler) quotaSource(c *gin.Context) (quotaSource, bool) {
 	if h.chat == nil {
 		h.logger.Error("chat service is not configured", "request_id", traceID(c))
 		c.JSON(http.StatusOK, dto.Error(dto.CodeInternal, "internal server error", traceID(c)))
-		return nil, false
+		return
 	}
-	source, ok := h.chat.(quotaSource)
-	if !ok {
-		h.logger.Error("chat service does not expose quota status", "request_id", traceID(c))
-		c.JSON(http.StatusOK, dto.Error(dto.CodeInternal, "internal server error", traceID(c)))
-		return nil, false
-	}
-	return source, true
+	c.JSON(http.StatusOK, dto.OK(quotaStatusDTO(h.chat.(quotaSource).QuotaStatus(c.Request.Context())), traceID(c)))
 }
 
 // quotaStatusDTO converts the conversation-layer status into the wire shape.
@@ -56,7 +34,7 @@ func quotaStatusDTO(status conversation.QuotaStatus) *dto.QuotaStatus {
 	if !status.Enabled {
 		return &dto.QuotaStatus{Enabled: false}
 	}
-	wire := &dto.QuotaStatus{
+	return &dto.QuotaStatus{
 		Enabled:         true,
 		Period:          status.Period,
 		TokenLimit:      status.TokenLimit,
@@ -65,7 +43,6 @@ func quotaStatusDTO(status conversation.QuotaStatus) *dto.QuotaStatus {
 		Observed:        quotaTotalDTO(status.Observed),
 		Remaining:       quotaTotalDTO(status.Remaining),
 	}
-	return wire
 }
 
 func quotaTotalDTO(total store.UsageTotals) *dto.QuotaTotal {
@@ -76,12 +53,14 @@ func quotaTotalDTO(total store.UsageTotals) *dto.QuotaTotal {
 	}
 }
 
-// quotaExceededDTO converts the gate's error into the wire object attached to
-// a rejection envelope.
-func quotaExceededDTO(err error) *dto.QuotaExceeded {
+// quotaRejection is the shared shape of a quota rejection on every transport:
+// the 429 envelope code, the human-readable reason with both numbers, and the
+// structured quota object. ok is false when err is not a quota rejection, so
+// chat and stream share one mapping instead of two errors.As cascades.
+func quotaRejection(err error) (message string, data *dto.QuotaExceeded, ok bool) {
 	var quotaErr *conversation.QuotaExceededError
 	if !errors.As(err, &quotaErr) {
-		return nil
+		return "", nil, false
 	}
 	exceeded := &dto.QuotaExceeded{
 		Scope:   quotaErr.Scope,
@@ -94,15 +73,5 @@ func quotaExceededDTO(err error) *dto.QuotaExceeded {
 	if quotaErr.Cost != nil {
 		exceeded.Cost = &dto.QuotaDimension{Limit: quotaErr.Cost.Limit, Observed: quotaErr.Cost.Observed}
 	}
-	return exceeded
-}
-
-// quotaRejectionMessage renders the human-readable reason with both numbers,
-// so curl users see what was observed against what limit.
-func quotaRejectionMessage(err error) string {
-	var quotaErr *conversation.QuotaExceededError
-	if !errors.As(err, &quotaErr) {
-		return "quota exceeded"
-	}
-	return quotaErr.Error()
+	return quotaErr.Error(), exceeded, true
 }

@@ -237,11 +237,10 @@ func (w *streamWriter) emit(event conversation.StreamEvent) error {
 		payload.Cost = &cost
 	}
 	if event.Type == conversation.EventError {
-		var quotaErr *conversation.QuotaExceededError
-		if errors.As(event.Err, &quotaErr) {
+		if message, data, ok := quotaRejection(event.Err); ok {
 			payload.Code = dto.CodeTooManyRequests
-			payload.Message = quotaRejectionMessage(event.Err)
-			payload.Quota = quotaExceededDTO(event.Err)
+			payload.Message = message
+			payload.Quota = data
 		} else if code, message, ok := clientError(event.Err); ok {
 			payload.Code = code
 			payload.Message = message

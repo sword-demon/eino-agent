@@ -167,8 +167,8 @@ func (g *QuotaGate) Status(ctx context.Context) QuotaStatus {
 		totals = store.UsageTotals{}
 	}
 	remaining := store.UsageTotals{
-		TotalTokens: max64(g.tokenLimit-totals.TotalTokens, 0),
-		CostMicros:  max64(g.costLimitMicros-totals.CostMicros, 0),
+		TotalTokens: max(g.tokenLimit-totals.TotalTokens, 0),
+		CostMicros:  max(g.costLimitMicros-totals.CostMicros, 0),
 		ModelCalls:  0,
 	}
 	return QuotaStatus{
@@ -180,13 +180,6 @@ func (g *QuotaGate) Status(ctx context.Context) QuotaStatus {
 		Remaining:       remaining,
 		ResetAt:         resetAt,
 	}
-}
-
-func max64(a, b int64) int64 {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 func (g *QuotaGate) nowOrNow() time.Time {

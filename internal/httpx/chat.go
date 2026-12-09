@@ -47,12 +47,11 @@ func (h *handler) chatHandler(c *gin.Context) {
 		IdempotencyKey: idempotencyKey(c, request),
 	})
 	if err != nil {
-		var quotaErr *conversation.QuotaExceededError
-		if errors.As(err, &quotaErr) {
+		if message, data, ok := quotaRejection(err); ok {
 			c.JSON(http.StatusOK, dto.Envelope{
 				Code:    dto.CodeTooManyRequests,
-				Message: quotaRejectionMessage(err),
-				Data:    quotaExceededDTO(err),
+				Message: message,
+				Data:    data,
 				TraceID: traceID(c),
 			})
 			return

@@ -114,9 +114,10 @@ func (s *Service) SetQuotaGate(gate *QuotaGate) {
 
 // QuotaStatus snapshots the current budget and usage for GET /api/quota. It is
 // part of the ChatService surface: the HTTP layer type-asserts the service it
-// already holds instead of wiring a second capability.
-func (s *Service) QuotaStatus(ctx context.Context) (QuotaStatus, error) {
-	return s.quota.Status(ctx), nil
+// already holds instead of wiring a second capability. Status cannot fail —
+// a failed ledger read reports zero usage (fail open, see quota.go).
+func (s *Service) QuotaStatus(ctx context.Context) QuotaStatus {
+	return s.quota.Status(ctx)
 }
 
 // ChatInput is one user turn. ProjectPath is a workspace-validated absolute
