@@ -21,13 +21,14 @@ type Skill struct {
 	Path        string
 }
 
-const marker = "SKILL.md"
+const skillFileName = "SKILL.md"
 
 // Load scans dir for skills/<name>/SKILL.md and parses each file's YAML
 // frontmatter (the flat name/description pair only, see D6). A missing or
 // empty dir yields a nil slice and nil error — no skills configured is the
-// feature-off state. Invalid files are skipped with a Warn; valid ones are
-// returned sorted by name for deterministic prompts and tests.
+// feature-off state. Invalid files are skipped with a Warn (a nil logger
+// just skips the warning, mirroring internal/mcp); valid ones are returned
+// sorted by name for deterministic prompts and tests.
 func Load(dir string, logger *slog.Logger) ([]Skill, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -36,22 +37,27 @@ func Load(dir string, logger *slog.Logger) ([]Skill, error) {
 		}
 		return nil, fmt.Errorf("read skills dir %s: %w", dir, err)
 	}
+	warn := func(msg string, path string, err error) {
+		if logger != nil {
+			logger.Warn(msg, "path", path, "error", err)
+		}
+	}
 	var skills []Skill
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
 		}
-		path := filepath.Join(dir, entry.Name(), marker)
+		path := filepath.Join(dir, entry.Name(), skillFileName)
 		data, err := os.ReadFile(path)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
-				logger.Warn("skill file unreadable; skipping", "path", path, "error", err)
+				warn("skill file unreadable; skipping", path, err)
 			}
 			continue
 		}
 		name, description, err := parseFrontmatter(string(data), entry.Name())
 		if err != nil {
-			logger.Warn("skill frontmatter invalid; skipping", "path", path, "error", err)
+			warn("skill frontmatter invalid; skipping", path, err)
 			continue
 		}
 		skills = append(skills, Skill{Name: name, Description: description, Path: path})
@@ -64,7 +70,7 @@ func Load(dir string, logger *slog.Logger) ([]Skill, error) {
 // fenced block at the file head and enforces name == dirName (D1).
 func parseFrontmatter(content, dirName string) (name, description string, err error) {
 	lines := strings.Split(content, "\n")
-	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
+	if strings.TrimSpace(lines[0]) != "---" {
 		return "", "", errors.New("missing frontmatter fence")
 	}
 	end := -1
