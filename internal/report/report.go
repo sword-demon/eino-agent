@@ -297,7 +297,7 @@ func quoteIdent(name string) string {
 
 var (
 	leadingKeyword = regexp.MustCompile(`(?i)^(select|with)\b`)
-	writeKeyword   = regexp.MustCompile(`(?i)\b(insert|update|delete|drop|alter|create|attach|detach|pragma|vacuum|reindex|analyze|trigger)\b`)
+	writeKeyword   = regexp.MustCompile(`(?i)\b(insert|update|delete|replace|drop|alter|create|attach|detach|pragma|vacuum|reindex|analyze|trigger)\b`)
 	systemTable    = regexp.MustCompile(`(?i)\bsqlite_\w+\b`)
 )
 

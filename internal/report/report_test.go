@@ -115,6 +115,7 @@ func TestQueryRejectsWritesAndSystemTables(t *testing.T) {
 		"SELECT * FROM sqlite_master",
 		"SELECT * FROM sqlite_sequence",
 		"WITH x AS (SELECT 1) DELETE FROM model_calls",
+		"WITH x AS (SELECT 1) REPLACE INTO model_calls (id) VALUES ('x')",
 	}
 	for _, query := range cases {
 		if _, err := rep.Query(context.Background(), query); !errors.Is(err, report.ErrInvalidQuery) {

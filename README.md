@@ -1,6 +1,6 @@
 # eino-agent（P1 核心闭环）
 
-本地运行的代码学习 Agent 后端：Gin 提供 HTTP/SSE，Eino ADK 驱动主 Agent 与两个子 Agent，SQLite 持久化会话、消息、审批和检查点。P1 只交付后端，验收通过 curl 或 `scripts/e2e.sh` 完成。
+本地运行的代码学习 Agent 后端：Gin 提供 HTTP/SSE，Eino ADK 驱动主 Agent 与子 Agent，SQLite 持久化会话、消息、审批和检查点。P1 只交付后端，验收通过 curl 或 `scripts/e2e.sh` 完成。
 
 ## 架构
 
@@ -10,14 +10,15 @@ POST /api/chat[/stream]
         ▼
 conversation.Service ──► compose（主 Agent）
         │                    ├── repo_analyzer（只读分析，八节报告）
-        │                    └── project_qa（基于证据的追问）
+        │                    ├── project_qa（基于证据的追问）
+        │                    └── db_report（只读数据库报表）
         │
         ├── project_scan / project_search / read_files   （工作区只读）
         ├── terminal_exec                                （命令边界 + OS 沙箱 + 危险命令审批）
         └── http_request                                 （SSRF 防护 + 域名白名单）
 ```
 
-- 主 Agent 通过 AgentTool 调用 `repo_analyzer` 和 `project_qa`，子 Agent 只拿到只读工作区工具。
+- 主 Agent 通过 AgentTool 调用 `repo_analyzer`、`project_qa` 和 `db_report`；workspace 子 Agent 只拿到只读工作区工具，`db_report` 只拿到 `db_schema`/`db_query`。
 - `terminal_exec` 识别到破坏性命令时触发 Eino 中断，审批通过后恢复执行；拒绝则不执行。
 - 每次流式运行都有 checkpoint；`/api/chat/resume` 用审批决定恢复。
 - 配置分两层：`config.yaml` 放结构化配置，`.env` 放密钥和机器差异项。
@@ -85,6 +86,7 @@ curl -s http://127.0.0.1:8088/api/version
 | `AGENT_MAX_ITERATIONS` | `30` | compose 的迭代上限 |
 | `AGENT_REPO_ANALYZER_MAX_ITERATIONS` | `20` | repo_analyzer 的迭代上限 |
 | `AGENT_PROJECT_QA_MAX_ITERATIONS` | `10` | project_qa 的迭代上限 |
+| `AGENT_DB_REPORT_MAX_ITERATIONS` | `10` | db_report 的迭代上限 |
 | `LOG_LEVEL` / `LOG_FORMAT` | `info` / `json` | 日志 |
 
 工具限制只能在 `config.yaml` 的 `tools` 块里调整（`http_allowed_hosts` 也可用 `HTTP_ALLOWED_HOSTS` 环境变量，逗号分隔）。每个限额都有硬上限，配置只能调低、不能突破：
@@ -486,7 +488,10 @@ cp .env.example .env   # 填入真实 Key
 - 场景 B：同一会话追问 `auth.Login`，回答引用 `auth/auth.go` 行号；追问不存在的支付模块时明确说没有证据。
 - 场景 C：`rm -rf marker.txt` 触发 `interrupt`；批准后文件删除；另一次拒绝后文件保留，两次运行都以 `done` 结束。
 - 场景 E（RAG）：索引 demo 仓库 → `/api/rag/status` 字段一致 → `knowledge_search` 检索返回带路径行号的结果 → `project_qa` 回答引用检索命中的真实路径。配了 `EMBEDDING_API_KEY` 时断言 `has_embedding=true` 的语义检索；未配置时断言降级链路（`has_embedding=false`、检索仍返回 BM25 结果）后跳过语义断言——两种模式都必须 PASS。
+- 场景 F（MCP）：`/api/mcp/servers` 报告 calc 已连接、工具带 `calc_` 前缀；`calc_add` 真实调用并把结果写进回答；ghost server 连接失败只降级不阻塞。
+- 场景 G（Skills）：`/api/skills` 返回已加载技能；`read_skill` 的 tool_result 携带技能正文，回答遵循正文里的标记短语。
 - 场景 H（数据库报表）：预置一条标记 `model_calls` 记录 → `db_report` 先 `db_schema` 后 `db_query` → 查询结果与回答都含标记模型，回答为 Markdown 表格。
+- 场景 D（配额）：独立隔离实例上极小预算，首回合放行并累计、下一回合 429；`/api/quota` 与成本汇总口径一致。
 - 可观测性：真实回合的 `done` 事件带 `usage`（四个 token 字段，`total_tokens > 0`）与 `cost`（`amount_micros`/`currency`/`unpriced`，且 `unpriced` 为 false、`amount_micros > 0`）；场景 A 用 `curl -D` 记下响应头 `X-Request-ID`，再断言 `/api/traces?session_id=...` 里存在与该请求 ID 对应的 `trace_id`（即按「请求 ID → trace ID」规则换算后的值），从而证明请求与 trace 真的关联上了；trace 列表按开始时间倒序（解析成时间后比较）；`/api/traces/:trace_id` 返回带 `parent_span_id` 的 span 树；`/metrics` 暴露 `agent_turns_total{status="ok"}`、`model_tokens_total` 与大于 0 的 `cost_micros_total{model="<当前模型>"}`。
 
 脚本从 `./config.yaml` 派生一份临时配置（只替换 `telemetry` 与 `pricing` 两块）并通过 `CONFIG_PATH` 指给服务，其中带一张 `version: "e2e"` 的价格表，模型名取 `DEEPSEEK_MODEL`、`.env` 或 `config.yaml` 里的 `deepseek.model`。所以成本断言不依赖本地是否配了价格，也不会把数据发到 OTLP 后端。
