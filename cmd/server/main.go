@@ -117,6 +117,11 @@ func run() error {
 		return fmt.Errorf("build deepseek chat model: %w", err)
 	}
 
+	modelOptions, err := modelReliabilityOptions(context.Background(), cfg.DeepSeek, logger)
+	if err != nil {
+		return err
+	}
+
 	toolLimits := tool.Limits{
 		ScanMaxDepth:            cfg.Tools.ScanMaxDepth,
 		ScanMaxEntries:          cfg.Tools.ScanMaxEntries,
@@ -271,6 +276,8 @@ func run() error {
 	mainAgent, err := agent.NewWithSubAgentsAndOptions(context.Background(), chatModel, cfg.Agent.SystemPrompt, cfg.Agent.MaxIterations, mainTools, agent.Options{
 		CheckPointStore: st.Checkpoints(),
 		ApprovalStore:   st,
+		ModelRetry:      modelOptions.ModelRetry,
+		ModelFailover:   modelOptions.ModelFailover,
 	},
 		agent.SubAgent{
 			Name:          "repo_analyzer",
@@ -399,6 +406,37 @@ func run() error {
 	}
 	logger.Info("server stopped")
 	return nil
+}
+
+// modelReliabilityOptions turns the deepseek config into ADK retry/failover
+// configs. Both are off (nil) unless configured, keeping P1 behaviour.
+func modelReliabilityOptions(ctx context.Context, cfg config.DeepSeekConfig, logger *slog.Logger) (agent.Options, error) {
+	options := agent.Options{ModelRetry: agent.ModelRetryConfig(cfg.MaxRetries)}
+	if options.ModelRetry != nil {
+		logger.Info("model retry enabled", "max_retries", cfg.MaxRetries)
+	}
+	if strings.TrimSpace(cfg.FallbackModel) == "" {
+		return options, nil
+	}
+	baseURL, apiKey := cfg.FallbackBaseURL, cfg.FallbackAPIKey
+	if strings.TrimSpace(baseURL) == "" {
+		baseURL = cfg.BaseURL
+	}
+	if strings.TrimSpace(apiKey) == "" {
+		apiKey = cfg.APIKey
+	}
+	fallback, err := openai.NewChatModel(ctx, &openai.ChatModelConfig{
+		APIKey:  apiKey,
+		BaseURL: baseURL,
+		Model:   cfg.FallbackModel,
+		Timeout: cfg.Timeout,
+	})
+	if err != nil {
+		return agent.Options{}, fmt.Errorf("build fallback chat model: %w", err)
+	}
+	options.ModelFailover = agent.ModelFailoverConfig(fallback)
+	logger.Info("model failover enabled", "fallback_model", cfg.FallbackModel)
+	return options, nil
 }
 
 func newLogger(cfg config.LoggingConfig) (*slog.Logger, error) {
