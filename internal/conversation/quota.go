@@ -19,6 +19,19 @@ var ErrQuotaExceeded = errors.New("quota exceeded")
 // global ledger (spec D2). Multi-user quotas would widen this later.
 const QuotaScope = "global"
 
+// QuotaStatus is the GET /api/quota snapshot: the configured budget, the
+// window's observed usage, and what is left. A disabled quota reports
+// Enabled=false and nothing else.
+type QuotaStatus struct {
+	Enabled         bool
+	Period          string
+	TokenLimit      int64
+	CostLimitMicros int64
+	Observed        store.UsageTotals
+	Remaining       store.UsageTotals
+	ResetAt         *time.Time
+}
+
 // UsageFunc aggregates the model-call ledger over [from, to). Zero from/to
 // mean unbounded. It is the seam that keeps the gate free of store details.
 type UsageFunc func(ctx context.Context, from, to time.Time) (store.UsageTotals, error)
@@ -137,6 +150,43 @@ func (g *QuotaGate) window(now time.Time) (time.Time, time.Time, *time.Time) {
 	// days, where adding 24 hours would land at 23:00 or 01:00.
 	dayEnd := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location())
 	return dayStart, dayEnd, &dayEnd
+}
+
+// Status snapshots the current window's usage and remaining budget for
+// GET /api/quota. A disabled gate (or one without a usage source) reports
+// Enabled=false. Usage-source errors fail open here too: the status endpoint
+// then shows zero observed usage rather than a 500.
+func (g *QuotaGate) Status(ctx context.Context) QuotaStatus {
+	if g == nil || g.usage == nil || (g.tokenLimit == 0 && g.costLimitMicros == 0) {
+		return QuotaStatus{Enabled: false}
+	}
+	from, to, resetAt := g.window(g.nowOrNow())
+	totals, err := g.usage(ctx, from, to)
+	if err != nil {
+		g.logger.Warn("quota status failed; reporting zero usage", "error", err, "period", g.period)
+		totals = store.UsageTotals{}
+	}
+	remaining := store.UsageTotals{
+		TotalTokens: max64(g.tokenLimit-totals.TotalTokens, 0),
+		CostMicros:  max64(g.costLimitMicros-totals.CostMicros, 0),
+		ModelCalls:  0,
+	}
+	return QuotaStatus{
+		Enabled:         true,
+		Period:          g.period,
+		TokenLimit:      g.tokenLimit,
+		CostLimitMicros: g.costLimitMicros,
+		Observed:        totals,
+		Remaining:       remaining,
+		ResetAt:         resetAt,
+	}
+}
+
+func max64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func (g *QuotaGate) nowOrNow() time.Time {

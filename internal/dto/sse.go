@@ -28,4 +28,7 @@ type SSEEvent struct {
 	// Usage and cost ride on done and interrupt; other event types omit them.
 	Usage *Usage `json:"usage,omitempty"`
 	Cost  *Cost  `json:"cost,omitempty"`
+	// Quota rides on error events whose code is 429: the budget rejection
+	// details (scope, period, dimension limits vs observed, reset_at).
+	Quota *QuotaExceeded `json:"quota,omitempty"`
 }

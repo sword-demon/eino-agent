@@ -5,6 +5,43 @@ import (
 	"time"
 )
 
+// QuotaStatus is the GET /api/quota response: the configured budget, what the
+// ledger shows for the current window, and what is left. A disabled quota
+// marshals to just {enabled: false}.
+type QuotaStatus struct {
+	Enabled         bool        `json:"enabled"`
+	Period          string      `json:"period,omitempty"`
+	TokenLimit      int64       `json:"token_limit,omitempty"`
+	CostLimitMicros int64       `json:"cost_limit_micros,omitempty"`
+	Observed        *QuotaTotal `json:"observed,omitempty"`
+	Remaining       *QuotaTotal `json:"remaining,omitempty"`
+	ResetAt         *time.Time  `json:"reset_at,omitempty"`
+}
+
+// QuotaTotal is one usage total: tokens, priced cost, how many calls.
+type QuotaTotal struct {
+	Tokens     int64 `json:"tokens"`
+	CostMicros int64 `json:"cost_micros"`
+	ModelCalls int64 `json:"model_calls"`
+}
+
+// QuotaExceeded is the quota object attached to a 429 envelope's data. The
+// transport status stays 200 (project convention); code=429 plus this object
+// distinguishes a budget rejection from a rate limit.
+type QuotaExceeded struct {
+	Scope   string          `json:"scope"`
+	Period  string          `json:"period"`
+	Token   *QuotaDimension `json:"token,omitempty"`
+	Cost    *QuotaDimension `json:"cost,omitempty"`
+	ResetAt *time.Time      `json:"reset_at,omitempty"`
+}
+
+// QuotaDimension is one exceeded dimension: limit and observed.
+type QuotaDimension struct {
+	Limit    int64 `json:"limit"`
+	Observed int64 `json:"observed"`
+}
+
 // Usage is the token usage of one turn, message or group.
 type Usage struct {
 	PromptTokens     int `json:"prompt_tokens"`

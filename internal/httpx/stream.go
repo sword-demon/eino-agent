@@ -237,12 +237,18 @@ func (w *streamWriter) emit(event conversation.StreamEvent) error {
 		payload.Cost = &cost
 	}
 	if event.Type == conversation.EventError {
-		code, message, ok := clientError(event.Err)
-		if !ok {
-			code, message = dto.CodeInternal, "internal server error"
+		var quotaErr *conversation.QuotaExceededError
+		if errors.As(event.Err, &quotaErr) {
+			payload.Code = dto.CodeTooManyRequests
+			payload.Message = quotaRejectionMessage(event.Err)
+			payload.Quota = quotaExceededDTO(event.Err)
+		} else if code, message, ok := clientError(event.Err); ok {
+			payload.Code = code
+			payload.Message = message
+		} else {
+			payload.Code = dto.CodeInternal
+			payload.Message = "internal server error"
 		}
-		payload.Code = code
-		payload.Message = message
 	}
 	if err := w.sse.write(payload); err != nil {
 		return err

@@ -138,6 +138,7 @@ func NewRouter(deps Deps) http.Handler {
 	router.GET("/api/sessions/:id/usage", h.sessionUsage)
 	router.DELETE("/api/sessions/:id", h.deleteSession)
 	router.GET("/api/cost/summary", h.costSummary)
+	router.GET("/api/quota", h.quotaStatus)
 	router.GET("/api/traces", h.listTraces)
 	router.GET("/api/traces/:trace_id", h.traceDetail)
 	return router
