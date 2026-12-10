@@ -332,7 +332,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		logger.Info("auth enabled", "public_paths", "/healthz, /api/version, /metrics")
+		logger.Info("auth enabled")
 	}
 	router := httpx.NewRouter(httpx.Deps{
 		Chat:          service,

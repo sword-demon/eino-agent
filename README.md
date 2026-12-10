@@ -392,7 +392,7 @@ pricing:
 | `model_tokens_total` | counter | `agent`、`model`、`kind`（`prompt`/`cached`/`completion`） |
 | `model_call_duration_seconds` | histogram | `agent`、`model` |
 | `cost_micros_total` | counter | `agent`、`model` |
-| `quota_rejected_total` | counter | `scope`（恒为 `global`） |
+| `quota_rejected_total` | counter | `scope`（恒为 `user`） |
 | `tool_calls_total` | counter | `name`、`status` |
 | `tool_call_duration_seconds` | histogram | `name` |
 

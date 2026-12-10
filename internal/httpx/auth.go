@@ -21,12 +21,12 @@ var authPublicPaths = map[string]bool{
 	"/metrics":     true,
 }
 
-// authMiddleware rejects requests without a valid bearer token. It answers
-// only "who are you" (401); resource ownership stays in the handlers (403 or
-// not found).
+// authMiddleware rejects requests without a valid bearer token. It is only
+// installed when a verifier is configured (router.go). It answers only "who
+// are you" (401); resource ownership stays in the handlers (403 or not found).
 func authMiddleware(verifier *auth.Verifier) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if verifier == nil || c.Request.Method == http.MethodOptions || authPublicPaths[c.Request.URL.Path] {
+		if c.Request.Method == http.MethodOptions || authPublicPaths[c.Request.URL.Path] {
 			c.Next()
 			return
 		}

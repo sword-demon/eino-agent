@@ -19,7 +19,7 @@ README 的「P1 不包含」里最后一项是「JWT 与多用户鉴权」，并
 - **认证中间件**（`internal/httpx`）：`auth.enabled=true` 时 `/api/*` 全部要求 `Authorization: Bearer`，`/healthz`、`/api/version`、`/metrics` 与 CORS 预检保持公开；失败返回项目惯例 HTTP 200 + `code=401`，并带 `WWW-Authenticate: Bearer`。默认 `auth.enabled=false` 回落到 `demo-user`，现有测试与 e2e 零改动。
 - **身份贯穿**：middleware 把用户放进 gin context；所有 handler 用 `requestUserID(c)`（未认证时回落 `DemoUserID`）构造 `ChatInput`/`ResumeInput` 与查询，不再硬编码。
 - **配额按用户分域**：`model_calls` 增 `user_id` 列（写入端从会话带入），`SumQuery` / `AggregateQuery` 支持用户过滤；配额检查与 `GET /api/quota` 都只看当前用户；`QuotaScope` 由 `"global"` 改为 `"user"`。历史行启动时从 `sessions` 一次性回填。
-- **遥测隔离**：`/api/cost/summary` 只聚合当前用户；`/api/traces?session_id=` 与 `/api/traces/:id` 校验会话归属，他人的 trace 一律「trace not found」。
+- **遥测隔离**：`/api/cost/summary` 只聚合当前用户；`/api/traces?session_id=` 校验会话归属（他人的会话按现有会话端点惯例返回 403），`/api/traces/:id` 的他人 trace 返回「trace not found」。
 
 ## User Stories
 
@@ -36,7 +36,7 @@ README 的「P1 不包含」里最后一项是「JWT 与多用户鉴权」，并
 - **D3 默认关闭，行为向后兼容**：`auth.enabled=false` 时 middleware 不安装，handler 的 `requestUserID(c)` 回落 `conversation.DemoUserID`，现有单用户测试与 e2e 不变。启用后公开路由仅 `/healthz`、`/api/version`、`/metrics`（探针与抓取器不携带令牌）与 `OPTIONS` 预检；其余 `/api/*` 一律 401。
 - **D4 401 走项目信封惯例**：HTTP 状态保持 200，`code=401`，`message` 统一为 `authentication required`（不区分「缺令牌」与「令牌不合法」，避免给探测者信息），并设 `WWW-Authenticate: Bearer`。认证失败在 rate limit 之后判定，未认证流量照常受 IP 限流。
 - **D5 配额按用户，历史数据回填**：`model_calls.user_id` 在写入时从 `TurnAttrs.UserID` 带入（`startTurn` 取 `session.UserID`）；`SumQuery`/`AggregateQuery` 的 `UserID` 为空表示不过滤（报告接口仍需全量能力），配额与 `/api/quota` 永远带当前用户。`QuotaScope = "user"`；同一套限额按用户独立计算。启动时执行一次幂等 SQL，把 `user_id=''` 的历史行按 `session_id` 从 `sessions` 回填。
-- **D6 遥测归属以会话为准**：`spans` 不新增 `user_id`，trace 的归属通过其 `session_id` 查 `sessions.user_id` 判定（单一事实来源）。`/api/traces` 用 `GetSession` 校验；`/api/traces/:id` 取到 spans 后校验 `spans[0].SessionID` 的归属，失败统一 `CodeBadRequest + "trace not found"`，不泄露 trace 是否存在。会话/消息/会话用量端点已通过 `GetSession(userID, id)` 隔离，无需改动语义。
+- **D6 遥测归属以会话为准**：`spans` 不新增 `user_id`，trace 的归属通过其 `session_id` 查 `sessions.user_id` 判定（单一事实来源）。`/api/traces` 用 `GetSession` 校验，他人的会话按现有会话端点惯例返回 403；`/api/traces/:id` 取到 spans 后校验 `spans[0].SessionID` 的归属，失败返回 `CodeBadRequest + "trace not found"`，不泄露 trace 是否存在；会话服务未装配时直接按内部错误拒绝，不跳过校验。会话/消息/会话用量端点已通过 `GetSession(userID, id)` 隔离，无需改动语义。
 - **D7 认证与授权分离**：middleware 只回答「你是谁」（401）；资源归属由各 handler/服务层回答「你能不能看」（403 或 not found）。两者不混在一个中间件里，避免把资源 ID 解析逻辑塞进认证层。
 
 ## Acceptance

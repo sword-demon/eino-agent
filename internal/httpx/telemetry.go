@@ -315,16 +315,19 @@ func (h *handler) traceDetail(c *gin.Context) {
 		return
 	}
 	// The trace carries no user of its own; its session is the owner. A trace
-	// the caller cannot see answers exactly like a missing one.
-	if h.sessions != nil {
-		if _, err := h.sessions.GetSession(c.Request.Context(), requestUserID(c), spans[0].SessionID); err != nil {
-			if errors.Is(err, conversation.ErrSessionForbidden) || errors.Is(err, conversation.ErrSessionNotFound) {
-				c.JSON(http.StatusOK, dto.Error(dto.CodeBadRequest, "trace not found", traceID(c)))
-				return
-			}
-			h.sessionFailure(c, "get trace session", err)
+	// the caller cannot see answers exactly like a missing one. Without the
+	// session service ownership cannot be proven, so the trace stays hidden.
+	if h.sessions == nil {
+		h.sessionFailure(c, "session service is not configured", nil)
+		return
+	}
+	if _, err := h.sessions.GetSession(c.Request.Context(), requestUserID(c), spans[0].SessionID); err != nil {
+		if errors.Is(err, conversation.ErrSessionForbidden) || errors.Is(err, conversation.ErrSessionNotFound) {
+			c.JSON(http.StatusOK, dto.Error(dto.CodeBadRequest, "trace not found", traceID(c)))
 			return
 		}
+		h.sessionFailure(c, "get trace session", err)
+		return
 	}
 	c.JSON(http.StatusOK, dto.OK(dto.TraceDetailData{
 		TraceID:   storedID,

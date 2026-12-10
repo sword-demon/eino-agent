@@ -77,6 +77,25 @@ func TestAuthEnabledAcceptsEnvSecret(t *testing.T) {
 	}
 }
 
+func TestAuthEnabledRejectsPaddedSecret(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("CONFIG_PATH", writeConfig(t, dir, authConfigBody(dir)+fmt.Sprintf(`
+auth:
+  enabled: true
+  jwt_secret: "  %s  "
+`, validSecret)))
+	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+
+	_, err := config.Load()
+	if err == nil {
+		t.Fatal("expected an error for a jwt secret with surrounding whitespace")
+	}
+	if !strings.Contains(err.Error(), "whitespace") {
+		t.Fatalf("expected a whitespace error, got %v", err)
+	}
+}
+
 func TestAuthEnabledRejectsShortSecretFromYAML(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)

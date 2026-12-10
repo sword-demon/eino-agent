@@ -12,7 +12,8 @@ auth:
   # 启用后 /api/* 需要 Authorization: Bearer <JWT>；默认关闭保持单用户 demo 行为。
   # 令牌由外部 IdP 或 scripts/jwt.sh 用同一 HS256 密钥签发，服务不签发令牌。
   enabled: false
-  # 共享密钥只从环境变量读取（AUTH_JWT_SECRET），不要写进仓库。
+  # 推荐只从环境变量读取（AUTH_JWT_SECRET）；写在 YAML 里同样生效，
+  # 但不要把真实密钥提交进仓库。
   jwt_secret: ""
 
 rate_limit:

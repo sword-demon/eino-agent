@@ -785,9 +785,14 @@ func (c *Config) validateMCP() error {
 // validateAuth rejects an enabled auth section without a usable shared secret.
 // While auth is disabled the secret is inert, so any value is accepted.
 func (c *Config) validateAuth() error {
-	c.Auth.JWTSecret = strings.TrimSpace(c.Auth.JWTSecret)
 	if !c.Auth.Enabled {
 		return nil
+	}
+	// Reject rather than trim: the same secret is used by an external signer,
+	// so silently normalizing whitespace here would make every token fail with
+	// no diagnostic.
+	if c.Auth.JWTSecret != strings.TrimSpace(c.Auth.JWTSecret) {
+		return errors.New("auth jwt_secret must not have leading or trailing whitespace")
 	}
 	if len(c.Auth.JWTSecret) < auth.MinSecretBytes {
 		return fmt.Errorf("auth jwt_secret must be at least %d bytes when auth is enabled; set AUTH_JWT_SECRET", auth.MinSecretBytes)
