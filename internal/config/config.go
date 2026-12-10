@@ -122,11 +122,17 @@ type AuthConfig struct {
 	JWTSecret string `mapstructure:"jwt_secret"`
 }
 
-// RateLimitConfig configures the per-client token bucket in front of the API.
+// RateLimitConfig configures the token buckets in front of the API: one per
+// client IP (always on) and, once authentication is enabled, one per user.
 type RateLimitConfig struct {
 	Enabled bool    `mapstructure:"enabled"`
 	RPS     float64 `mapstructure:"rps"`
 	Burst   int     `mapstructure:"burst"`
+	// UserRPS and UserBurst size the per-user bucket. Zero inherits RPS/Burst
+	// field by field, so both layers run at the same rate by default; the
+	// values only take effect when authentication is enabled.
+	UserRPS   float64 `mapstructure:"user_rps"`
+	UserBurst int     `mapstructure:"user_burst"`
 }
 
 // QuotaConfig caps accumulated token and cost usage per period. Usage is read
@@ -223,7 +229,26 @@ type LoggingConfig struct {
 
 // Load resolves configuration from defaults, an optional YAML file, and
 // environment variables, in that order. .env is loaded first when present.
+// The full runtime configuration is validated.
 func Load() (*Config, error) {
+	return load((*Config).Validate)
+}
+
+// LoadStorage resolves the same configuration but skips the runtime validation
+// (model key, server timeouts, tool limits). It is meant for tools that only
+// touch the database — cmd/tokenctl needs sqlite.path and nothing else — so a
+// host without a model key can still revoke tokens. Only the storage-side
+// requirement is checked here; store.Open validates the busy timeout.
+func LoadStorage() (*Config, error) {
+	return load(func(c *Config) error {
+		if strings.TrimSpace(c.SQLite.Path) == "" {
+			return errors.New("sqlite path is required")
+		}
+		return nil
+	})
+}
+
+func load(validate func(*Config) error) (*Config, error) {
 	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("load .env: %w", err)
 	}
@@ -252,7 +277,7 @@ func Load() (*Config, error) {
 	if err := applyEnv(&cfg); err != nil {
 		return nil, err
 	}
-	if err := cfg.Validate(); err != nil {
+	if err := validate(&cfg); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
@@ -272,6 +297,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("rate_limit.enabled", true)
 	v.SetDefault("rate_limit.rps", 20.0)
 	v.SetDefault("rate_limit.burst", 40)
+	v.SetDefault("rate_limit.user_rps", 0.0)
+	v.SetDefault("rate_limit.user_burst", 0)
 	v.SetDefault("quota.enabled", false)
 	v.SetDefault("quota.token_limit", 0)
 	v.SetDefault("quota.cost_limit_micros", 0)
@@ -388,6 +415,25 @@ func applyEnv(cfg *Config) error {
 	}
 	if cfg.RateLimit.Burst, err = envInt("RATE_LIMIT_BURST", cfg.RateLimit.Burst); err != nil {
 		return err
+	}
+	if cfg.RateLimit.UserRPS, err = envFloat("RATE_LIMIT_USER_RPS", cfg.RateLimit.UserRPS); err != nil {
+		return err
+	}
+	if cfg.RateLimit.UserBurst, err = envInt("RATE_LIMIT_USER_BURST", cfg.RateLimit.UserBurst); err != nil {
+		return err
+	}
+	// A negative bucket is meaningless. The check hangs off the same switch as
+	// the YAML validation in validateRateLimit, so an enabled limiter rejects
+	// either source and a disabled one stays inert. Naming the variable when it
+	// came from the environment keeps the failing input obvious; YAML values are
+	// named by validateRateLimit.
+	if cfg.RateLimit.Enabled {
+		if _, set := os.LookupEnv("RATE_LIMIT_USER_RPS"); set && cfg.RateLimit.UserRPS < 0 {
+			return errors.New("RATE_LIMIT_USER_RPS must not be negative")
+		}
+		if _, set := os.LookupEnv("RATE_LIMIT_USER_BURST"); set && cfg.RateLimit.UserBurst < 0 {
+			return errors.New("RATE_LIMIT_USER_BURST must not be negative")
+		}
 	}
 	if cfg.Quota.Enabled, err = envBool("QUOTA_ENABLED", cfg.Quota.Enabled); err != nil {
 		return err
@@ -581,6 +627,12 @@ func (c *Config) Validate() error {
 		}
 		if c.RateLimit.Burst <= 0 {
 			return errors.New("rate_limit burst must be positive when rate limiting is enabled")
+		}
+		if c.RateLimit.UserRPS < 0 {
+			return errors.New("rate_limit user_rps must not be negative")
+		}
+		if c.RateLimit.UserBurst < 0 {
+			return errors.New("rate_limit user_burst must not be negative")
 		}
 	}
 	if err := c.validateAuth(); err != nil {

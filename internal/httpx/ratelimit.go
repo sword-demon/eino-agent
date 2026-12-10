@@ -11,15 +11,21 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"eino-agent/internal/dto"
+	"eino-agent/internal/telemetry"
 )
 
-// RateLimitOptions configures the per-client token bucket. A zero value keeps
-// the limiter disabled, which is what tests and embedded uses get unless they
-// opt in.
+// RateLimitOptions configures the two token buckets in front of the API: one
+// per client IP, and one per authenticated user. A zero value keeps the limiter
+// disabled, which is what tests and embedded uses get unless they opt in.
 type RateLimitOptions struct {
 	Enabled bool
 	RPS     float64
 	Burst   int
+	// UserRPS and UserBurst size the per-user bucket. Zero inherits RPS and
+	// Burst field by field (see userLimits), so a deployment that configures
+	// nothing gets one rate for both layers.
+	UserRPS   float64
+	UserBurst int
 }
 
 const (
@@ -31,13 +37,27 @@ const (
 	rateLimitIdleTTL = 10 * time.Minute
 )
 
+// userLimits resolves the per-user bucket size, inheriting the per-client
+// setting field by field. Configuration validation already guarantees a
+// positive RPS and Burst whenever the limiter is enabled.
+func (o RateLimitOptions) userLimits() (rps float64, burst int) {
+	rps, burst = o.RPS, o.Burst
+	if o.UserRPS > 0 {
+		rps = o.UserRPS
+	}
+	if o.UserBurst > 0 {
+		burst = o.UserBurst
+	}
+	return rps, burst
+}
+
 type tokenBucket struct {
 	tokens   float64
 	last     time.Time
 	lastSeen time.Time
 }
 
-// tokenBucketLimiter keeps one bucket per client key. All methods are safe for
+// tokenBucketLimiter keeps one bucket per key. All methods are safe for
 // concurrent use.
 type tokenBucketLimiter struct {
 	mu        sync.Mutex
@@ -59,8 +79,8 @@ func newTokenBucketLimiter(rps float64, burst int) *tokenBucketLimiter {
 	return limiter
 }
 
-// allow consumes one token from the client's bucket. When the bucket is empty
-// it reports how long the caller should wait for the next token.
+// allow consumes one token from the key's bucket. When the bucket is empty it
+// reports how long the caller should wait for the next token.
 func (l *tokenBucketLimiter) allow(key string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -109,28 +129,82 @@ func (l *tokenBucketLimiter) sweepLocked(now time.Time) {
 	}
 }
 
-// rateLimitMiddleware applies the token bucket per client IP. Health checks and
-// CORS preflights are not billed so probes and browsers cannot exhaust a
-// caller's budget.
-func rateLimitMiddleware(opts RateLimitOptions) gin.HandlerFunc {
-	limiter := newTokenBucketLimiter(opts.RPS, opts.Burst)
+// rateLimitKeyFunc names the bucket a request belongs to. ok=false means the
+// request is not billed at all.
+type rateLimitKeyFunc func(*gin.Context) (key string, ok bool)
+
+// rateLimitMiddleware applies the token bucket per client IP. It runs before
+// authentication, so unauthenticated traffic is capped as well (ADR-0009 D4).
+// Health checks and CORS preflights are not billed so probes and browsers
+// cannot exhaust a caller's budget.
+func rateLimitMiddleware(opts RateLimitOptions, recorder *telemetry.Recorder) gin.HandlerFunc {
+	return newRateLimitMiddleware(telemetry.RateLimitScopeIP, opts.RPS, opts.Burst, recorder, ipBucketKey)
+}
+
+// userRateLimitMiddleware applies a second, independent token bucket per
+// authenticated subject. It runs after authentication, so a request carries
+// auth_user_id here; without one (public routes, preflights, auth disabled) it
+// is skipped rather than billed to a shared bucket.
+//
+// One authenticated request therefore consumes two tokens: one from its client
+// IP bucket and one from its own user bucket. Neither layer substitutes for the
+// other.
+func userRateLimitMiddleware(opts RateLimitOptions, recorder *telemetry.Recorder) gin.HandlerFunc {
+	rps, burst := opts.userLimits()
+	return newRateLimitMiddleware(telemetry.RateLimitScopeUser, rps, burst, recorder, userBucketKey)
+}
+
+func newRateLimitMiddleware(scope string, rps float64, burst int, recorder *telemetry.Recorder, keyFunc rateLimitKeyFunc) gin.HandlerFunc {
+	limiter := newTokenBucketLimiter(rps, burst)
 	return func(c *gin.Context) {
-		if c.Request.URL.Path == "/healthz" || c.Request.Method == http.MethodOptions {
+		if c.Request.Method == http.MethodOptions || c.Request.URL.Path == "/healthz" {
 			c.Next()
 			return
 		}
-		ok, retryAfter := limiter.allow(clientKey(c.Request))
+		key, ok := keyFunc(c)
 		if !ok {
-			c.Header("Retry-After", strconv.Itoa(int(math.Ceil(retryAfter.Seconds()))))
-			c.AbortWithStatusJSON(http.StatusOK, dto.Error(dto.CodeTooManyRequests, "rate limit exceeded", traceID(c)))
+			c.Next()
+			return
+		}
+		if allowed, retryAfter := limiter.allow(key); !allowed {
+			recorder.RecordRateLimited(c.Request.Context(), scope)
+			rejectRateLimited(c, retryAfter)
 			return
 		}
 		c.Next()
 	}
 }
 
-// clientKey uses the transport peer, not X-Forwarded-For, because the server
+// rejectRateLimited writes the throttling envelope. Both layers answer
+// identically — HTTP 200 with code=429, one message, and Retry-After — so
+// clients need a single backoff rule; rate_limit_rejected_total tells operators
+// which layer rejected.
+func rejectRateLimited(c *gin.Context, retryAfter time.Duration) {
+	c.Header("Retry-After", strconv.Itoa(int(math.Ceil(retryAfter.Seconds()))))
+	c.AbortWithStatusJSON(http.StatusOK, dto.Error(dto.CodeTooManyRequests, "rate limit exceeded", traceID(c)))
+}
+
+// ipBucketKey uses the transport peer, not X-Forwarded-For, because the server
 // does not run behind a trusted proxy in P1 and clients can forge that header.
+func ipBucketKey(c *gin.Context) (string, bool) {
+	return clientKey(c.Request), true
+}
+
+// userBucketKey reads the identity the auth middleware stored. It deliberately
+// does not use requestUserID: that falls back to the demo user, which would
+// collapse every unauthenticated caller into one bucket.
+func userBucketKey(c *gin.Context) (string, bool) {
+	value, ok := c.Get(authUserKey)
+	if !ok {
+		return "", false
+	}
+	userID, _ := value.(string)
+	if userID == "" {
+		return "", false
+	}
+	return userID, true
+}
+
 func clientKey(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err == nil && host != "" {

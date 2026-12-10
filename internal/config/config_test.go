@@ -43,6 +43,43 @@ sqlite:
 	}
 }
 
+func TestLoadStorageSkipsRuntimeValidation(t *testing.T) {
+	// cmd/tokenctl only needs sqlite.path, so a host without a model key must
+	// still be able to load the storage side of the configuration.
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("CONFIG_PATH", writeValidConfig(t, dir))
+	t.Setenv("DEEPSEEK_API_KEY", "")
+
+	if _, err := config.Load(); err == nil {
+		t.Fatal("Load accepted a configuration without a model key")
+	}
+
+	cfg, err := config.LoadStorage()
+	if err != nil {
+		t.Fatalf("LoadStorage: %v", err)
+	}
+	if cfg.SQLite.Path == "" {
+		t.Fatal("LoadStorage lost the sqlite path")
+	}
+	if cfg.DeepSeek.APIKey != "" {
+		t.Fatalf("api key = %q, want empty", cfg.DeepSeek.APIKey)
+	}
+}
+
+func TestLoadStorageRequiresSQLitePath(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("CONFIG_PATH", writeValidConfig(t, dir))
+	t.Setenv("DEEPSEEK_API_KEY", "")
+	t.Setenv("SQLITE_PATH", "")
+
+	_, err := config.LoadStorage()
+	if err == nil || !strings.Contains(err.Error(), "sqlite path") {
+		t.Fatalf("expected a sqlite path error, got %v", err)
+	}
+}
+
 func TestLoadEnvOverridesFileAndAppliesDefaults(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -67,6 +104,8 @@ sqlite:
 	t.Setenv("RATE_LIMIT_ENABLED", "false")
 	t.Setenv("RATE_LIMIT_RPS", "5.5")
 	t.Setenv("RATE_LIMIT_BURST", "7")
+	t.Setenv("RATE_LIMIT_USER_RPS", "1.5")
+	t.Setenv("RATE_LIMIT_USER_BURST", "3")
 	t.Setenv("CORS_ALLOWED_ORIGINS", "http://localhost:5173, https://example.com")
 	t.Setenv("CORS_ALLOW_CREDENTIALS", "true")
 	t.Setenv("CORS_MAX_AGE", "1h")
@@ -117,6 +156,12 @@ sqlite:
 	}
 	if cfg.RateLimit.Burst != 7 {
 		t.Fatalf("rate limit burst = %d, want 7", cfg.RateLimit.Burst)
+	}
+	if cfg.RateLimit.UserRPS != 1.5 {
+		t.Fatalf("rate limit user rps = %v, want 1.5", cfg.RateLimit.UserRPS)
+	}
+	if cfg.RateLimit.UserBurst != 3 {
+		t.Fatalf("rate limit user burst = %d, want 3", cfg.RateLimit.UserBurst)
 	}
 	if len(cfg.CORS.AllowedOrigins) != 2 ||
 		cfg.CORS.AllowedOrigins[0] != "http://localhost:5173" ||
@@ -304,6 +349,13 @@ func TestLoadUsesDefaultsWhenDefaultConfigFileIsMissing(t *testing.T) {
 	}
 	if cfg.RateLimit.Burst != 40 {
 		t.Fatalf("rate limit burst = %d, want default 40", cfg.RateLimit.Burst)
+	}
+	// Zero means "inherit rps/burst", so the default needs no extra setting.
+	if cfg.RateLimit.UserRPS != 0 {
+		t.Fatalf("rate limit user rps = %v, want default 0 (inherit)", cfg.RateLimit.UserRPS)
+	}
+	if cfg.RateLimit.UserBurst != 0 {
+		t.Fatalf("rate limit user burst = %d, want default 0 (inherit)", cfg.RateLimit.UserBurst)
 	}
 	if len(cfg.CORS.AllowedOrigins) != 0 {
 		t.Fatalf("cors origins = %#v, want empty", cfg.CORS.AllowedOrigins)
@@ -638,6 +690,9 @@ func TestLoadRejectsInvalidRateLimit(t *testing.T) {
 	}{
 		{name: "zero rps", env: "RATE_LIMIT_RPS", value: "0", want: "rate_limit rps"},
 		{name: "zero burst", env: "RATE_LIMIT_BURST", value: "0", want: "rate_limit burst"},
+		{name: "negative user rps", env: "RATE_LIMIT_USER_RPS", value: "-1", want: "RATE_LIMIT_USER_RPS"},
+		{name: "negative user burst", env: "RATE_LIMIT_USER_BURST", value: "-2", want: "RATE_LIMIT_USER_BURST"},
+		{name: "invalid user rps", env: "RATE_LIMIT_USER_RPS", value: "fast", want: "RATE_LIMIT_USER_RPS"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -651,6 +706,59 @@ func TestLoadRejectsInvalidRateLimit(t *testing.T) {
 			_, err := config.Load()
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected %q error, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsNegativeUserLimitsInYAML(t *testing.T) {
+	cases := []struct {
+		name  string
+		extra string
+		want  string
+	}{
+		{name: "user rps", extra: "rate_limit:\n  enabled: true\n  user_rps: -1", want: "rate_limit user_rps"},
+		{name: "user burst", extra: "rate_limit:\n  enabled: true\n  user_burst: -1", want: "rate_limit user_burst"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := loadConfig(t, tc.extra)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected %q error, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestLoadAllowsNegativeUserLimitsWhenRateLimitDisabled(t *testing.T) {
+	// With the limiter off neither bucket exists, so the user dimension is inert
+	// the same way rps/burst are — YAML and env values behave identically.
+	cases := []struct {
+		name  string
+		extra string
+		env   map[string]string
+	}{
+		{
+			name:  "yaml",
+			extra: "rate_limit:\n  enabled: false\n  user_rps: -1\n  user_burst: -1",
+		},
+		{
+			name: "env",
+			env:  map[string]string{"RATE_LIMIT_USER_RPS": "-1", "RATE_LIMIT_USER_BURST": "-1"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("RATE_LIMIT_ENABLED", "false")
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+			cfg, err := loadConfig(t, tc.extra)
+			if err != nil {
+				t.Fatalf("inert user limits should load: %v", err)
+			}
+			if cfg.RateLimit.UserRPS != -1 || cfg.RateLimit.UserBurst != -1 {
+				t.Fatalf("user limits = %v/%d, want -1/-1", cfg.RateLimit.UserRPS, cfg.RateLimit.UserBurst)
 			}
 		})
 	}

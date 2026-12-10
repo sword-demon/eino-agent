@@ -17,9 +17,14 @@ auth:
   jwt_secret: ""
 
 rate_limit:
+  # 两层令牌桶：先按客户端 IP（未认证流量的兜底），认证后再按用户 ID。
   enabled: true
   rps: 20
   burst: 40
+  # 用户桶容量；0 表示按字段继承上面的 rps / burst（默认每用户与每 IP 同档）。
+  # 仅在 auth.enabled=true 时生效；rate_limit.enabled=true 时负数启动即失败。
+  user_rps: 0
+  user_burst: 0
 
 quota:
   # 预算上限拦截：用量按 model_calls 账本聚合（token 与已计价金额）。

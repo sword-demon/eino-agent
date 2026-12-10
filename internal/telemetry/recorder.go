@@ -294,6 +294,24 @@ func (r *Recorder) RecordQuotaRejected(ctx context.Context, scope string) {
 	r.metrics.recordQuotaRejected(ctx, scope)
 }
 
+// RecordRateLimited counts one request a rate limiter turned away. Like
+// RecordQuotaRejected it is nil safe and never changes the response.
+func (r *Recorder) RecordRateLimited(ctx context.Context, scope string) {
+	if r == nil {
+		return
+	}
+	r.metrics.recordRateLimited(ctx, scope)
+}
+
+// RecordAuthRejected counts one request authentication turned away, by reason
+// (missing, invalid, revoked). It is nil safe and never changes the response.
+func (r *Recorder) RecordAuthRejected(ctx context.Context, reason string) {
+	if r == nil {
+		return
+	}
+	r.metrics.recordAuthRejected(ctx, reason)
+}
+
 func turnFrom(ctx context.Context) *Turn {
 	turn, _ := ctx.Value(turnKey{}).(*Turn)
 	return turn

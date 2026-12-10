@@ -28,6 +28,7 @@ const (
 	labelModel  = "model"
 	labelKind   = "kind"
 	labelName   = "name"
+	labelReason = "reason"
 )
 
 // Token kinds reported by model_tokens_total.
@@ -35,6 +36,21 @@ const (
 	tokenKindPrompt     = "prompt"
 	tokenKindCached     = "cached"
 	tokenKindCompletion = "completion"
+)
+
+// Rate limit scopes. The scope label distinguishes the two limiter layers and
+// nothing else, so it stays bounded at two values.
+const (
+	RateLimitScopeIP   = "ip"
+	RateLimitScopeUser = "user"
+)
+
+// Auth rejection reasons. The reason label answers "was this a bad token or a
+// revoked one", so it is a closed set of three.
+const (
+	AuthRejectReasonMissing = "missing"
+	AuthRejectReasonInvalid = "invalid"
+	AuthRejectReasonRevoked = "revoked"
 )
 
 // latencyBuckets are second-level boundaries: an agent turn takes seconds, a
@@ -57,6 +73,9 @@ type metrics struct {
 	toolCalls     metric.Int64Counter
 	toolDuration  metric.Float64Histogram
 	quotaRejected metric.Int64Counter
+
+	rateLimitRejected metric.Int64Counter
+	authRejected      metric.Int64Counter
 }
 
 // newMetrics registers every instrument on the recorder's meter. The set is
@@ -117,6 +136,14 @@ func newMetrics(provider metric.MeterProvider) (*metrics, error) {
 		metric.WithDescription("Turns rejected by the quota gate, by quota scope")); err != nil {
 		return nil, fmt.Errorf("create quota.rejected: %w", err)
 	}
+	if m.rateLimitRejected, err = meter.Int64Counter("rate_limit.rejected",
+		metric.WithDescription("Requests rejected by the rate limiter, by limiter scope")); err != nil {
+		return nil, fmt.Errorf("create rate_limit.rejected: %w", err)
+	}
+	if m.authRejected, err = meter.Int64Counter("auth.rejected",
+		metric.WithDescription("Requests rejected by bearer-token authentication, by reason")); err != nil {
+		return nil, fmt.Errorf("create auth.rejected: %w", err)
+	}
 	return &m, nil
 }
 
@@ -126,6 +153,32 @@ func (m *metrics) recordQuotaRejected(ctx context.Context, scope string) {
 		return
 	}
 	m.quotaRejected.Add(ctx, 1, metric.WithAttributes(attribute.String(labelScope, scope)))
+}
+
+// recordRateLimited counts one request a limiter turned away. Unknown scopes
+// are dropped rather than exported: the label is a closed set of two.
+func (m *metrics) recordRateLimited(ctx context.Context, scope string) {
+	if m == nil {
+		return
+	}
+	if scope != RateLimitScopeIP && scope != RateLimitScopeUser {
+		return
+	}
+	m.rateLimitRejected.Add(ctx, 1, metric.WithAttributes(attribute.String(labelScope, scope)))
+}
+
+// recordAuthRejected counts one request authentication turned away. Unknown
+// reasons are dropped rather than exported: the label is a closed set of three.
+func (m *metrics) recordAuthRejected(ctx context.Context, reason string) {
+	if m == nil {
+		return
+	}
+	switch reason {
+	case AuthRejectReasonMissing, AuthRejectReasonInvalid, AuthRejectReasonRevoked:
+	default:
+		return
+	}
+	m.authRejected.Add(ctx, 1, metric.WithAttributes(attribute.String(labelReason, reason)))
 }
 
 // recordHTTP counts one finished HTTP request.
