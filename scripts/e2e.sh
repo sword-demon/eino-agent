@@ -6,7 +6,7 @@
 #   ./scripts/e2e.sh
 #
 # It starts an isolated server (temporary SQLite DB and workspace), runs the
-# eight acceptance scenarios from the tickets, and asserts the observable
+# nine acceptance scenarios from the tickets, and asserts the observable
 # results — including usage, cost, traces, Prometheus metrics, RAG
 # retrieval, MCP tool calls, skill reads and database reports. The server reads a temporary
 # config derived from ./config.yaml
@@ -275,10 +275,11 @@ EOF
 
 SERVER_PID=""
 QUOTA_PID=""
+AUTH_PID=""
 MOCK_EMBED_PID=""
 cleanup() {
   local status=$?
-  for pid in "$MOCK_EMBED_PID" "$QUOTA_PID" "$SERVER_PID"; do
+  for pid in "$MOCK_EMBED_PID" "$QUOTA_PID" "$AUTH_PID" "$SERVER_PID"; do
     if [[ -n "$pid" ]]; then
       kill "$pid" >/dev/null 2>&1 || true
       wait "$pid" 2>/dev/null || true
@@ -290,6 +291,10 @@ cleanup() {
     if [[ -f "$TMP/quota-server.log" ]]; then
       echo "--- quota server log ---" >&2
       tail -80 "$TMP/quota-server.log" >&2 2>/dev/null || true
+    fi
+    if [[ -f "$TMP/auth-server.log" ]]; then
+      echo "--- auth server log ---" >&2
+      tail -80 "$TMP/auth-server.log" >&2 2>/dev/null || true
     fi
     echo "--- artifacts kept at $TMP ---" >&2
   else
@@ -945,7 +950,7 @@ err = rejections[0]
 if err.get("code") != 429:
     sys.exit("error code = %r, want 429" % err.get("code"))
 quota = err.get("quota") or {}
-if quota.get("scope") != "global" or quota.get("period") != "daily":
+if quota.get("scope") != "user" or quota.get("period") != "daily":
     sys.exit("quota object = %r" % quota)
 token = quota.get("token") or {}
 if token.get("limit") != 1 or token.get("observed", 0) <= 1:
@@ -970,7 +975,7 @@ if remaining.get("tokens") != 0:
 PY
 
 curl -fsS "$Q/metrics" >"$TMP/q-metrics.txt" || fail "配额: /metrics 请求失败"
-grep -q '^quota_rejected_total{scope="global"} [1-9]' "$TMP/q-metrics.txt" ||
+grep -q '^quota_rejected_total{scope="user"} [1-9]' "$TMP/q-metrics.txt" ||
   fail "配额: quota_rejected_total 未出现在 /metrics"
 
 # 配额的 observed 必须与成本汇总同源（同一份模型调用记录）：token 数一致。
@@ -988,5 +993,67 @@ if observed.get("tokens", 0) != summary_tokens:
              % (observed.get("tokens"), summary_tokens))
 PY
 
+echo "== 场景 J：JWT 鉴权与用户隔离 =="
+# 独立实例：启用 auth 后 /api/* 需要 Bearer 令牌，两个用户的数据互不可见。
+# 令牌由 scripts/jwt.sh 用同一共享密钥铸造——服务本身不签发令牌。
+E2E_AUTH_PORT=$((PORT + 2))
+AUTH_SECRET=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+SERVER_ADDR="127.0.0.1:$E2E_AUTH_PORT" SQLITE_PATH="$TMP/auth-agent.db" \
+  WORKSPACE_ROOT="$WORKSPACE_ROOT" CONFIG_PATH="$CONFIG_PATH" LOG_LEVEL=warn \
+  AUTH_ENABLED=true AUTH_JWT_SECRET="$AUTH_SECRET" \
+  "$TMP/server" >"$TMP/auth-server.log" 2>&1 &
+AUTH_PID=$!
+
+AUTH_BASE="http://127.0.0.1:$E2E_AUTH_PORT"
+# wait_ready 本身就是无令牌访问 /healthz，公开路径同时被验证。
+wait_ready "$AUTH_BASE" "auth server"
+
+TOKEN_A=$(AUTH_JWT_SECRET="$AUTH_SECRET" "$ROOT/scripts/jwt.sh" user-a)
+TOKEN_B=$(AUTH_JWT_SECRET="$AUTH_SECRET" "$ROOT/scripts/jwt.sh" user-b)
+
+curl -sS "$AUTH_BASE/api/sessions" >"$TMP/j-no-token.json"
+python3 - "$TMP/j-no-token.json" <<'PY' || fail "场景 J: 无令牌请求未被拒绝"
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+if data.get("code") != 401:
+    sys.exit("code = %r, want 401" % data.get("code"))
+PY
+
+HEADER_A="Authorization: Bearer $TOKEN_A"
+HEADER_B="Authorization: Bearer $TOKEN_B"
+curl -sS -N -H 'Content-Type: application/json' -H "$HEADER_A" -X POST \
+  "$AUTH_BASE/api/chat/stream" -d '{"content":"用一句话说明你会分析代码仓库。"}' >"$TMP/j.sse"
+require_event "$TMP/j.sse" done "场景 J 用户 A 对话"
+SESSION_J=$(sse_field "$TMP/j.sse" session session_id)
+require_nonempty "$SESSION_J" "场景 J session_id"
+
+curl -sS -H "$HEADER_A" "$AUTH_BASE/api/sessions" >"$TMP/j-a.json"
+curl -sS -H "$HEADER_B" "$AUTH_BASE/api/sessions" >"$TMP/j-b.json"
+curl -sS -H "$HEADER_B" "$AUTH_BASE/api/sessions/$SESSION_J" >"$TMP/j-cross.json"
+curl -sS -H "$HEADER_A" "$AUTH_BASE/api/cost/summary" >"$TMP/j-cost-a.json"
+curl -sS -H "$HEADER_B" "$AUTH_BASE/api/cost/summary" >"$TMP/j-cost-b.json"
+python3 - "$TMP/j-a.json" "$TMP/j-b.json" "$TMP/j-cross.json" "$TMP/j-cost-a.json" "$TMP/j-cost-b.json" "$SESSION_J" <<'PY' || fail "场景 J: 用户隔离断言失败"
+import json, sys
+sessions_a, sessions_b, cross, cost_a, cost_b = (
+    json.load(open(path, encoding="utf-8")) for path in sys.argv[1:6]
+)
+session_id = sys.argv[6]
+if sessions_a.get("code") != 0 or sessions_b.get("code") != 0:
+    sys.exit("sessions code = %r/%r" % (sessions_a.get("code"), sessions_b.get("code")))
+items_a = (sessions_a.get("data") or {}).get("items") or []
+if not any(item.get("id") == session_id for item in items_a):
+    sys.exit("user-a list lacks its session: %r" % items_a)
+if (sessions_b.get("data") or {}).get("items"):
+    sys.exit("user-b sees sessions: %r" % sessions_b.get("data"))
+if cross.get("code") != 403:
+    sys.exit("cross-user get code = %r, want 403" % cross.get("code"))
+calls_a = (cost_a.get("data") or {}).get("model_calls", 0)
+calls_b = (cost_b.get("data") or {}).get("model_calls", 0)
+if calls_a < 1:
+    sys.exit("user-a cost summary calls = %r, want >= 1" % calls_a)
+if calls_b != 0:
+    sys.exit("user-b cost summary calls = %r, want 0" % calls_b)
+PY
+
 echo
-echo "PASS: 八个验收场景与可观测性断言通过"
+echo "PASS: 九个验收场景与可观测性断言通过"

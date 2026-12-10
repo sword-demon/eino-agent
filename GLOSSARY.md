@@ -52,6 +52,20 @@ _Avoid_: Request ID, trace ID
 **Agent** 运行时产生、经 SSE 推送给客户端的结构化消息，例如工具调用、文本增量、中断。
 _Avoid_: Chunk, message
 
+### Identity & Access
+
+**认证（Authentication）**:
+请求方用 **Bearer 令牌**证明身份的过程；服务只校验 HS256 签名、`exp` 与 `sub`，不签发、刷新或吊销令牌。
+_Avoid_: Login, sign-in
+
+**令牌（JWT）**:
+外部 IdP 或 `scripts/jwt.sh` 用共享密钥签发的 HS256 凭证，`sub` 即**用户 ID**；必须带 `exp`，其他算法（含 `none`）一律拒绝。
+_Avoid_: Session token, API key
+
+**用户分域（User Scoping）**:
+以**用户 ID** 为边界隔离会话、配额与遥测的规则：读他人的会话返回 403，配额按用户独立累计，成本与 trace 只对归属者可见。未启用**认证**时所有请求归属 `demo-user`。
+_Avoid_: Tenant, namespace
+
 ### Safety & Control
 
 **Workspace（工作区）**:

@@ -1,6 +1,6 @@
 # P9 JWT 鉴权与多用户分域
 
-Status: open
+Status: resolved
 
 ## Problem Statement
 
@@ -41,13 +41,13 @@ README 的「P1 不包含」里最后一项是「JWT 与多用户鉴权」，并
 
 ## Acceptance
 
-- [ ] `internal/config`：`auth.enabled`（默认 false）与 `auth.jwt_secret`；`AUTH_ENABLED` / `AUTH_JWT_SECRET` env 覆盖；启用时密钥必填且 ≥32 字节；单元测试。
-- [ ] `internal/auth`：`NewVerifier` + `UserID(token)`；覆盖有效令牌、签名不符、过期、`alg=none`、缺 `exp`、缺 `sub`、超长 `sub`；单元测试。
-- [ ] `internal/httpx`：认证 middleware（公开路由、`OPTIONS`、Bearer 解析、401 信封、`WWW-Authenticate`）；`requestUserID(c)` 回落 `DemoUserID`；sessions/chat/stream/quota/telemetry handlers 全部改用请求用户；集成测试覆盖「无令牌 401 / 有效令牌 200 / 关闭时 demo-user 不变」。
-- [ ] 每用户配额：`ModelCall.UserID` + 索引；`TurnAttrs.UserID` 贯通写入；`SumQuery.UserID` / `AggregateQuery.UserID`；`QuotaGate.Check/Status(ctx, userID)`；`QuotaScope="user"`；历史行回填；测试覆盖「A 超限不影响 B」。
-- [ ] 遥测隔离：`costSummary` 按当前用户过滤；`listTraces`/`traceDetail` 校验归属；测试覆盖跨用户读取被拒或 not found。
-- [ ] `go test ./...`、`go vet`、`./scripts/coverage.sh` 通过；`./scripts/e2e.sh` 原八场景不回归，并新增认证场景（无令牌 401、用户 B 看不到用户 A 的会话与成本）。
-- [ ] README 移除「JWT 与多用户鉴权」未完成项并新增「鉴权与多用户」小节（配置、令牌形态、公开路由、401 语义、配额分域）；`scripts/jwt.sh`；GLOSSARY 补词条；ADR-0009 记录 D1–D7。
+- [x] `internal/config`：`auth.enabled`（默认 false）与 `auth.jwt_secret`；`AUTH_ENABLED` / `AUTH_JWT_SECRET` env 覆盖；启用时密钥必填且 ≥32 字节；单元测试。
+- [x] `internal/auth`：`NewVerifier` + `UserID(token)`；覆盖有效令牌、签名不符、过期、`alg=none`、缺 `exp`、缺 `sub`、超长 `sub`；单元测试。
+- [x] `internal/httpx`：认证 middleware（公开路由、`OPTIONS`、Bearer 解析、401 信封、`WWW-Authenticate`）；`requestUserID(c)` 回落 `DemoUserID`；sessions/chat/stream/quota/telemetry handlers 全部改用请求用户；集成测试覆盖「无令牌 401 / 有效令牌 200 / 关闭时 demo-user 不变」。
+- [x] 每用户配额：`ModelCall.UserID` + 索引；`TurnAttrs.UserID` 贯通写入；`SumQuery.UserID` / `AggregateQuery.UserID`；`QuotaGate.Check/Status(ctx, userID)`；`QuotaScope="user"`；历史行回填；测试覆盖「A 超限不影响 B」。
+- [x] 遥测隔离：`costSummary` 按当前用户过滤；`listTraces`/`traceDetail` 校验归属；测试覆盖跨用户读取被拒或 not found。
+- [x] `go test ./...`、`go vet`、`./scripts/coverage.sh` 通过；`./scripts/e2e.sh` 原八场景不回归，并新增认证场景（无令牌 401、用户 B 看不到用户 A 的会话与成本）。
+- [x] README 移除「JWT 与多用户鉴权」未完成项并新增「鉴权与多用户」小节（配置、令牌形态、公开路由、401 语义、配额分域）；`scripts/jwt.sh`；GLOSSARY 补词条；ADR-0009 记录 D1–D7。
 
 ## Out of Scope
 

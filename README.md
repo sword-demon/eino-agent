@@ -53,7 +53,7 @@ curl -s http://127.0.0.1:8088/api/version
 
 ## 配置
 
-- `config.yaml`：端口、限流、配额（`quota`）、CORS、SQLite、工作区、历史条数、Agent 迭代上限、工具限制、可观测性（`telemetry`）、价格表（`pricing`）、embedding（`embedding`）、MCP 服务器（`mcp`）、日志。
+- `config.yaml`：端口、鉴权（`auth`）、限流、配额（`quota`）、CORS、SQLite、工作区、历史条数、Agent 迭代上限、工具限制、可观测性（`telemetry`）、价格表（`pricing`）、embedding（`embedding`）、MCP 服务器（`mcp`）、日志。
 - `.env`：`DEEPSEEK_API_KEY` 必填；其余环境变量覆盖 YAML 的同名项。
 - `telemetry` 与 `pricing` **只能**在 `config.yaml` 里配置，没有对应的环境变量。详见「可观测性与成本」。
 - `CONFIG_PATH` 可指定其他 YAML 文件。
@@ -66,6 +66,8 @@ curl -s http://127.0.0.1:8088/api/version
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com/v1` | OpenAI 兼容地址 |
 | `DEEPSEEK_MODEL` | `deepseek-flash` | 模型名 |
 | `SERVER_ADDR` | `127.0.0.1:8088` | 监听地址 |
+| `AUTH_ENABLED` | `false` | 启用 JWT Bearer 鉴权；详见「鉴权与多用户」 |
+| `AUTH_JWT_SECRET` | 空 | HS256 共享密钥；启用时必填且至少 32 字节 |
 | `RATE_LIMIT_ENABLED` | `true` | 是否启用按客户端 IP 的令牌桶限流 |
 | `RATE_LIMIT_RPS` | `20` | 每个客户端每秒补充的令牌数 |
 | `RATE_LIMIT_BURST` | `40` | 每个客户端的突发容量 |
@@ -307,6 +309,33 @@ curl -sS -X DELETE 'http://127.0.0.1:8088/api/sessions/<id>'
 
 会话条目带 `project_path`（该会话当前使用的项目路径）；列表按 `updated_at` 倒序，最近有动静的会话在前。
 
+## 鉴权与多用户
+
+默认 `auth.enabled=false`：服务保持单用户 demo 行为，所有请求归属 `demo-user`，现有脚本与测试无需改动。启用后服务变成**只校验令牌的资源服务器**——令牌由外部 IdP 或运维脚本用同一 HS256 共享密钥签发，服务不提供登录、签发、刷新或吊销。
+
+`config.yaml` 的 `auth` 块（环境变量同名覆盖）：
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `false` | 启用后 `/api/*` 需要 `Authorization: Bearer <token>` |
+| `jwt_secret` | 空 | HS256 共享密钥；启用时必填且至少 32 字节（`AUTH_JWT_SECRET`） |
+
+公开路由只有 `/healthz`、`/api/version`、`/metrics` 与 CORS 预检；其余 `/api/*` 缺少令牌或令牌非法/过期时返回 HTTP 200 + `code=401`（`message=authentication required`，带 `WWW-Authenticate: Bearer`），不区分具体失败原因。
+
+令牌必须带 `exp` 与非空 `sub`，只接受 HS256；`sub` 就是用户 ID，贯穿会话、配额与遥测。本地与 e2e 用脚本铸造：
+
+```bash
+AUTH_JWT_SECRET=<32+ 字节> ./scripts/jwt.sh user-a 3600 | xargs -I{} \
+  curl -sS http://127.0.0.1:8088/api/sessions -H 'Authorization: Bearer {}'
+```
+
+多用户分域（启用 auth 后自动生效）：
+
+- 会话、消息、审批、检查点、幂等 key 都按 `sub` 隔离；读别人的会话返回 403。
+- 配额按用户独立计算：`quota_rejected_total{scope="user"}`，`/api/quota` 只报告当前用户；一个用户耗尽预算不影响其他用户。
+- `/api/cost/summary` 只聚合当前用户的模型调用；`/api/traces` 与会话用量校验会话归属，他人的 trace 详情返回 `trace not found`。
+- `model_calls` 表新增 `user_id` 列（写入时从会话带入）；升级前写入的历史行在启动时按 `session_id` 从 `sessions` 幂等回填。
+
 ## 可观测性与成本
 
 三个对话接口（`/api/chat`、`/api/chat/stream`、`/api/chat/resume`）会各落一条 trace（幂等重放除外——命中已存储结果时直接回放，不产生 trace），每个模型调用都会落一条 `model_calls` 记录，全部写进本地 SQLite；指标通过 `/metrics` 以 Prometheus 文本格式暴露。两者都不依赖外部服务，未配置 OTLP 时也能用。
@@ -425,7 +454,7 @@ curl -sS 'http://127.0.0.1:8088/api/traces/<trace_id>'
 | `cost_limit_micros` | `0` | 窗口内累计金额上限（微元，1e-6 元）；未定价（unpriced）调用按 0 计入金额，只对已定价部分负责 |
 | `period` | `none` | `none` 不限周期（统计全部历史）；`daily` 为本地时区自然日，每天 0 点重置 |
 
-启用时两个 limit 至少配置一个，负数或未知 `period` 启动即失败。
+启用时两个 limit 至少配置一个，负数或未知 `period` 启动即失败。同一套 limit 对**每个用户独立生效**：用量按 `model_calls.user_id` 聚合，用户 A 超限不会拒绝用户 B；未启用鉴权时只有 `demo-user`，效果与全局配额相同。
 
 用量直接聚合**模型调用记录**（与 `/api/cost/summary`、会话 usage 同一数据源），不建新表；`retention_days` 清掉旧记录后窗口用量随之下降。超限拒绝的响应与非流式信封同形，`code=429`、`data` 携带 `quota` 对象：
 
@@ -434,7 +463,7 @@ curl -sS 'http://127.0.0.1:8088/api/traces/<trace_id>'
   "code": 429,
   "message": "quota exceeded: daily; token 1234/1000",
   "data": {
-    "scope": "global",
+    "scope": "user",
     "period": "daily",
     "token": {"limit": 1000, "observed": 1234},
     "reset_at": "2026-12-10T00:00:00+08:00"
@@ -447,14 +476,14 @@ curl -sS 'http://127.0.0.1:8088/api/traces/<trace_id>'
 - **幂等重放不检查配额**：命中已存储结果时直接回放，不新增成本，也不拒绝。
 - **进行中回合不被打断**：检查只在回合启动时做一次；回合中超支不会中断已计费的工作。
 
-`GET /api/quota` 返回当前预算、窗口内已用量（`observed`：tokens / cost_micros / model_calls）、剩余量（`remaining`）与每日重置时刻（`reset_at`，仅 `daily`）；未启用时只返回 `{"enabled":false}`。拒绝次数出现在 `/metrics` 的 `quota_rejected_total{scope="global"}`。配额检查在模型调用记录读取失败时**放行**（fail open）并记 Warn 日志——配额是保护机制，不允许在故障时把服务锁死。当前配额域是全局单用户；多用户按 `user_id` 分域是后续工作。
+`GET /api/quota` 返回当前预算、窗口内已用量（`observed`：tokens / cost_micros / model_calls）、剩余量（`remaining`）与每日重置时刻（`reset_at`，仅 `daily`）；未启用时只返回 `{"enabled":false}`。拒绝次数出现在 `/metrics` 的 `quota_rejected_total{scope="user"}`。配额检查在模型调用记录读取失败时**放行**（fail open）并记 Warn 日志——配额是保护机制，不允许在故障时把服务锁死。配额按用户分域，见「鉴权与多用户」。
 
 ### 已知限制（可观测性）
 
 - 成本只覆盖模型 token 费用，不含工具调用、存储和网络等其他开销。
 - 记录在回合结束时批量 flush。进程崩溃会丢掉尚未 flush 的那一个回合的 `model_calls` 与 span；HTTP 根 span 也是回合结束后补写的。
 - 指标是**单进程内存态**：重启归零，多副本之间不聚合，需要 Prometheus 侧按副本汇总。
-- `/metrics` 没有鉴权，默认只监听 `127.0.0.1`；对外暴露前必须自行加访问控制。
+- `/metrics` 始终不校验令牌（供探针与 Prometheus 抓取），默认只监听 `127.0.0.1`；对外暴露前必须自行加访问控制。
 - 审批中断后恢复的回合在 `/api/traces` 里是**两条 trace**（共享同一个 `turn_id`）；需要合并时按 `turn_id` 聚合，`/api/sessions/:id/usage` 已经这样做了。
 - 没有告警、Grafana 面板和采样配置；改价不会回溯重算历史成本。
 
@@ -561,7 +590,7 @@ go vet ./...
 - 命令边界不检查脚本、Makefile、npm scripts 等间接执行的代码；这些依赖 OS 沙箱兜底。沙箱不可用时应避免执行不可信代码。
 - `http_allowed_hosts` 为空时允许任意公网域名；白名单只限制主机，不限制端口、路径、方法或请求体。生产环境应配置严格白名单，否则被提示注入的 Agent 仍可向任意公网主机发送数据。
 - 服务异常退出可能留下孤儿检查点；P1 没有定时清理任务。
-- P1 无鉴权、无多用户：所有请求固定使用 `demo-user`。
+- 鉴权默认关闭且只做令牌校验：服务不签发、刷新或吊销令牌，也不校验 `iss`/`aud`；开启前请确保客户端能从可信 IdP 或运维脚本拿到令牌（见「鉴权与多用户」）。
 - 恢复运行后 ForceAnswer 的轮次计数重新开始；ADK 检查点里的迭代预算不再作为硬上限，上限由中间件按本轮执行。这接受了一轮额外模型调用的简化。
 - 仅支持 macOS/Linux 和 `/bin/sh` 风格的终端命令，不支持 Windows/PowerShell。
 - 限流是单实例内存态：重启后令牌桶归零，多副本之间不共享配额；跨副本限流需引入 Redis 等外部中间件（届时用 docker-compose 编排）。
@@ -574,13 +603,14 @@ go vet ./...
 
 ## P1 不包含
 
-React 前端与 Markdown/Mermaid 渲染、审批弹窗；JWT 与多用户鉴权（配额已按全局单用户落地，见「配额（预算上限）」，多用户分域随 JWT 一起做）；etcd 热更新；容器化与 CI/CD；Windows 支持。RAG 已随 P4 落地（见「检索增强（RAG）」）；MCP 客户端已随 P5 落地（见「MCP 工具接入」）；Skills 已随 P6 落地（见「Skills（技能注入）」）；数据库报表已随 P7 落地（见「数据库报表（db_report）」）；模型自动重试与故障转移已随 P8 落地（见「模型重试与故障转移」）。
+React 前端与 Markdown/Mermaid 渲染、审批弹窗；etcd 热更新；容器化与 CI/CD；Windows 支持。RAG 已随 P4 落地（见「检索增强（RAG）」）；MCP 客户端已随 P5 落地（见「MCP 工具接入」）；Skills 已随 P6 落地（见「Skills（技能注入）」）；数据库报表已随 P7 落地（见「数据库报表（db_report）」）；模型自动重试与故障转移已随 P8 落地（见「模型重试与故障转移」）；JWT 鉴权与多用户分域已随 P9 落地（见「鉴权与多用户」）。
 
 ## 目录
 
 ```
 cmd/server/           进程入口：配置、依赖装配、优雅退出
 internal/agent/       ADK 装配、提示词、审批中间件、ForceAnswer
+internal/auth/        JWT 校验（HS256、exp/sub 必填）
 internal/conversation/ 会话编排、事件映射、历史与画像
 internal/httpx/       Gin 路由、SSE、会话接口、中间件
 internal/egress/      HTTP 出站域名白名单
