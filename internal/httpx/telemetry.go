@@ -91,7 +91,7 @@ func (h *handler) sessionUsageTarget(c *gin.Context) (string, bool) {
 		return "", false
 	}
 	// An unknown session must not look like a session that spent nothing.
-	if _, err := h.sessions.GetSession(c.Request.Context(), conversation.DemoUserID, sessionID); err != nil {
+	if _, err := h.sessions.GetSession(c.Request.Context(), requestUserID(c), sessionID); err != nil {
 		h.sessionFailure(c, "get session", err)
 		return "", false
 	}

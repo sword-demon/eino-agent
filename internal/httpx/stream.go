@@ -42,6 +42,7 @@ func (h *handler) chatStreamHandler(c *gin.Context) {
 
 	h.serveChatStream(c, func(ctx context.Context, emit conversation.StreamSink) error {
 		return h.chat.ChatStream(ctx, conversation.ChatInput{
+			UserID:         requestUserID(c),
 			SessionID:      request.SessionID,
 			Content:        request.Content,
 			Profile:        profileInput(request.Profile),
@@ -67,6 +68,7 @@ func (h *handler) chatResumeHandler(c *gin.Context) {
 
 	h.serveChatStream(c, func(ctx context.Context, emit conversation.StreamSink) error {
 		return h.chat.Resume(ctx, conversation.ResumeInput{
+			UserID:     requestUserID(c),
 			SessionID:  request.SessionID,
 			ApprovalID: request.ApprovalID,
 			Decision:   request.Decision,

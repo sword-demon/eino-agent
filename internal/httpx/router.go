@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"eino-agent/internal/auth"
 	"eino-agent/internal/conversation"
 	"eino-agent/internal/dto"
 	"eino-agent/internal/store"
@@ -50,6 +51,9 @@ type Deps struct {
 	SSEHeartbeat time.Duration
 	RateLimit    RateLimitOptions
 	CORS         CORSOptions
+	// Auth enables bearer-token authentication when non-nil. Nil keeps the
+	// single-user demo behavior: requests act as conversation.DemoUserID.
+	Auth *auth.Verifier
 	// Recorder is optional; when nil the server still runs, just without traces.
 	Recorder *telemetry.Recorder
 	// Telemetry serves the usage, cost and trace queries. It is optional; when
@@ -107,6 +111,9 @@ func NewRouter(deps Deps) http.Handler {
 	}
 	if deps.RateLimit.Enabled {
 		router.Use(rateLimitMiddleware(deps.RateLimit))
+	}
+	if deps.Auth != nil {
+		router.Use(authMiddleware(deps.Auth))
 	}
 
 	workspaceRoot := strings.TrimSpace(deps.WorkspaceRoot)

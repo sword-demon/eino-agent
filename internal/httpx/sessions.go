@@ -7,7 +7,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"eino-agent/internal/conversation"
 	"eino-agent/internal/dto"
 	"eino-agent/internal/store"
 )
@@ -28,7 +27,7 @@ func (h *handler) listSessions(c *gin.Context) {
 		h.sessionFailure(c, "session service is not configured", nil)
 		return
 	}
-	page, err := h.sessions.ListSessions(c.Request.Context(), conversation.DemoUserID, limit, offset)
+	page, err := h.sessions.ListSessions(c.Request.Context(), requestUserID(c), limit, offset)
 	if err != nil {
 		h.sessionFailure(c, "list sessions", err)
 		return
@@ -49,7 +48,7 @@ func (h *handler) getSession(c *gin.Context) {
 		h.sessionFailure(c, "session service is not configured", nil)
 		return
 	}
-	session, err := h.sessions.GetSession(c.Request.Context(), conversation.DemoUserID, c.Param("id"))
+	session, err := h.sessions.GetSession(c.Request.Context(), requestUserID(c), c.Param("id"))
 	if err != nil {
 		h.sessionFailure(c, "get session", err)
 		return
@@ -66,7 +65,7 @@ func (h *handler) listMessages(c *gin.Context) {
 		h.sessionFailure(c, "session service is not configured", nil)
 		return
 	}
-	page, err := h.sessions.ListMessages(c.Request.Context(), conversation.DemoUserID, c.Param("id"), limit, offset)
+	page, err := h.sessions.ListMessages(c.Request.Context(), requestUserID(c), c.Param("id"), limit, offset)
 	if err != nil {
 		h.sessionFailure(c, "list messages", err)
 		return
@@ -106,7 +105,7 @@ func (h *handler) deleteSession(c *gin.Context) {
 		return
 	}
 	id := c.Param("id")
-	if err := h.sessions.DeleteSession(c.Request.Context(), conversation.DemoUserID, id); err != nil {
+	if err := h.sessions.DeleteSession(c.Request.Context(), requestUserID(c), id); err != nil {
 		h.sessionFailure(c, "delete session", err)
 		return
 	}

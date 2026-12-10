@@ -19,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"eino-agent/internal/agent"
+	"eino-agent/internal/auth"
 	"eino-agent/internal/config"
 	"eino-agent/internal/conversation"
 	"eino-agent/internal/dto"
@@ -324,6 +325,15 @@ func run() error {
 			"period", cfg.Quota.Period,
 		)
 	}
+	var verifier *auth.Verifier
+	if cfg.Auth.Enabled {
+		var err error
+		verifier, err = auth.NewVerifier(cfg.Auth.JWTSecret)
+		if err != nil {
+			return err
+		}
+		logger.Info("auth enabled", "public_paths", "/healthz, /api/version, /metrics")
+	}
 	router := httpx.NewRouter(httpx.Deps{
 		Chat:          service,
 		Sessions:      service,
@@ -347,6 +357,7 @@ func run() error {
 			AllowCredentials: cfg.CORS.AllowCredentials,
 			MaxAge:           cfg.CORS.MaxAge,
 		},
+		Auth:      verifier,
 		RAG:       ragPipeline,
 		MCP:       mcpStatus,
 		Skills:    skillStatus,
