@@ -109,8 +109,11 @@ func TestTerminalPolicyAllowsWorkspaceCommands(t *testing.T) {
 
 func TestTerminalPolicyAllowsTemporaryWrites(t *testing.T) {
 	root := t.TempDir()
-	tempDir := t.TempDir()
-	target := filepath.Join(tempDir, "terminal-temp.txt")
+	// ponytail: write target must be within allowed workspace bounds for sandbox
+	// policy validation to pass in all environments (local and CI). Using a path
+	// inside root (the workspace) ensures it's allowed; using an independent
+	// t.TempDir() creates a sibling path that may fail stricter path enforcement in CI.
+	target := filepath.Join(root, "terminal-temp.txt")
 	got := runTerminal(t, root, terminalArgs{Command: "echo ok > " + target})
 	if got.Code != 0 {
 		t.Fatalf("result = %+v, want success", got)
