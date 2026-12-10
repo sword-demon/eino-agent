@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -54,11 +55,12 @@ func run() error {
 
 	gin.SetMode(gin.ReleaseMode)
 
-	logger, err := newLogger(cfg.Logging)
+	logger, levelVar, err := newLogger(cfg.Logging)
 	if err != nil {
 		return err
 	}
 	slog.SetDefault(logger)
+	_ = levelVar // used by hot-reload onChange below
 
 	if len(cfg.Tools.HTTPAllowedHosts) == 0 {
 		logger.Warn("http egress allowlist is empty; any public host is allowed")
@@ -343,7 +345,7 @@ func run() error {
 		}
 		logger.Info("auth enabled")
 	}
-	router := httpx.NewRouter(httpx.Deps{
+	router, rateLimitUpdater := httpx.NewRouter(httpx.Deps{
 		Chat:          service,
 		Sessions:      service,
 		WorkspaceRoot: cfg.Workspace.Root,
@@ -396,6 +398,139 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// reloadFn is called by both viper's file-watch callback and SIGHUP. It
+	// processes each hot-reloadable field and warns about fields that require a
+	// full restart instead.
+	oldCfg := *cfg
+	// quota.period is not hot-reloadable: the window definition must not move
+	// under an accumulated budget. Keep the startup value here rather than
+	// reading oldCfg, which advances on every reload and would apply a later
+	// file edit silently.
+	startupQuotaPeriod := cfg.Quota.Period
+	// The file watcher and the SIGHUP loop run in different goroutines and can
+	// fire at the same time, so reloads are serialised: oldCfg and the ordered
+	// apply steps assume one reload at a time.
+	var reloadMu sync.Mutex
+	reloadFn := func(newCfg *config.Config) {
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
+		// Fields that cannot be hot-reloaded — log a warning and skip.
+		for field, changed := range map[string]bool{
+			"sqlite.path":     newCfg.SQLite.Path != oldCfg.SQLite.Path,
+			"server.addr":     newCfg.Server.Addr != oldCfg.Server.Addr,
+			"auth.enabled":    newCfg.Auth.Enabled != oldCfg.Auth.Enabled,
+			"auth.jwt_secret": newCfg.Auth.JWTSecret != oldCfg.Auth.JWTSecret,
+			"cors":            fmt.Sprintf("%v", newCfg.CORS) != fmt.Sprintf("%v", oldCfg.CORS),
+			"workspace.root":  newCfg.Workspace.Root != oldCfg.Workspace.Root,
+		} {
+			if changed {
+				logger.Warn("config field requires restart; skipped", "field", field)
+			}
+		}
+		// Logging level (hot-reloadable, no new goroutine).
+		if newCfg.Logging.Level != oldCfg.Logging.Level {
+			if newLevel, err := config.ParseLogLevel(newCfg.Logging.Level); err != nil {
+				logger.Warn("config reload: invalid logging.level", "error", err)
+			} else {
+				levelVar.Set(newLevel)
+				logger.Info("config reloaded: logging.level", "level", newCfg.Logging.Level)
+			}
+		}
+		// Rate limit: rates are hot-reloadable; flipping enabled needs a restart
+		// because the middleware is installed (or not) at router build time. The
+		// warning is independent of the rate update so a batch edit that also
+		// touches rates still applies them.
+		if newCfg.RateLimit != oldCfg.RateLimit {
+			if newCfg.RateLimit.Enabled != oldCfg.RateLimit.Enabled {
+				logger.Warn("rate_limit.enabled change requires restart; skipped")
+			}
+			if rateLimitUpdater != nil {
+				switch {
+				case newCfg.RateLimit.RPS <= 0 || newCfg.RateLimit.Burst <= 0 ||
+					newCfg.RateLimit.UserRPS < 0 || newCfg.RateLimit.UserBurst < 0:
+					// A zero bucket would reject everything and a negative user
+					// bucket would silently fall back to the IP rate; keep the
+					// running values instead of turning a typo into an outage.
+					logger.Warn("config reload: invalid rate_limit values; keeping current values",
+						"rps", newCfg.RateLimit.RPS, "burst", newCfg.RateLimit.Burst,
+						"user_rps", newCfg.RateLimit.UserRPS, "user_burst", newCfg.RateLimit.UserBurst)
+				default:
+					rateLimitUpdater.Replace(httpx.RateLimitOptions{
+						Enabled:   newCfg.RateLimit.Enabled,
+						RPS:       newCfg.RateLimit.RPS,
+						Burst:     newCfg.RateLimit.Burst,
+						UserRPS:   newCfg.RateLimit.UserRPS,
+						UserBurst: newCfg.RateLimit.UserBurst,
+					})
+					logger.Info("config reloaded: rate_limit",
+						"rps", newCfg.RateLimit.RPS, "burst", newCfg.RateLimit.Burst,
+						"user_rps", newCfg.RateLimit.UserRPS, "user_burst", newCfg.RateLimit.UserBurst)
+				}
+			}
+		}
+		// Quota (hot-reloadable, except the window period: switching
+		// none<->daily mid-flight would change what "accumulated" means, so it
+		// keeps the startup value and warns).
+		if fmt.Sprintf("%v", newCfg.Quota) != fmt.Sprintf("%v", oldCfg.Quota) {
+			period := startupQuotaPeriod
+			if newCfg.Quota.Period != startupQuotaPeriod {
+				logger.Warn("quota.period change requires restart; keeping the startup value", "period", period)
+			}
+			if newCfg.Quota.Enabled {
+				service.SetQuotaGate(conversation.NewQuotaGate(conversation.QuotaOptions{
+					TokenLimit:      newCfg.Quota.TokenLimit,
+					CostLimitMicros: newCfg.Quota.CostLimitMicros,
+					Period:          period,
+					Usage: func(ctx context.Context, userID string, from, to time.Time) (store.UsageTotals, error) {
+						return st.SumModelCallUsage(ctx, store.SumQuery{UserID: userID, From: from, To: to})
+					},
+					Logger: logger,
+				}))
+			} else {
+				service.SetQuotaGate(nil)
+			}
+			logger.Info("config reloaded: quota", "enabled", newCfg.Quota.Enabled)
+		}
+		// Pricing (hot-reloadable).
+		if fmt.Sprintf("%v", newCfg.Pricing) != fmt.Sprintf("%v", oldCfg.Pricing) {
+			var newPrices *telemetry.PriceTable
+			if len(newCfg.Pricing.Models) > 0 {
+				entries := make([]telemetry.PriceEntry, 0, len(newCfg.Pricing.Models))
+				for _, m := range newCfg.Pricing.Models {
+					entries = append(entries, telemetry.PriceEntry{
+						Name: m.Name, InputCacheHit: m.InputCacheHit,
+						InputCacheMiss: m.InputCacheMiss, Output: m.Output,
+					})
+				}
+				if pt, err := telemetry.NewPriceTable(newCfg.Pricing.Currency, newCfg.Pricing.Version, entries); err != nil {
+					logger.Warn("config reload: invalid pricing", "error", err)
+				} else {
+					newPrices = pt
+				}
+			}
+			recorder.SetPriceTable(newPrices)
+			logger.Info("config reloaded: pricing")
+		}
+		oldCfg = *newCfg
+		logger.Info("config reloaded")
+	}
+
+	// config.Watch fires onChange on file changes (via viper/fsnotify) and on
+	// SIGHUP signals. Both paths share one reload: environment variables keep
+	// their startup precedence, so fields they pin cannot be changed from the
+	// file (Watch warns about those by name).
+	sighupCh := make(chan os.Signal, 1)
+	signal.Notify(sighupCh, syscall.SIGHUP)
+	defer signal.Stop(sighupCh)
+
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+	go func() {
+		if err := config.Watch(watchCtx, reloadFn, sighupCh); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Warn("config watch stopped", "error", err)
+		}
+	}()
 
 	// Retention prunes once at startup and every 24h. Shutdown cancels the
 	// ticker and waits at most a second for an in-flight delete, so a slow prune
@@ -464,16 +599,21 @@ func modelReliabilityOptions(cfg config.DeepSeekConfig, logger *slog.Logger) (ag
 	return options, nil
 }
 
-func newLogger(cfg config.LoggingConfig) (*slog.Logger, error) {
+func newLogger(cfg config.LoggingConfig) (*slog.Logger, *slog.LevelVar, error) {
 	level, err := config.ParseLogLevel(cfg.Level)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	options := &slog.HandlerOptions{Level: level}
+	levelVar := &slog.LevelVar{}
+	levelVar.Set(level)
+	options := &slog.HandlerOptions{Level: levelVar}
+	var logger *slog.Logger
 	if strings.EqualFold(cfg.Format, "json") {
-		return slog.New(slog.NewJSONHandler(os.Stdout, options)), nil
+		logger = slog.New(slog.NewJSONHandler(os.Stdout, options))
+	} else {
+		logger = slog.New(slog.NewTextHandler(os.Stdout, options))
 	}
-	return slog.New(slog.NewTextHandler(os.Stdout, options)), nil
+	return logger, levelVar, nil
 }
 
 // httpxDepsMCP is the interface httpx.Deps.MCP expects; naming it here keeps
