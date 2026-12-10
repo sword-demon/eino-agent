@@ -150,7 +150,26 @@ func newLinuxSandbox(root string) *terminalSandbox {
 	if err != nil {
 		return nil
 	}
-	args := []string{"--die-with-parent", "--unshare-net", "--tmpfs", "/tmp", "--proc", "/proc", "--dev", "/dev"}
+	args := []string{"--die-with-parent", "--unshare-net", "--proc", "/proc", "--dev", "/dev"}
+	// The lexical policy allows temporary writes under the host temp dir
+	// (and /tmp). A private tmpfs would silently swallow them — commands
+	// that "succeed" writing scratch files the host never sees — so the
+	// real directories are bind-mounted read-write instead, mirroring the
+	// darwin profile's write allowlist.
+	tempDirs := dedupePaths([]string{os.TempDir(), "/tmp"})
+	boundTemp := 0
+	for _, dir := range tempDirs {
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			continue
+		}
+		args = append(args, "--bind", dir, dir)
+		boundTemp++
+	}
+	if boundTemp == 0 {
+		// No usable host temp dir: fall back to an isolated tmpfs so /tmp
+		// at least exists inside the sandbox.
+		args = append(args, "--tmpfs", "/tmp")
+	}
 	for _, dir := range []string{"/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"} {
 		if info, err := os.Stat(dir); err == nil && info.IsDir() {
 			args = append(args, "--ro-bind", dir, dir)
