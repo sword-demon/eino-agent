@@ -17,9 +17,16 @@ internal/store/data/*.db*
 *.db-wal
 
 # Build and test output
+/bin/
 /cover.out
 /server
 /tokenctl
+# Compiled binaries and executables (catch all Go build outputs)
+/cmd/*/*/
+!cmd/*/*/main.go
+# Binary output from any cmd directory (server, tokenctl, etc)
+/cmd/*/[a-z]*[^/]*
+!cmd/*/[a-z]*.go
 *.prof
 *.test
 
