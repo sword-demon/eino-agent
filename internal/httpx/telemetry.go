@@ -3,6 +3,7 @@ package httpx
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -209,6 +210,7 @@ func (h *handler) costSummary(c *gin.Context) {
 		GroupBy: groupBy,
 		From:    from,
 		To:      to,
+		UserID:  requestUserID(c),
 	})
 	if err != nil {
 		h.sessionFailure(c, "aggregate cost summary", err)
@@ -253,6 +255,16 @@ func (h *handler) listTraces(c *gin.Context) {
 	}
 	limit, _, ok := parsePage(c, defaultTraceLimit, maxTraceLimit)
 	if !ok {
+		return
+	}
+	// Traces belong to the session's owner; another user's session must look
+	// like any other access violation, not like an empty trace list.
+	if h.sessions == nil {
+		h.sessionFailure(c, "session service is not configured", nil)
+		return
+	}
+	if _, err := h.sessions.GetSession(c.Request.Context(), requestUserID(c), sessionID); err != nil {
+		h.sessionFailure(c, "get session", err)
 		return
 	}
 	rows, err := h.telemetry.ListTracesBySession(c.Request.Context(), sessionID, limit)
@@ -301,6 +313,18 @@ func (h *handler) traceDetail(c *gin.Context) {
 	if len(spans) == 0 {
 		c.JSON(http.StatusOK, dto.Error(dto.CodeBadRequest, "trace not found", traceID(c)))
 		return
+	}
+	// The trace carries no user of its own; its session is the owner. A trace
+	// the caller cannot see answers exactly like a missing one.
+	if h.sessions != nil {
+		if _, err := h.sessions.GetSession(c.Request.Context(), requestUserID(c), spans[0].SessionID); err != nil {
+			if errors.Is(err, conversation.ErrSessionForbidden) || errors.Is(err, conversation.ErrSessionNotFound) {
+				c.JSON(http.StatusOK, dto.Error(dto.CodeBadRequest, "trace not found", traceID(c)))
+				return
+			}
+			h.sessionFailure(c, "get trace session", err)
+			return
+		}
 	}
 	c.JSON(http.StatusOK, dto.OK(dto.TraceDetailData{
 		TraceID:   storedID,
