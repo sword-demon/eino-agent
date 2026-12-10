@@ -37,6 +37,14 @@ func signAuthToken(t *testing.T, secret, sub string, expires time.Time) string {
 
 func newAuthTestRouter(t *testing.T) (http.Handler, *store.Store) {
 	t.Helper()
+	return newAuthRouter(t, nil)
+}
+
+// newAuthRouter wires the full stack with authentication enabled and lets the
+// caller adjust the deps, which is how rate-limit tests add buckets or a
+// recorder without duplicating the store/agent setup.
+func newAuthRouter(t *testing.T, configure func(*httpx.Deps, *store.Store)) (http.Handler, *store.Store) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	st, err := store.Open(filepath.Join(t.TempDir(), "agent.db"), 5*time.Second)
 	if err != nil {
@@ -59,13 +67,17 @@ func newAuthTestRouter(t *testing.T) (http.Handler, *store.Store) {
 	if err != nil {
 		t.Fatalf("build verifier: %v", err)
 	}
-	return httpx.NewRouter(httpx.Deps{
+	deps := httpx.Deps{
 		Chat:     service,
 		Sessions: service,
 		Logger:   testLogger(),
 		Auth:     verifier,
 		Build:    dto.BuildInfo{Version: "test-version"},
-	}), st
+	}
+	if configure != nil {
+		configure(&deps, st)
+	}
+	return httpx.NewRouter(deps), st
 }
 
 func getAuthAPI(t *testing.T, handler http.Handler, path, token string) (*httptest.ResponseRecorder, apiResponse) {

@@ -74,6 +74,15 @@ func run() error {
 		}
 	}()
 
+	// Revocation rows are written by cmd/tokenctl, so a startup sweep is the
+	// only maintenance they need (D8). A failure is a warning, not a startup
+	// error: an expired row still denies its token, it just lingers.
+	if pruned, err := st.PruneRevocations(context.Background(), time.Now().UTC()); err != nil {
+		logger.Warn("prune token revocations failed", "error", err)
+	} else if pruned > 0 {
+		logger.Info("pruned expired token revocations", "rows", pruned)
+	}
+
 	var prices *telemetry.PriceTable
 	if len(cfg.Pricing.Models) > 0 {
 		entries := make([]telemetry.PriceEntry, 0, len(cfg.Pricing.Models))
@@ -348,21 +357,24 @@ func run() error {
 		MaxBodyBytes: cfg.Server.MaxBodyBytes,
 		SSEHeartbeat: cfg.Server.SSEHeartbeat,
 		RateLimit: httpx.RateLimitOptions{
-			Enabled: cfg.RateLimit.Enabled,
-			RPS:     cfg.RateLimit.RPS,
-			Burst:   cfg.RateLimit.Burst,
+			Enabled:   cfg.RateLimit.Enabled,
+			RPS:       cfg.RateLimit.RPS,
+			Burst:     cfg.RateLimit.Burst,
+			UserRPS:   cfg.RateLimit.UserRPS,
+			UserBurst: cfg.RateLimit.UserBurst,
 		},
 		CORS: httpx.CORSOptions{
 			AllowedOrigins:   cfg.CORS.AllowedOrigins,
 			AllowCredentials: cfg.CORS.AllowCredentials,
 			MaxAge:           cfg.CORS.MaxAge,
 		},
-		Auth:      verifier,
-		RAG:       ragPipeline,
-		MCP:       mcpStatus,
-		Skills:    skillStatus,
-		Recorder:  recorder,
-		Telemetry: st,
+		Auth:        verifier,
+		Revocations: st,
+		RAG:         ragPipeline,
+		MCP:         mcpStatus,
+		Skills:      skillStatus,
+		Recorder:    recorder,
+		Telemetry:   st,
 	})
 
 	server := &http.Server{
