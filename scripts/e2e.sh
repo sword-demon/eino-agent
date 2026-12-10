@@ -302,6 +302,10 @@ cleanup() {
       echo "--- rate limit server log ---" >&2
       tail -80 "$TMP/ratelimit-server.log" >&2 2>/dev/null || true
     fi
+    if [[ -f "$TMP/hotreload-server.log" ]]; then
+      echo "--- hot-reload server log ---" >&2
+      tail -80 "$TMP/hotreload-server.log" >&2 2>/dev/null || true
+    fi
     if [[ -f "$TMP/revoke-server.log" ]]; then
       echo "--- revoke server log ---" >&2
       tail -80 "$TMP/revoke-server.log" >&2 2>/dev/null || true
@@ -1195,6 +1199,104 @@ curl -fsS "$RL_BASE/metrics" >"$TMP/k-metrics.txt" || fail "场景 K: /metrics �
 grep -q '^rate_limit_rejected_total{scope="user"} 1' "$TMP/k-metrics.txt" ||
   fail "场景 K: rate_limit_rejected_total{scope=\"user\"} 不为 1，实际：$(grep '^rate_limit_rejected_total' "$TMP/k-metrics.txt" || echo '无该指标')"
 
+
+echo "== 场景 M：配置热更新（SIGHUP 触发限流速率变化）=="
+# 独立实例：认证开启、用户桶初始宽松（100 rps/100 burst），用 GET /api/sessions 打点。
+# 修改临时 config → kill -HUP → 断言限流生效（前 2 次 200，第 3 次 429）。
+E2E_HOTRELOAD_PORT=$((PORT + 5))
+HOTRELOAD_SECRET=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+HOTRELOAD_CONFIG="$TMP/hotreload-config.yaml"
+cp "$CONFIG_PATH" "$HOTRELOAD_CONFIG"
+# 初始速率写进临时 config 而不是 env：env 在重载时仍然优先，会把文件改动盖掉，
+# 那样 SIGHUP 就测不到任何变化（见 config.Watch 的注释）。
+python3 - "$HOTRELOAD_CONFIG" <<'PY'
+import re, sys
+path = sys.argv[1]
+content = open(path, encoding="utf-8").read()
+content = re.sub(r'(?m)^  user_rps:.*$', '  user_rps: 100', content, count=1)
+content = re.sub(r'(?m)^  user_burst:.*$', '  user_burst: 100', content, count=1)
+open(path, "w", encoding="utf-8").write(content)
+PY
+
+SERVER_ADDR="127.0.0.1:$E2E_HOTRELOAD_PORT" SQLITE_PATH="$TMP/hotreload-agent.db" \
+  WORKSPACE_ROOT="$WORKSPACE_ROOT" CONFIG_PATH="$HOTRELOAD_CONFIG" LOG_LEVEL=info \
+  AUTH_ENABLED=true AUTH_JWT_SECRET="$HOTRELOAD_SECRET" \
+  "$TMP/server" >"$TMP/hotreload-server.log" 2>&1 &
+HOTRELOAD_PID=$!
+
+HL_BASE="http://127.0.0.1:$E2E_HOTRELOAD_PORT"
+wait_ready "$HL_BASE" "hotreload server"
+
+TOKEN_M=$(AUTH_JWT_SECRET="$HOTRELOAD_SECRET" "$ROOT/scripts/jwt.sh" user-m)
+HEADER_M="Authorization: Bearer $TOKEN_M"
+
+# Step 1: 宽松速率下 3 次均应 200
+for i in 1 2 3; do
+  curl -sS -H "$HEADER_M" "$HL_BASE/api/sessions" >"$TMP/m-pre$i.json"
+done
+python3 - "$TMP/m-pre1.json" "$TMP/m-pre2.json" "$TMP/m-pre3.json" <<'PY' || fail "场景 M: 热更前请求断言失败"
+import json, sys
+for path in sys.argv[1:4]:
+    data = json.load(open(path, encoding="utf-8"))
+    if data.get("code") != 0:
+        sys.exit("pre-reload code = %r, body = %r" % (data.get("code"), data))
+PY
+
+# Step 2: 修改临时 config，把 user_rps/user_burst 调成极小
+# 先尝试 sed 替换已有行；如果该行不存在则追加到 rate_limit 块末尾
+if grep -q 'user_rps' "$HOTRELOAD_CONFIG"; then
+  sed -i.bak -e 's/user_rps:[ ]*.*/user_rps: 0.01/' \
+             -e 's/user_burst:[ ]*.*/user_burst: 2/' "$HOTRELOAD_CONFIG"
+else
+  # Append under rate_limit section header
+  python3 -c "
+import sys, re
+content = open(sys.argv[1]).read()
+# Insert after the first occurrence of 'rate_limit:' block
+content = re.sub(
+    r'(rate_limit:.*?)(\n[a-zA-Z])',
+    lambda m: m.group(1) + '\\n  user_rps: 0.01\\n  user_burst: 2' + m.group(2),
+    content, count=1, flags=re.DOTALL)
+open(sys.argv[1], 'w').write(content)
+" "$HOTRELOAD_CONFIG"
+fi
+
+# Step 3: SIGHUP → 等 2 秒让 viper 重载生效
+kill -HUP "$HOTRELOAD_PID"
+sleep 2
+
+# Step 4: 新速率下发 3 次，断言前 2 次 200、第 3 次 429
+for i in 1 2 3; do
+  curl -sS -D "$TMP/m-post$i.h" -H "$HEADER_M" "$HL_BASE/api/sessions" >"$TMP/m-post$i.json"
+done
+
+python3 - "$TMP/m-post1.json" "$TMP/m-post2.json" "$TMP/m-post3.json" <<'PY' || fail "场景 M: 热更后速率断言失败"
+import json, sys
+bodies = [json.load(open(p, encoding="utf-8")) for p in sys.argv[1:4]]
+if bodies[0].get("code") != 0:
+    sys.exit("post[0] code = %r" % bodies[0].get("code"))
+if bodies[1].get("code") != 0:
+    sys.exit("post[1] code = %r" % bodies[1].get("code"))
+if bodies[2].get("code") != 429:
+    sys.exit("post[2] code = %r, want 429, body = %r" % (bodies[2].get("code"), bodies[2]))
+if bodies[2].get("message") != "rate limit exceeded":
+    sys.exit("post[2] message = %r" % bodies[2].get("message"))
+PY
+
+grep -qi '^retry-after: *[0-9]' "$TMP/m-post3.h" ||
+  fail "场景 M: 429 响应缺 Retry-After 头"
+
+curl -fsS "$HL_BASE/metrics" >"$TMP/m-metrics.txt" || fail "场景 M: /metrics 请求失败"
+python3 - "$TMP/m-metrics.txt" <<'PY' || fail "场景 M: rate_limit_rejected_total{scope=user} < 1"
+import sys, re
+content = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r'rate_limit_rejected_total\{scope="user"\}\s+(\S+)', content)
+if not m:
+    sys.exit("metric not found")
+if float(m.group(1)) < 1:
+    sys.exit("rate_limit_rejected_total{scope=user} = %r, want >= 1" % m.group(1))
+PY
+
 echo
-echo "PASS: 十一个验收场景与可观测性断言通过"
+echo "PASS: 十二个验收场景与可观测性断言通过"
 
