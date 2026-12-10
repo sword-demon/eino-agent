@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -66,6 +67,52 @@ type tokenBucketLimiter struct {
 	burst     float64
 	now       func() time.Time
 	lastSweep time.Time
+}
+
+// atomicLimiter wraps tokenBucketLimiter behind an atomic pointer so the
+// limiter can be replaced at runtime (e.g. on config hot-reload) without
+// taking a lock on the hot path. When replaced, in-flight requests finish
+// against the old limiter and all per-key token counts reset, which matches
+// the restart semantics documented in the README.
+type atomicLimiter struct {
+	p atomic.Pointer[tokenBucketLimiter]
+}
+
+func newAtomicLimiter(rps float64, burst int) *atomicLimiter {
+	a := &atomicLimiter{}
+	a.p.Store(newTokenBucketLimiter(rps, burst))
+	return a
+}
+
+// replace atomically swaps in a fresh limiter with the given parameters.
+func (a *atomicLimiter) replace(rps float64, burst int) {
+	a.p.Store(newTokenBucketLimiter(rps, burst))
+}
+
+// RateLimitUpdater is the interface exposed by NewRouter that allows the hot-
+// reload path in main.go to update both limiters without touching their
+// internal implementation.
+type RateLimitUpdater interface {
+	Replace(opts RateLimitOptions)
+}
+
+type rateLimitUpdaterImpl struct {
+	ip   *atomicLimiter
+	user *atomicLimiter
+}
+
+// Replace swaps in fresh limiters for the layers that are actually installed.
+// The user bucket only exists when authentication is enabled, so a deployment
+// running without auth has a nil user limiter; skipping it keeps a config
+// reload from panicking on that (default) setup.
+func (u *rateLimitUpdaterImpl) Replace(opts RateLimitOptions) {
+	if u.ip != nil {
+		u.ip.replace(opts.RPS, opts.Burst)
+	}
+	if u.user != nil {
+		rps, burst := opts.userLimits()
+		u.user.replace(rps, burst)
+	}
 }
 
 func newTokenBucketLimiter(rps float64, burst int) *tokenBucketLimiter {
@@ -137,8 +184,8 @@ type rateLimitKeyFunc func(*gin.Context) (key string, ok bool)
 // authentication, so unauthenticated traffic is capped as well (ADR-0009 D4).
 // Health checks and CORS preflights are not billed so probes and browsers
 // cannot exhaust a caller's budget.
-func rateLimitMiddleware(opts RateLimitOptions, recorder *telemetry.Recorder) gin.HandlerFunc {
-	return newRateLimitMiddleware(telemetry.RateLimitScopeIP, opts.RPS, opts.Burst, recorder, ipBucketKey)
+func rateLimitMiddleware(a *atomicLimiter, recorder *telemetry.Recorder) gin.HandlerFunc {
+	return newRateLimitMiddleware(telemetry.RateLimitScopeIP, a, recorder, ipBucketKey)
 }
 
 // userRateLimitMiddleware applies a second, independent token bucket per
@@ -149,13 +196,11 @@ func rateLimitMiddleware(opts RateLimitOptions, recorder *telemetry.Recorder) gi
 // One authenticated request therefore consumes two tokens: one from its client
 // IP bucket and one from its own user bucket. Neither layer substitutes for the
 // other.
-func userRateLimitMiddleware(opts RateLimitOptions, recorder *telemetry.Recorder) gin.HandlerFunc {
-	rps, burst := opts.userLimits()
-	return newRateLimitMiddleware(telemetry.RateLimitScopeUser, rps, burst, recorder, userBucketKey)
+func userRateLimitMiddleware(a *atomicLimiter, recorder *telemetry.Recorder) gin.HandlerFunc {
+	return newRateLimitMiddleware(telemetry.RateLimitScopeUser, a, recorder, userBucketKey)
 }
 
-func newRateLimitMiddleware(scope string, rps float64, burst int, recorder *telemetry.Recorder, keyFunc rateLimitKeyFunc) gin.HandlerFunc {
-	limiter := newTokenBucketLimiter(rps, burst)
+func newRateLimitMiddleware(scope string, a *atomicLimiter, recorder *telemetry.Recorder, keyFunc rateLimitKeyFunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.Request.Method == http.MethodOptions || c.Request.URL.Path == "/healthz" {
 			c.Next()
@@ -166,7 +211,7 @@ func newRateLimitMiddleware(scope string, rps float64, burst int, recorder *tele
 			c.Next()
 			return
 		}
-		if allowed, retryAfter := limiter.allow(key); !allowed {
+		if allowed, retryAfter := a.p.Load().allow(key); !allowed {
 			recorder.RecordRateLimited(c.Request.Context(), scope)
 			rejectRateLimited(c, retryAfter)
 			return
