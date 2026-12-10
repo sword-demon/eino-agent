@@ -1,0 +1,23 @@
+version: 1
+
+# Exclude test data placeholders that use pattern {{TYPE_HASH}} format
+# These are intentional test fixtures for secret redaction tests, not real credentials
+ignore-paths:
+  - internal/tool/redact_test.go
+  - internal/tool/http_test.go
+  - internal/tool/terminal_test.go
+  - internal/tool/workspace_test.go
+
+# Ignore specific high-entropy test patterns that are part of our security testing
+ignore-patterns:
+  # Test placeholder format: {{KEYWORD_alphanumeric}}
+  - '{{(?:SECRET|PASSWORD|API_KEY|TOKEN)_[a-z0-9]+}}'
+  # Bearer token test patterns
+  - 'Bearer {{SECRET_[a-z0-9]+}}'
+  # Intentional test passwords in comments and test data
+  - 'correct horse battery staple'
+
+ignore-secret-types:
+  # These tests verify that our redaction properly handles Generic High Entropy Secrets
+  # The placeholders are deliberately high-entropy but not real credentials
+  - generic_high_entropy_secret
