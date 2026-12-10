@@ -77,7 +77,8 @@ func newAuthRouter(t *testing.T, configure func(*httpx.Deps, *store.Store)) (htt
 	if configure != nil {
 		configure(&deps, st)
 	}
-	return httpx.NewRouter(deps), st
+	h, _ := httpx.NewRouter(deps)
+	return h, st
 }
 
 func getAuthAPI(t *testing.T, handler http.Handler, path, token string) (*httptest.ResponseRecorder, apiResponse) {

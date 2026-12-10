@@ -91,7 +91,7 @@ type handler struct {
 	skillsSource  skillLister
 }
 
-func NewRouter(deps Deps) http.Handler {
+func NewRouter(deps Deps) (http.Handler, RateLimitUpdater) {
 	logger := deps.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -114,8 +114,10 @@ func NewRouter(deps Deps) http.Handler {
 	if len(deps.CORS.AllowedOrigins) > 0 {
 		router.Use(corsMiddleware(deps.CORS))
 	}
+	var ipLimiter, userLimiter *atomicLimiter
 	if deps.RateLimit.Enabled {
-		router.Use(rateLimitMiddleware(deps.RateLimit, deps.Recorder))
+		ipLimiter = newAtomicLimiter(deps.RateLimit.RPS, deps.RateLimit.Burst)
+		router.Use(rateLimitMiddleware(ipLimiter, deps.Recorder))
 	}
 	if deps.Auth != nil {
 		router.Use(authMiddleware(deps.Auth, deps.Revocations, deps.Recorder, logger))
@@ -124,7 +126,9 @@ func NewRouter(deps Deps) http.Handler {
 	// middleware. The IP bucket stays in front of it as the unauthenticated
 	// fallback: CORS -> IP bucket -> auth -> user bucket -> handler.
 	if deps.RateLimit.Enabled && deps.Auth != nil {
-		router.Use(userRateLimitMiddleware(deps.RateLimit, deps.Recorder))
+		userRPS, userBurst := deps.RateLimit.userLimits()
+		userLimiter = newAtomicLimiter(userRPS, userBurst)
+		router.Use(userRateLimitMiddleware(userLimiter, deps.Recorder))
 	}
 
 	workspaceRoot := strings.TrimSpace(deps.WorkspaceRoot)
@@ -185,7 +189,7 @@ func NewRouter(deps Deps) http.Handler {
 	if deps.Skills != nil {
 		router.GET("/api/skills", h.skills)
 	}
-	return router
+	return router, &rateLimitUpdaterImpl{ip: ipLimiter, user: userLimiter}
 }
 
 func (h *handler) health(c *gin.Context) {

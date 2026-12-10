@@ -38,7 +38,7 @@ func decodeMiddlewareEnvelope(t *testing.T, rec *httptest.ResponseRecorder) midd
 }
 
 func TestRateLimitRejectsBeyondBurst(t *testing.T) {
-	handler := httpx.NewRouter(httpx.Deps{
+	handler, _ := httpx.NewRouter(httpx.Deps{
 		Logger:    testLogger(),
 		RateLimit: httpx.RateLimitOptions{Enabled: true, RPS: 1, Burst: 2},
 	})
@@ -67,7 +67,7 @@ func TestRateLimitRejectsBeyondBurst(t *testing.T) {
 }
 
 func TestRateLimitExemptsHealthAndPreflight(t *testing.T) {
-	handler := httpx.NewRouter(httpx.Deps{
+	handler, _ := httpx.NewRouter(httpx.Deps{
 		Logger:    testLogger(),
 		RateLimit: httpx.RateLimitOptions{Enabled: true, RPS: 1, Burst: 1},
 	})
@@ -88,7 +88,7 @@ func TestRateLimitExemptsHealthAndPreflight(t *testing.T) {
 }
 
 func TestRateLimitDisabledByDefault(t *testing.T) {
-	handler := httpx.NewRouter(httpx.Deps{Logger: testLogger()})
+	handler, _ := httpx.NewRouter(httpx.Deps{Logger: testLogger()})
 
 	for i := 0; i < 5; i++ {
 		rec := middlewareRequest(t, handler, http.MethodGet, "/api/version", nil)
@@ -99,7 +99,7 @@ func TestRateLimitDisabledByDefault(t *testing.T) {
 }
 
 func TestCORSSetsHeadersForAllowedOrigin(t *testing.T) {
-	handler := httpx.NewRouter(httpx.Deps{
+	handler, _ := httpx.NewRouter(httpx.Deps{
 		Logger: testLogger(),
 		CORS: httpx.CORSOptions{
 			AllowedOrigins: []string{"http://localhost:5173"},
@@ -128,7 +128,7 @@ func TestCORSSetsHeadersForAllowedOrigin(t *testing.T) {
 }
 
 func TestCORSRejectsDisallowedOrigin(t *testing.T) {
-	handler := httpx.NewRouter(httpx.Deps{
+	handler, _ := httpx.NewRouter(httpx.Deps{
 		Logger: testLogger(),
 		CORS:   httpx.CORSOptions{AllowedOrigins: []string{"http://localhost:5173"}},
 	})
@@ -145,7 +145,7 @@ func TestCORSRejectsDisallowedOrigin(t *testing.T) {
 }
 
 func TestCORSPreflight(t *testing.T) {
-	handler := httpx.NewRouter(httpx.Deps{
+	handler, _ := httpx.NewRouter(httpx.Deps{
 		Logger: testLogger(),
 		CORS: httpx.CORSOptions{
 			AllowedOrigins: []string{"http://localhost:5173"},
@@ -173,7 +173,7 @@ func TestCORSPreflight(t *testing.T) {
 }
 
 func TestCORSWildcard(t *testing.T) {
-	handler := httpx.NewRouter(httpx.Deps{
+	handler, _ := httpx.NewRouter(httpx.Deps{
 		Logger: testLogger(),
 		CORS:   httpx.CORSOptions{AllowedOrigins: []string{"*"}},
 	})
@@ -187,7 +187,7 @@ func TestCORSWildcard(t *testing.T) {
 }
 
 func TestCORSCredentialsReflectsOrigin(t *testing.T) {
-	handler := httpx.NewRouter(httpx.Deps{
+	handler, _ := httpx.NewRouter(httpx.Deps{
 		Logger: testLogger(),
 		CORS: httpx.CORSOptions{
 			AllowedOrigins:   []string{"http://localhost:5173"},

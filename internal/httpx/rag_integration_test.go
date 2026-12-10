@@ -24,7 +24,8 @@ func ragTestLogger() *slog.Logger {
 // path main.go takes: Deps.RAG set means the two /api/rag endpoints mount.
 func newRAGRouter(deps httpx.Deps, indexer *rag.Indexer) http.Handler {
 	deps.RAG = indexer
-	return httpx.NewRouter(deps)
+	h, _ := httpx.NewRouter(deps)
+	return h
 }
 
 func newTestRAGSetup(t *testing.T, files map[string]string) (http.Handler, *rag.Indexer) {
@@ -123,7 +124,7 @@ func TestRAGIndexRejectsOutsidePath(t *testing.T) {
 
 func TestRAGEndpointsWithoutIndexer(t *testing.T) {
 	// Without Deps.RAG the endpoints are not mounted at all — 404 from gin.
-	router := httpx.NewRouter(httpx.Deps{WorkspaceRoot: t.TempDir(), Logger: ragTestLogger()})
+	router, _ := httpx.NewRouter(httpx.Deps{WorkspaceRoot: t.TempDir(), Logger: ragTestLogger()})
 
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/rag/index", strings.NewReader(`{}`)))

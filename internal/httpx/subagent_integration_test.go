@@ -234,14 +234,15 @@ func newSubAgentRouter(t *testing.T, chatModel model.BaseModel[*schema.Message],
 	if err != nil {
 		t.Fatalf("build conversation service: %v", err)
 	}
-	return httpx.NewRouter(httpx.Deps{
+	h, _ := httpx.NewRouter(httpx.Deps{
 		Chat:          service,
 		Sessions:      service,
 		WorkspaceRoot: root,
 		Logger:        testLogger(),
 		Build:         dto.BuildInfo{Version: "test-version", Commit: "test-commit", BuiltAt: "2026-12-07T00:00:00Z"},
 		MaxBodyBytes:  1 << 20,
-	}), st
+	})
+	return h, st
 }
 
 func inputContains(input []*schema.Message, substring string) bool {

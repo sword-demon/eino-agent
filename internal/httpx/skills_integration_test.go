@@ -20,7 +20,7 @@ func TestSkillsEndpoint(t *testing.T) {
 			{Name: "adr-writing", Description: "写 ADR 的模板", Path: "/tmp/y/SKILL.md"},
 		}),
 	}
-	router := httpx.NewRouter(deps)
+	router, _ := httpx.NewRouter(deps)
 
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/skills", nil))
@@ -55,7 +55,7 @@ func TestSkillsEndpoint(t *testing.T) {
 func TestSkillsNotMountedWithoutDeps(t *testing.T) {
 	// nil Deps.Skills means the endpoint is not registered (404) — the
 	// feature is off without scanned skills.
-	router := httpx.NewRouter(httpx.Deps{WorkspaceRoot: t.TempDir(), Logger: ragTestLogger()})
+	router, _ := httpx.NewRouter(httpx.Deps{WorkspaceRoot: t.TempDir(), Logger: ragTestLogger()})
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/skills", nil))
 	if w.Code != http.StatusNotFound {

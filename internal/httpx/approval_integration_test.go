@@ -53,12 +53,13 @@ func newApprovalRouter(t *testing.T, chatModel model.BaseModel[*schema.Message],
 	if err != nil {
 		t.Fatalf("build conversation service: %v", err)
 	}
-	return httpx.NewRouter(httpx.Deps{
+	h, _ := httpx.NewRouter(httpx.Deps{
 		Chat:          service,
 		Sessions:      service,
 		Logger:        testLogger(),
 		WorkspaceRoot: root,
-	}), st
+	})
+	return h, st
 }
 
 func postResume(t *testing.T, handler http.Handler, sessionID, approvalID, decision, comment string) *httptest.ResponseRecorder {

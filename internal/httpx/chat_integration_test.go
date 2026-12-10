@@ -139,7 +139,7 @@ func newTestRouterWithHeartbeat(t *testing.T, chatModel model.BaseModel[*schema.
 	if err != nil {
 		t.Fatalf("build conversation service: %v", err)
 	}
-	return httpx.NewRouter(httpx.Deps{
+	h, _ := httpx.NewRouter(httpx.Deps{
 		Chat:     service,
 		Sessions: service,
 		Logger:   testLogger(),
@@ -150,7 +150,8 @@ func newTestRouterWithHeartbeat(t *testing.T, chatModel model.BaseModel[*schema.
 		},
 		MaxBodyBytes: 1 << 20,
 		SSEHeartbeat: heartbeat,
-	}), st
+	})
+	return h, st
 }
 
 type chatEnvelope struct {
@@ -486,7 +487,7 @@ func TestChatRejectsInvalidJSON(t *testing.T) {
 
 func TestChatReturnsInternalErrorWhenServiceMissing(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	handler := httpx.NewRouter(httpx.Deps{Logger: testLogger(), Build: dto.BuildInfo{Version: "test-version"}})
+	handler, _ := httpx.NewRouter(httpx.Deps{Logger: testLogger(), Build: dto.BuildInfo{Version: "test-version"}})
 
 	envelope := decodeEnvelope(t, postChat(t, handler, `{"content":"hello"}`, nil))
 	if envelope.Code != 500 {

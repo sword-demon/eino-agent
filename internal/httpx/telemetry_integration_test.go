@@ -135,7 +135,7 @@ func newTelemetryRouter(t *testing.T, chatModel model.BaseModel[*schema.Message]
 	}
 	t.Cleanup(func() { _ = recorder.Close(context.Background()) })
 
-	return httpx.NewRouter(httpx.Deps{
+	h, _ := httpx.NewRouter(httpx.Deps{
 		Chat:          service,
 		Sessions:      service,
 		WorkspaceRoot: spec.root,
@@ -144,7 +144,8 @@ func newTelemetryRouter(t *testing.T, chatModel model.BaseModel[*schema.Message]
 		Recorder:      recorder,
 		Telemetry:     st,
 		Build:         dto.BuildInfo{Version: "test-version", Commit: "test-commit", BuiltAt: "2026-12-07T00:00:00Z"},
-	}), st
+	})
+	return h, st
 }
 
 func postStreamAs(t *testing.T, handler http.Handler, body, requestID string) *httptest.ResponseRecorder {

@@ -43,7 +43,7 @@ func newQuotaTestRouter(t *testing.T, chatModel *fakeModel, gate *conversation.Q
 	if gate != nil {
 		service.SetQuotaGate(gate)
 	}
-	handler := httpx.NewRouter(httpx.Deps{
+	handler, _ := httpx.NewRouter(httpx.Deps{
 		Chat:         service,
 		Sessions:     service,
 		Logger:       testLogger(),

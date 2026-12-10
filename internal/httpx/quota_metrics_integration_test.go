@@ -63,7 +63,7 @@ func quotaMetricsRouter(t *testing.T, fake *fakeModel, gate *conversation.QuotaG
 	}
 	t.Cleanup(func() { _ = recorder.Close(context.Background()) })
 
-	return httpx.NewRouter(httpx.Deps{
+	h, _ := httpx.NewRouter(httpx.Deps{
 		Chat:      service,
 		Sessions:  service,
 		Logger:    logger,
@@ -71,6 +71,7 @@ func quotaMetricsRouter(t *testing.T, fake *fakeModel, gate *conversation.QuotaG
 		Telemetry: st,
 		Build:     dto.BuildInfo{Version: "test"},
 	})
+	return h
 }
 
 func overLimitGate(logger *slog.Logger) *conversation.QuotaGate {

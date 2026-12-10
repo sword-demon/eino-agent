@@ -42,13 +42,14 @@ func newIsolationRouter(t *testing.T) (http.Handler, *store.Store) {
 	if err != nil {
 		t.Fatalf("build verifier: %v", err)
 	}
-	return httpx.NewRouter(httpx.Deps{
+	h, _ := httpx.NewRouter(httpx.Deps{
 		Sessions:  service,
 		Telemetry: st,
 		Logger:    testLogger(),
 		Auth:      verifier,
 		Build:     dto.BuildInfo{Version: "test-version"},
-	}), st
+	})
+	return h, st
 }
 
 func seedUserCall(t *testing.T, st *store.Store, id, userID, sessionID string, started time.Time, tokens int) {

@@ -24,7 +24,7 @@ func TestMCPServersEndpoint(t *testing.T) {
 			{Name: "dead", Transport: "stdio", Connected: false, Tools: []string{}},
 		}},
 	}
-	router := httpx.NewRouter(deps)
+	router, _ := httpx.NewRouter(deps)
 
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/mcp/servers", nil))
@@ -54,7 +54,7 @@ func TestMCPServersEndpoint(t *testing.T) {
 func TestMCPServersNotMountedWithoutDeps(t *testing.T) {
 	// nil Deps.MCP means the endpoint is not registered (404) — the feature
 	// is off without configured servers.
-	router := httpx.NewRouter(httpx.Deps{WorkspaceRoot: t.TempDir(), Logger: ragTestLogger()})
+	router, _ := httpx.NewRouter(httpx.Deps{WorkspaceRoot: t.TempDir(), Logger: ragTestLogger()})
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/mcp/servers", nil))
 	if w.Code != http.StatusNotFound {
