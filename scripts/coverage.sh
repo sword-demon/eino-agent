@@ -7,7 +7,16 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
 
-go test ./... -count=1 -coverpkg=./internal/... -coverprofile=cover.out >/dev/null
+# Keep the test output off stdout (the table below is the report) but not lost:
+# a red test or an unreadable profile must say why instead of exiting silently.
+TEST_LOG=$(mktemp "${TMPDIR:-/tmp}/eino-agent-coverage.XXXXXX")
+trap 'rm -f "$TEST_LOG"' EXIT
+
+if ! go test ./... -count=1 -coverpkg=./internal/... -coverprofile=cover.out >"$TEST_LOG" 2>&1; then
+  echo "coverage gate: go test failed; output follows" >&2
+  cat "$TEST_LOG" >&2
+  exit 1
+fi
 
 python3 - <<'PY'
 import collections

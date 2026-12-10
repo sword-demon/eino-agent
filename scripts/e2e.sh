@@ -6,7 +6,7 @@
 #   ./scripts/e2e.sh
 #
 # It starts an isolated server (temporary SQLite DB and workspace), runs the
-# nine acceptance scenarios from the tickets, and asserts the observable
+# eleven acceptance scenarios from the tickets, and asserts the observable
 # results — including usage, cost, traces, Prometheus metrics, RAG
 # retrieval, MCP tool calls, skill reads and database reports. The server reads a temporary
 # config derived from ./config.yaml
@@ -276,10 +276,12 @@ EOF
 SERVER_PID=""
 QUOTA_PID=""
 AUTH_PID=""
+REVOKE_PID=""
+RATELIMIT_PID=""
 MOCK_EMBED_PID=""
 cleanup() {
   local status=$?
-  for pid in "$MOCK_EMBED_PID" "$QUOTA_PID" "$AUTH_PID" "$SERVER_PID"; do
+  for pid in "$MOCK_EMBED_PID" "$QUOTA_PID" "$AUTH_PID" "$REVOKE_PID" "$RATELIMIT_PID" "$SERVER_PID"; do
     if [[ -n "$pid" ]]; then
       kill "$pid" >/dev/null 2>&1 || true
       wait "$pid" 2>/dev/null || true
@@ -295,6 +297,14 @@ cleanup() {
     if [[ -f "$TMP/auth-server.log" ]]; then
       echo "--- auth server log ---" >&2
       tail -80 "$TMP/auth-server.log" >&2 2>/dev/null || true
+    fi
+    if [[ -f "$TMP/ratelimit-server.log" ]]; then
+      echo "--- rate limit server log ---" >&2
+      tail -80 "$TMP/ratelimit-server.log" >&2 2>/dev/null || true
+    fi
+    if [[ -f "$TMP/revoke-server.log" ]]; then
+      echo "--- revoke server log ---" >&2
+      tail -80 "$TMP/revoke-server.log" >&2 2>/dev/null || true
     fi
     echo "--- artifacts kept at $TMP ---" >&2
   else
@@ -1055,5 +1065,136 @@ if calls_b != 0:
     sys.exit("user-b cost summary calls = %r, want 0" % calls_b)
 PY
 
+echo "== 场景 L：令牌吊销 =="
+# 独立实例：认证开启，吊销表与业务数据在同一个 SQLite 里。tokenctl 直接写库，
+# 服务端每次请求查一次，所以吊销不需要重启、不需要换密钥。只用
+# GET /api/sessions 打点，不消耗模型调用。
+E2E_REVOKE_PORT=$((PORT + 4))
+REVOKE_SECRET=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+SERVER_ADDR="127.0.0.1:$E2E_REVOKE_PORT" SQLITE_PATH="$TMP/revoke-agent.db" \
+  WORKSPACE_ROOT="$WORKSPACE_ROOT" CONFIG_PATH="$CONFIG_PATH" LOG_LEVEL=warn \
+  AUTH_ENABLED=true AUTH_JWT_SECRET="$REVOKE_SECRET" \
+  "$TMP/server" >"$TMP/revoke-server.log" 2>&1 &
+REVOKE_PID=$!
+
+REVOKE_BASE="http://127.0.0.1:$E2E_REVOKE_PORT"
+wait_ready "$REVOKE_BASE" "revoke server"
+
+go build -o "$TMP/tokenctl" ./cmd/tokenctl
+
+TOKEN_L_A=$(AUTH_JWT_SECRET="$REVOKE_SECRET" "$ROOT/scripts/jwt.sh" user-a)
+TOKEN_L_B=$(AUTH_JWT_SECRET="$REVOKE_SECRET" "$ROOT/scripts/jwt.sh" user-b)
+
+curl -sS -D "$TMP/l-a-before.headers" -H "Authorization: Bearer $TOKEN_L_A" \
+  "$REVOKE_BASE/api/sessions" >"$TMP/l-a-before.json"
+
+SQLITE_PATH="$TMP/revoke-agent.db" "$TMP/tokenctl" revoke-token "$TOKEN_L_A" \
+  >"$TMP/l-revoke-token.out" 2>&1 || fail "场景 L: tokenctl revoke-token 失败：$(cat "$TMP/l-revoke-token.out")"
+
+curl -sS -D "$TMP/l-a-after.headers" -H "Authorization: Bearer $TOKEN_L_A" \
+  "$REVOKE_BASE/api/sessions" >"$TMP/l-a-after.json"
+curl -sS -H "Authorization: Bearer $TOKEN_L_B" "$REVOKE_BASE/api/sessions" >"$TMP/l-b.json"
+
+python3 - "$TMP/l-a-before.json" "$TMP/l-a-after.json" "$TMP/l-b.json" <<'PY' || fail "场景 L: 单令牌吊销断言失败"
+import json, sys
+before, after, other = (json.load(open(path, encoding="utf-8")) for path in sys.argv[1:4])
+if before.get("code") != 0:
+    sys.exit("token before revocation code = %r, body = %r" % (before.get("code"), before))
+if after.get("code") != 401:
+    sys.exit("revoked token code = %r, want 401, body = %r" % (after.get("code"), after))
+if after.get("message") != "authentication required":
+    sys.exit("revoked token message = %r, body = %r" % (after.get("message"), after))
+if other.get("code") != 0:
+    sys.exit("another user's token code = %r, want 0, body = %r" % (other.get("code"), other))
+PY
+
+grep -qi '^www-authenticate: *Bearer' "$TMP/l-a-after.headers" ||
+  fail "场景 L: 吊销后的 401 缺 WWW-Authenticate: Bearer（$(tr -d '\r' <"$TMP/l-a-after.headers" | tr '\n' ' ')）"
+
+# 用户级吊销：旧令牌（iat 早于 cutoff）作废，之后新铸的令牌照常可用。
+TOKEN_L_C_OLD=$(AUTH_JWT_SECRET="$REVOKE_SECRET" "$ROOT/scripts/jwt.sh" user-c)
+curl -sS -H "Authorization: Bearer $TOKEN_L_C_OLD" "$REVOKE_BASE/api/sessions" >"$TMP/l-c-before.json"
+# cutoff 是秒级（D5），等过一个整秒，旧令牌的 iat 才会严格早于 cutoff。
+sleep 1.1
+SQLITE_PATH="$TMP/revoke-agent.db" "$TMP/tokenctl" revoke-user user-c \
+  >"$TMP/l-revoke-user.out" 2>&1 || fail "场景 L: tokenctl revoke-user 失败：$(cat "$TMP/l-revoke-user.out")"
+
+curl -sS -H "Authorization: Bearer $TOKEN_L_C_OLD" "$REVOKE_BASE/api/sessions" >"$TMP/l-c-old.json"
+TOKEN_L_C_NEW=$(AUTH_JWT_SECRET="$REVOKE_SECRET" "$ROOT/scripts/jwt.sh" user-c)
+curl -sS -H "Authorization: Bearer $TOKEN_L_C_NEW" "$REVOKE_BASE/api/sessions" >"$TMP/l-c-new.json"
+
+python3 - "$TMP/l-c-before.json" "$TMP/l-c-old.json" "$TMP/l-c-new.json" <<'PY' || fail "场景 L: 用户级吊销断言失败"
+import json, sys
+before, old, new = (json.load(open(path, encoding="utf-8")) for path in sys.argv[1:4])
+if before.get("code") != 0:
+    sys.exit("token before user revocation code = %r, body = %r" % (before.get("code"), before))
+if old.get("code") != 401:
+    sys.exit("old token code = %r, want 401, body = %r" % (old.get("code"), old))
+if new.get("code") != 0:
+    sys.exit("token minted after the cutoff code = %r, want 0, body = %r" % (new.get("code"), new))
+PY
+
+curl -fsS "$REVOKE_BASE/metrics" >"$TMP/l-metrics.txt" || fail "场景 L: /metrics 请求失败"
+grep -q '^auth_rejected_total{reason="revoked"} 2' "$TMP/l-metrics.txt" ||
+  fail "场景 L: auth_rejected_total{reason=\"revoked\"} 不为 2，实际：$(grep '^auth_rejected_total' "$TMP/l-metrics.txt" || echo '无该指标')"
+
+echo "== 场景 K：按用户限流 =="
+# 独立实例：认证开启、IP 桶放宽到 100/100、用户桶极小（0.01 rps、burst 2），
+# 让「用户 A 打满自己的桶」在三次请求内发生。用 GET /api/sessions 打点，
+# 不消耗模型调用。
+E2E_RATELIMIT_PORT=$((PORT + 3))
+RATELIMIT_SECRET=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+SERVER_ADDR="127.0.0.1:$E2E_RATELIMIT_PORT" SQLITE_PATH="$TMP/ratelimit-agent.db" \
+  WORKSPACE_ROOT="$WORKSPACE_ROOT" CONFIG_PATH="$CONFIG_PATH" LOG_LEVEL=warn \
+  AUTH_ENABLED=true AUTH_JWT_SECRET="$RATELIMIT_SECRET" \
+  RATE_LIMIT_RPS=100 RATE_LIMIT_BURST=100 \
+  RATE_LIMIT_USER_RPS=0.01 RATE_LIMIT_USER_BURST=2 \
+  "$TMP/server" >"$TMP/ratelimit-server.log" 2>&1 &
+RATELIMIT_PID=$!
+
+RL_BASE="http://127.0.0.1:$E2E_RATELIMIT_PORT"
+wait_ready "$RL_BASE" "rate limit server"
+
+TOKEN_RL_A=$(AUTH_JWT_SECRET="$RATELIMIT_SECRET" "$ROOT/scripts/jwt.sh" user-a)
+TOKEN_RL_B=$(AUTH_JWT_SECRET="$RATELIMIT_SECRET" "$ROOT/scripts/jwt.sh" user-b)
+
+for i in 1 2; do
+  curl -sS -D "$TMP/k-a$i.headers" -H "Authorization: Bearer $TOKEN_RL_A" \
+    "$RL_BASE/api/sessions" >"$TMP/k-a$i.json"
+done
+curl -sS -D "$TMP/k-a3.headers" -H "Authorization: Bearer $TOKEN_RL_A" \
+  "$RL_BASE/api/sessions" >"$TMP/k-a3.json"
+curl -sS -H "Authorization: Bearer $TOKEN_RL_B" "$RL_BASE/api/sessions" >"$TMP/k-b.json"
+
+python3 - "$TMP/k-a1.json" "$TMP/k-a2.json" "$TMP/k-a3.json" "$TMP/k-b.json" <<'PY' || fail "场景 K: 用户限流断言失败"
+import json, sys
+bodies = []
+for path in sys.argv[1:5]:
+    with open(path, encoding="utf-8") as handle:
+        raw = handle.read()
+    try:
+        bodies.append(json.loads(raw))
+    except json.JSONDecodeError:
+        sys.exit("%s is not JSON: %r" % (path, raw[:300]))
+a1, a2, a3, b = bodies
+for name, data in (("a1", a1), ("a2", a2)):
+    if data.get("code") != 0:
+        sys.exit("user-a %s code = %r, body = %r" % (name, data.get("code"), data))
+if a3.get("code") != 429:
+    sys.exit("user-a third request code = %r, want 429, body = %r" % (a3.get("code"), a3))
+if a3.get("message") != "rate limit exceeded":
+    sys.exit("user-a third request message = %r, body = %r" % (a3.get("message"), a3))
+if b.get("code") != 0:
+    sys.exit("user-b code = %r, want 0, body = %r" % (b.get("code"), b))
+PY
+
+grep -qi '^retry-after: *[0-9]' "$TMP/k-a3.headers" ||
+  fail "场景 K: 用户 A 的 429 响应缺 Retry-After 头（$(tr -d '\r' <"$TMP/k-a3.headers" | tr '\n' ' ')，body = $(cat "$TMP/k-a3.json")）"
+
+curl -fsS "$RL_BASE/metrics" >"$TMP/k-metrics.txt" || fail "场景 K: /metrics 请求失败"
+grep -q '^rate_limit_rejected_total{scope="user"} 1' "$TMP/k-metrics.txt" ||
+  fail "场景 K: rate_limit_rejected_total{scope=\"user\"} 不为 1，实际：$(grep '^rate_limit_rejected_total' "$TMP/k-metrics.txt" || echo '无该指标')"
+
 echo
-echo "PASS: 九个验收场景与可观测性断言通过"
+echo "PASS: 十一个验收场景与可观测性断言通过"
+

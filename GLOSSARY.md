@@ -55,7 +55,7 @@ _Avoid_: Chunk, message
 ### Identity & Access
 
 **认证（Authentication）**:
-请求方用 **Bearer 令牌**证明身份的过程；服务只校验 HS256 签名、`exp` 与 `sub`，不签发、刷新或吊销令牌。
+请求方用 **Bearer 令牌**证明身份的过程；服务校验 HS256 签名、`exp` 与 `sub`，再查一次**吊销**，不签发、不刷新令牌。
 _Avoid_: Login, sign-in
 
 **令牌（JWT）**:
@@ -63,8 +63,12 @@ _Avoid_: Login, sign-in
 _Avoid_: Session token, API key
 
 **用户分域（User Scoping）**:
-以**用户 ID** 为边界隔离会话、配额与遥测的规则：读他人的会话返回 403，配额按用户独立累计，成本与 trace 只对归属者可见。未启用**认证**时所有请求归属 `demo-user`。
+以**用户 ID** 为边界隔离会话、限流、配额与遥测的规则：读他人的会话返回 403，限流与配额按用户独立计算，成本与 trace 只对归属者可见。未启用**认证**时所有请求归属 `demo-user`，且不建**用户桶**。
 _Avoid_: Tenant, namespace
+
+**吊销（Revocation）**:
+在令牌 `exp` 之前就让它失效的本地动作：`cmd/tokenctl` 写入 `revoked_tokens`（令牌哈希黑名单）或 `user_revocations`（按用户 + `iat` cutoff）；服务在验签之后、写身份之前查一次，命中即 401，查询失败返回 `code=500` 而不是放行。
+_Avoid_: Blacklist, ban, logout
 
 ### Safety & Control
 
@@ -91,6 +95,14 @@ _Avoid_: Continue, retry
 **ForceAnswer（强制回答）**:
 当**工具**调用轮次达到迭代上限减一时，下一轮不再向模型暴露**工具**、强制其基于已有信息产出最终回答的机制。
 _Avoid_: Fallback, cutoff
+
+**限流（Rate Limit）**:
+用令牌桶限制**瞬时请求速率**的两层机制：**IP 桶**在**认证**之前按 TCP 对端地址计桶（未认证流量的兜底），**用户桶**在认证之后按 `sub` 计桶；两层独立，一个已认证请求各消耗一个令牌，任一层超限都返回 HTTP 200 + `code=429` + `Retry-After`，区分靠 `rate_limit_rejected_total{scope}`。与**配额**的区别：限流管瞬时速率，配额管累计预算。
+_Avoid_: Throttle, rate limiter config
+
+**用户桶（User Bucket）**:
+按**用户 ID** 计数的令牌桶，容量由 `rate_limit.user_rps` / `user_burst` 决定（`0` 表示继承 IP 层的 `rps` / `burst`）；请求没有身份（公开路由、预检、**认证**关闭）时不建桶。
+_Avoid_: Per-user quota, session bucket
 
 **Return Directly（直达返回）**:
 **子 Agent** 的结果不再交回父 **Agent** 改写、直接作为最终回答返回给用户的模式。
@@ -175,7 +187,7 @@ _Avoid_: Free, unknown
 _Avoid_: Cleanup, purge job
 
 **Quota（配额）**:
-按时间窗累计的 token 与金额预算，在**回合**启动时检查；超限拒绝新**回合**，进行中的回合完成。与 Rate Limit 的区别：配额是预算累计，限流是瞬时速率。
+按时间窗累计的 token 与金额预算，在**回合**启动时检查；超限拒绝新**回合**，进行中的回合完成。与**限流**的区别：配额是预算累计，限流是瞬时速率。
 _Avoid_: Budget cap, spending limit, throttle
 
 ### Reliability
@@ -187,3 +199,31 @@ _Avoid_: Retry policy, backoff config
 **故障转移（Model Failover）**:
 **模型重试**耗尽后切换到 `deepseek.fallback_model` 指定的备用模型再试一次；备用模型默认复用主 `base_url`/`api_key`，可由 `fallback_base_url`/`fallback_api_key` 覆盖。
 _Avoid_: Fallback model（当指整个机制时）, model switchover
+
+### Deployment
+
+**容器镜像（Container Image）**:
+`docker build` 产出的运行单元，名为 `eino-agent/server:<tag>`：多阶段构建、`CGO_ENABLED=0` 静态二进制、alpine 运行层（带 `/bin/sh`、`ca-certificates`、时区数据）、非 root 用户 `eino-agent`（uid 10001），内置两个二进制 `eino-agent-server` 与 `eino-agent-tokenctl`。
+_Avoid_: Docker image, container artifact
+
+**Compose 项目（Compose Project）**:
+`docker-compose.yml` 定义的编排单元，项目名固定为 `eino-agent`，单服务 `server`，资源名统一带 `eino-agent` 前缀（网络 `eino-agent-net`、数据卷 `eino-agent-data`）；命名规则的出处是 `docs/adr/0012-containerization-and-ci.md`。
+_Avoid_: Stack, deployment, k8s manifest
+
+### Frontend
+
+**会话侧栏（Session Sidebar）**:
+`web/` 左栏的会话列表：按 `updated_at` 倒序显示标题、相对时间与项目路径，支持分页「加载更多」、新建、切换与软删除；删除后若删的是当前会话则回到空态。
+_Avoid_: Sidebar widget, chat list panel
+
+**流式视图（Streaming View）**:
+把 `/api/chat/stream` 的 SSE 帧渲染成回答的界面状态：`delta` 逐片拼接到当前 assistant 气泡，`progress`/`observe` 显示为最近一条状态行，`done` 落地消息并刷新会话元数据。
+_Avoid_: Live view, socket view, streaming widget
+
+**审批弹窗（Approval Dialog）**:
+收到 `interrupt` 时弹出的对话框：展示 `tool_name`、JSON 参数与原因，批准或拒绝后带 `approval_id` 调 `/api/chat/resume` 续跑；同一个 `approval_id` 只能提交一次，失败后弹窗锁定。
+_Avoid_: Confirm modal, permission prompt
+
+**图表渲染（Diagram Rendering）**:
+将已完成回答的 Mermaid 围栏源码经同步 rehype 标记、隔离异步布局转换为 SVG 图片的过程；流式视图只显示源码，完成后渲染，失败保留源码。安全与队列决策见 `docs/adr/0014-mermaid-rendering.md`。
+_Avoid_: Inline SVG injection, live diagram editor

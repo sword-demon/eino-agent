@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -105,6 +106,13 @@ func Open(path string, opts Options) (*Reporter, error) {
 }
 
 func openReadOnly(path string) (*sql.DB, error) {
+	// sqlite parses the DSN as a URI, and file://./x puts "." in the authority
+	// slot (the driver then fails with a misleading error). Absolutising first
+	// keeps the path in the URI's path component; PathEscape would only mangle
+	// the separators.
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=query_only(1)"}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {

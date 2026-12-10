@@ -25,10 +25,12 @@ conversation.Service ──► compose（主 Agent）
 
 ## 前置条件
 
-- Go 1.24+
+- Go 1.26+（与 `go.mod` 一致）
+- Node 22.22+ 与 npm（只有前端需要；`web/` 用 `npm ci` 安装）
 - DeepSeek API Key（或兼容 OpenAI Chat Completions 的网关）
 - 运行脚本需要 `curl` 和 `python3`
-- 无需 Docker；macOS/Linux
+- 二进制/`go run` 不需要 Docker；也可以只用 Docker（见「用 Docker Compose 启动」，那时本机不需要 Go）
+- macOS/Linux
 
 ## 快速开始
 
@@ -51,6 +53,82 @@ curl -s http://127.0.0.1:8088/api/version
 
 `deepseek-flash` 在当前账号不可用时，改 `.env` 里的 `DEEPSEEK_MODEL` 即可。
 
+### 用前端界面
+
+`web/` 是一个 Vite + React + TypeScript 的单页应用，只跑在开发服务器上，用 Vite 代理把 `/api`、`/healthz`、`/metrics` 转到 `127.0.0.1:8088`（同源，不需要开 CORS）。界面里能做：会话列表与分页、新建/切换/删除会话、看历史消息回放、流式对话（阶段提示、Markdown 表格与代码高亮）、危险命令的审批弹窗、Bearer 令牌。取舍见 `docs/adr/0013-react-frontend-mvp.md`。
+
+```bash
+# 一个终端跑服务（先确认 8088 没被占用）
+go run ./cmd/server
+
+# 另一个终端跑前端
+cd web && npm ci && npm run dev      # http://localhost:5173
+```
+
+`npm ci` 需要 Node 22.22+（`jsdom@31` 的下限）。前端只访问开发代理，因此没有生产构建部署、没有 SSR、也没有从 Go 服务托管静态产物。
+
+界面能力与边界：
+
+- 会话侧栏按 `updated_at` 倒序显示标题、相对时间与项目路径，`has_more` 时出现「加载更多」；删除是软删（后端标记删除，列表里移除）。
+- 历史消息从最早一条开始翻页加载（接口是 `created_at ASC`，每页 200、最多 5 页）：**超过 1000 条时只显示最早的 1000 条，更新的消息不会加载**，时间线顶部会给出提示；assistant 消息的 `render_events` 只回放 `progress`/`observe`/`tool_*`/`interrupt`，跳过 `ready`/`session`/`done`。
+- 发送走 `POST /api/chat/stream`，`delta` 逐片拼接、`progress`/`observe` 显示为状态行，`done` 落地消息并刷新会话标题；同一会话进行中再次提交会被禁言（后端对这个会话是串行锁，前端不排队）。
+- 收到 `interrupt` 弹出审批框（工具名、JSON 参数、原因、备注），批准/拒绝都调 `/api/chat/resume` 并在同一条流里继续；同一个 `approval_id` 只能提交一次，失败后对话框锁死只留「关闭」。
+- 401 弹令牌输入框（存 `localStorage`，标题栏可清除）；限流 429 读 `Retry-After` 显示冷却秒数并禁用发送；SSE `error` 与配额 `quota` 都带可读提示与可复制的 `trace_id`。
+
+Mermaid 围栏由 rehype 在高亮前捕获，懒加载 mermaid 12.4.1，在无同源权限的 sandbox iframe 中布局，再以 Blob SVG 图片展示（不把 SVG 插入应用 DOM，不开放图内点击）。跟随系统深浅主题，失败显示中文提示和源码；图内配置指令/frontmatter 不接受，源码上限 20000 字符、Mermaid 支持图型的 maxEdges=200（不是跨图型统一上限，201 条时序消息仍可能渲染），超时 15 秒回退（无法抢占同步布局 CPU）。宽图可横向滚动。取舍见 `docs/adr/0014-mermaid-rendering.md`；Node 门槛不变。隔离渲染使用约 5.43 MB（未压缩）的独立经典脚本 bundle，仅需要图表时按需加载；这是避免扩张开发服务器 CORS 权限的体积代价。
+
+### 用 Docker Compose 启动
+
+镜像自带 Go 运行时之外的全部依赖（`/bin/sh`、`ca-certificates`、时区数据），所以本机只需要 Docker（镜像结构、命名与 CI 的取舍见 `docs/adr/0012-containerization-and-ci.md`）：
+
+```bash
+cp .env.example .env          # 填 DEEPSEEK_API_KEY
+
+docker compose up -d          # 首次会构建 eino-agent/server:local
+curl -s 127.0.0.1:8088/healthz   # {"status":"ok"}
+docker compose ps             # STATUS 应包含 (healthy)
+```
+
+容器内的布局与宿主不同，靠 Compose 的 env 覆盖达成（`config.yaml` 本身不改）：
+
+| 项 | 值 | 说明 |
+| --- | --- | --- |
+| `SERVER_ADDR` | `0.0.0.0:8088` | 默认的 `127.0.0.1` 在容器里只能被自己访问 |
+| `SQLITE_PATH` | `/data/agent.db` | 命名卷 `eino-agent-data`，**不再用宿主的 `./data`** |
+| `WORKSPACE_ROOT` | `/workspace` | 宿主 `./workspace` 读写挂载（`skills/` 在这里） |
+| `CONFIG_PATH` | `/app/config.yaml` | 宿主 `./config.yaml` 以只读方式挂到同一路径 |
+
+改了 `config.yaml` 后 `docker compose restart server` 即可生效，不必重建镜像；改 `.env` 同样重启即可。宿主端口默认只绑 `127.0.0.1`，换端口用 `EINO_AGENT_PORT=9090 docker compose up -d`。
+
+需要 **Docker Compose ≥ 2.24**：`env_file` 的 `path` / `required` 长语法从那个版本才有（旧版会直接报错）。本机 compose v5、GitHub `ubuntu-latest` 自带的 compose 都满足。
+
+```bash
+docker compose logs -f server              # 跟踪日志
+docker compose exec server eino-agent-tokenctl list          # 容器内就是服务用的那个二进制
+docker compose exec server eino-agent-tokenctl revoke-token "<token>"
+docker compose down                        # 停容器与网络，数据卷保留
+docker compose down -v                     # 连 eino-agent-data 一起删（SQLite 没了）
+```
+
+排查时常用 `docker compose config` 看展开后的配置，但**它会把 `.env` 里的真实 `DEEPSEEK_API_KEY` 原样打印出来**：不要把该输出贴进工单、聊天或 CI 日志；只做校验时用 `docker compose config --quiet`（CI 就是这么用的）。
+
+## 命名规范
+
+所有容器资源共用 `eino-agent` 前缀（与 module 名、telemetry `service_name` 一致，见 `docs/adr/0012-containerization-and-ci.md`）：
+
+| 资源 | 名字 |
+| --- | --- |
+| Compose 项目 | `eino-agent` |
+| 镜像 | `eino-agent/server:<tag>`（本地默认 `:local`，CI 用 `:ci`） |
+| 服务 | `server` |
+| 容器 | `eino-agent-server` |
+| 网络 | `eino-agent-net` |
+| 数据卷 | `eino-agent-data` |
+| 镜像内二进制 | `/usr/local/bin/eino-agent-server`、`/usr/local/bin/eino-agent-tokenctl` |
+| Compose 插值变量 | `EINO_AGENT_IMAGE`、`EINO_AGENT_PORT` |
+
+**配置键与 `SERVER_`/`AUTH_`/`RATE_LIMIT_` 这类 env 前缀是「域前缀」，不随资源前缀变化**：容器化只改资源名，不改配置面。
+
 ## 配置
 
 - `config.yaml`：端口、鉴权（`auth`）、限流、配额（`quota`）、CORS、SQLite、工作区、历史条数、Agent 迭代上限、工具限制、可观测性（`telemetry`）、价格表（`pricing`）、embedding（`embedding`）、MCP 服务器（`mcp`）、日志。
@@ -68,9 +146,11 @@ curl -s http://127.0.0.1:8088/api/version
 | `SERVER_ADDR` | `127.0.0.1:8088` | 监听地址 |
 | `AUTH_ENABLED` | `false` | 启用 JWT Bearer 鉴权；详见「鉴权与多用户」 |
 | `AUTH_JWT_SECRET` | 空 | HS256 共享密钥；启用时必填且至少 32 字节 |
-| `RATE_LIMIT_ENABLED` | `true` | 是否启用按客户端 IP 的令牌桶限流 |
+| `RATE_LIMIT_ENABLED` | `true` | 是否启用令牌桶限流（IP 层与用户层） |
 | `RATE_LIMIT_RPS` | `20` | 每个客户端每秒补充的令牌数 |
 | `RATE_LIMIT_BURST` | `40` | 每个客户端的突发容量 |
+| `RATE_LIMIT_USER_RPS` | `0` | 每个用户的每秒补充令牌数；`0` 表示继承 `RATE_LIMIT_RPS` |
+| `RATE_LIMIT_USER_BURST` | `0` | 每个用户的突发容量；`0` 表示继承 `RATE_LIMIT_BURST` |
 | `QUOTA_ENABLED` | `false` | 是否启用配额（预算上限拦截）；详见「配额（预算上限）」 |
 | `QUOTA_TOKEN_LIMIT` | `0` | 窗口内累计 token 上限；0 表示不设限 |
 | `QUOTA_COST_LIMIT_MICROS` | `0` | 窗口内累计金额上限（微元）；0 表示不设限 |
@@ -241,7 +321,11 @@ description: "评审 Go 代码的步骤与方法论"
 
 错误码：`0` 成功、`400` 请求非法、`401` 未认证、`403` 越权、`429` 限流或配额超限（二者靠响应体区分：限流时 `data` 为空并带 `Retry-After` 头，配额超限时 `data` 携带 `quota` 对象，见「配额（预算上限）」）、`500` 内部错误、`10000` 未知错误（保留，用于无法归类到上述错误码的失败）。
 
-限流按客户端 IP（TCP 对端地址，不信任 `X-Forwarded-For`）使用令牌桶，默认每秒补充 20 个令牌、突发 40；超限时 HTTP 仍为 200，响应 `code=429` 并带 `Retry-After` 头，`/healthz` 与 `OPTIONS` 预检不计数。CORS 默认关闭；只有 `cors.allowed_origins` 中的源会收到 CORS 响应头，预检请求返回 204。令牌桶是单实例内存态，重启归零；多副本共享配额需要外部存储（如 Redis），P1 未引入。限流管的是**瞬时速率**，配额管的是**累计预算**，两者独立生效（见「配额（预算上限）」）。
+限流是**两层令牌桶**（见 `docs/adr/0010-per-user-rate-limit.md`）：先按客户端 IP（TCP 对端地址，不信任 `X-Forwarded-For`）计桶，认证通过后再按用户 ID 计一个独立的桶。顺序即语义——`CORS → IP 桶 → 认证 → 用户桶 → handler`：未认证流量（以及被 401 拦下的请求）只受 IP 层约束，能走到用户层的请求一定带身份。一个已认证请求同时消耗两个令牌（IP 桶一个、自己的用户桶一个），任一层超限都返回同一份 429 信封。
+
+用户桶的容量用 `rate_limit.user_rps` / `user_burst` 配置，`0` 表示按字段继承 `rps` / `burst`（默认就是每用户与每 IP 同档）；`rate_limit.enabled=true` 时负值启动失败（YAML 与 `RATE_LIMIT_USER_*` 一致），关闭时整块惰性；`auth.enabled=false` 时这两项不生效，也不建用户桶。公开路由（`/healthz`、`/api/version`、`/metrics`）与 `OPTIONS` 预检不计用户桶，也不回落 `demo-user`——否则所有未认证调用方会挤进同一个桶。注意两层豁免不同：**IP 桶只豁免 `/healthz` 与 `OPTIONS` 预检**，`/api/version` 与 `/metrics` 仍会消耗 IP 桶的令牌，只是不计用户桶。
+
+超限时 HTTP 仍为 200，响应 `code=429` + `message=rate limit exceeded` + `Retry-After` 头，`data` 为空；IP 层与用户层响应逐字一致，客户端只需一套退避逻辑，区分哪一层靠指标 `rate_limit_rejected_total{scope="ip"|"user"}`。CORS 默认关闭；只有 `cors.allowed_origins` 中的源会收到 CORS 响应头，预检请求返回 204。令牌桶是单实例内存态，重启归零；多副本共享桶需要外部存储（如 Redis），P1 未引入。限流管的是**瞬时速率**，配额管的是**累计预算**，两者独立生效（见「配额（预算上限）」）。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -311,7 +395,7 @@ curl -sS -X DELETE 'http://127.0.0.1:8088/api/sessions/<id>'
 
 ## 鉴权与多用户
 
-默认 `auth.enabled=false`：服务保持单用户 demo 行为，所有请求归属 `demo-user`，现有脚本与测试无需改动。启用后服务变成**只校验令牌的资源服务器**——令牌由外部 IdP 或运维脚本用同一 HS256 共享密钥签发，服务不提供登录、签发、刷新或吊销。
+默认 `auth.enabled=false`：服务保持单用户 demo 行为，所有请求归属 `demo-user`，现有脚本与测试无需改动。启用后服务变成**只校验令牌的资源服务器**——令牌由外部 IdP 或运维脚本用同一 HS256 共享密钥签发，服务不提供登录、签发或刷新；**吊销**由本地命令 `cmd/tokenctl` 直接写同一个 SQLite（见「令牌吊销」）。
 
 `config.yaml` 的 `auth` 块（环境变量同名覆盖）：
 
@@ -329,9 +413,39 @@ AUTH_JWT_SECRET=<32+ 字节> ./scripts/jwt.sh user-a 3600 | xargs -I{} \
   curl -sS http://127.0.0.1:8088/api/sessions -H 'Authorization: Bearer {}'
 ```
 
+### 令牌吊销
+
+泄漏的令牌不必等过期或换密钥：吊销记录与业务数据在同一个 SQLite 里，服务每次请求在验签之后、写身份之前查一次（见 `docs/adr/0011-token-revocation.md`）。两种粒度：
+
+- **单个令牌**（`revoked_tokens`）：主键是 `sha256(去空白的令牌)` 的十六进制，只存哈希不存原文；`expires_at` 取自令牌的 `exp`，只决定这行何时可被清理。
+- **某个用户的旧令牌**（`user_revocations`）：一行一用户，`revoked_before` 是秒级 cutoff，`iat` 严格早于它即拒；**没有 `iat` 的令牌一律视为已吊销**（无法证明是吊销之后签发的）。同一秒内签发的令牌不被这次 cutoff 影响。
+
+运维命令（读写同一个 `SQLITE_PATH`；用 `config.LoadStorage()` 只解析存储侧配置，**不需要模型 Key**，可以在只挂了数据库的主机上执行）：
+
+```bash
+go build -o /usr/local/bin/tokenctl ./cmd/tokenctl
+
+# 吊销单个令牌：到期时间默认取令牌自己的 exp；--expires 必须是将来时间
+SQLITE_PATH=./data/agent.db tokenctl revoke-token "<token>"
+SQLITE_PATH=./data/agent.db tokenctl revoke-token "<token>" --expires 2026-12-31T00:00:00Z
+SQLITE_PATH=./data/agent.db tokenctl revoke-token --expires 2026-12-31T00:00:00Z "<token>"   # flag 在前后都行
+
+# 辞退某人：默认 --at 为当前时间，之后新签发的令牌照常可用
+SQLITE_PATH=./data/agent.db tokenctl revoke-user user-c
+SQLITE_PATH=./data/agent.db tokenctl revoke-user user-c --at 2026-12-01T00:00:00Z
+
+SQLITE_PATH=./data/agent.db tokenctl list     # 黑名单 + 用户 cutoff
+SQLITE_PATH=./data/agent.db tokenctl prune    # 删除已过期的黑名单行
+```
+
+退出码：用法/参数错误 `2`、运行失败 `1`、成功 `0`；错误写 stderr 并带 `tokenctl:` 前缀。每次写入后会顺手 `prune` 一次，服务启动时也会清理一次（失败只记 Warn，不阻止启动）。
+
+被吊销的请求与无效令牌**完全同形**：HTTP 200 + `code=401` + `message=authentication required` + `WWW-Authenticate: Bearer`，不泄露原因。区分靠 `/metrics` 的 `auth_rejected_total{reason}`，`reason` 只取 `missing`（无 Bearer 头）、`invalid`（解析/验签失败）、`revoked`（命中吊销）。**吊销表查询失败不是 401 而是 `code=500` + `internal server error`，并且不写身份**——放行等于吊销失效，而伪装成 401 会把「库坏了」说成「令牌无效」。
+
 多用户分域（启用 auth 后自动生效）：
 
 - 会话、消息、审批、检查点、幂等 key 都按 `sub` 隔离；读别人的会话返回 403。
+- 限流按用户独立计桶：每个 `sub` 有自己的令牌桶，一个用户刷满额度不影响别人（见「HTTP API」的限流段与 `docs/adr/0010-per-user-rate-limit.md`）。
 - 配额按用户独立计算：`quota_rejected_total{scope="user"}`，`/api/quota` 只报告当前用户；一个用户耗尽预算不影响其他用户。
 - `/api/cost/summary` 只聚合当前用户的模型调用；`/api/traces` 与会话用量校验会话归属，他人的 trace 详情返回 `trace not found`。
 - `model_calls` 表新增 `user_id` 列（写入时从会话带入）；升级前写入的历史行在启动时按 `session_id` 从 `sessions` 幂等回填。
@@ -550,6 +664,9 @@ cp .env.example .env   # 填入真实 Key
 - 场景 G（Skills）：`/api/skills` 返回已加载技能；`read_skill` 的 tool_result 携带技能正文，回答遵循正文里的标记短语。
 - 场景 H（数据库报表）：预置一条标记 `model_calls` 记录 → `db_report` 先 `db_schema` 后 `db_query` → 查询结果与回答都含标记模型，回答为 Markdown 表格。
 - 场景 D（配额）：独立隔离实例上极小预算，首回合放行并累计、下一回合 429；`/api/quota` 与成本汇总口径一致。
+- 场景 J（鉴权）：独立实例开启认证，无令牌 `code=401`；用户 A 的会话用户 B 看不到（403），成本汇总按用户隔离。
+- 场景 K（按用户限流）：独立实例开启认证、IP 桶放宽、用户桶 `burst=2`；用户 A 前两次 `code=0`、第三次 `code=429` 且带 `Retry-After`，用户 B 仍 `code=0`，`/metrics` 里 `rate_limit_rejected_total{scope="user"}` 为 1。只打 `GET /api/sessions`，不消耗模型调用。
+- 场景 L（令牌吊销）：独立实例开启认证，`tokenctl revoke-token` 后同一令牌 `code=401` 且带 `WWW-Authenticate: Bearer`、另一用户仍 `code=0`；`revoke-user` 后旧令牌 `code=401`、新铸令牌 `code=0`；`/metrics` 里 `auth_rejected_total{reason="revoked"}` 为 2。只打 `GET /api/sessions`，不消耗模型调用。
 - 可观测性：真实回合的 `done` 事件带 `usage`（四个 token 字段，`total_tokens > 0`）与 `cost`（`amount_micros`/`currency`/`unpriced`，且 `unpriced` 为 false、`amount_micros > 0`）；场景 A 用 `curl -D` 记下响应头 `X-Request-ID`，再断言 `/api/traces?session_id=...` 里存在与该请求 ID 对应的 `trace_id`（即按「请求 ID → trace ID」规则换算后的值），从而证明请求与 trace 真的关联上了；trace 列表按开始时间倒序（解析成时间后比较）；`/api/traces/:trace_id` 返回带 `parent_span_id` 的 span 树；`/metrics` 暴露 `agent_turns_total{status="ok"}`、`model_tokens_total` 与大于 0 的 `cost_micros_total{model="<当前模型>"}`。
 
 脚本从 `./config.yaml` 派生一份临时配置（只替换 `telemetry` 与 `pricing` 两块）并通过 `CONFIG_PATH` 指给服务，其中带一张 `version: "e2e"` 的价格表，模型名取 `DEEPSEEK_MODEL`、`.env` 或 `config.yaml` 里的 `deepseek.model`。所以成本断言不依赖本地是否配了价格，也不会把数据发到 OTLP 后端。
@@ -582,7 +699,17 @@ go vet ./...
 
 `go test ./...` 使用脚本化 fake ChatModel，不访问网络，也不需要 Key。`scripts/coverage.sh` 用 `-coverpkg=./internal/...` 合并集成测试覆盖率，并要求核心包（agent、conversation、egress、store、telemetry、tool、httpx）各自不低于 80%。
 
+前端有自己的两道门槛（Node 22）：
+
+```bash
+cd web
+npm run build   # tsc --noEmit && vite build
+npm test        # vitest run（jsdom + Testing Library）
+```
+
 真实 DeepSeek E2E 只通过 `scripts/e2e.sh` 或上面的手工清单执行，不属于 `go test`。
+
+以及 `docker compose config --quiet`；前端在同一条流水线的 `web` job 里并行跑 `npm ci` + `npm run build` + `npm test`。
 
 ## 已知限制
 
@@ -590,27 +717,36 @@ go vet ./...
 - 命令边界不检查脚本、Makefile、npm scripts 等间接执行的代码；这些依赖 OS 沙箱兜底。沙箱不可用时应避免执行不可信代码。
 - `http_allowed_hosts` 为空时允许任意公网域名；白名单只限制主机，不限制端口、路径、方法或请求体。生产环境应配置严格白名单，否则被提示注入的 Agent 仍可向任意公网主机发送数据。
 - 服务异常退出可能留下孤儿检查点；P1 没有定时清理任务。
-- 鉴权默认关闭且只做令牌校验：服务不签发、刷新或吊销令牌，也不校验 `iss`/`aud`；开启前请确保客户端能从可信 IdP 或运维脚本拿到令牌（见「鉴权与多用户」）。
+- 鉴权默认关闭且只做令牌校验：服务不签发、刷新令牌，也不校验 `iss`/`aud`；吊销只能在本机用 `tokenctl` 执行（没有 HTTP 管理面，多副本部署时每个副本读写同一个 SQLite 才生效）；开启前请确保客户端能从可信 IdP 或运维脚本拿到令牌（见「鉴权与多用户」）。
 - 恢复运行后 ForceAnswer 的轮次计数重新开始；ADK 检查点里的迭代预算不再作为硬上限，上限由中间件按本轮执行。这接受了一轮额外模型调用的简化。
 - 仅支持 macOS/Linux 和 `/bin/sh` 风格的终端命令，不支持 Windows/PowerShell。
-- 限流是单实例内存态：重启后令牌桶归零，多副本之间不共享配额；跨副本限流需引入 Redis 等外部中间件（届时用 docker-compose 编排）。
+- 限流是单实例内存态：重启后令牌桶归零，多副本之间不共享配额；跨副本限流需引入 Redis 等外部中间件（`docker-compose.yml` 已提供，但只编排单副本）。IP 桶与用户桶各自持一份 map，用户桶的容量随活跃用户数增长，没有硬上限：sweep 只回收「空闲满 10 分钟且已回满」的桶，而回满耗时是 `burst/rps`，所以当 `burst` 远大于 `rps` 时，被用空的桶在 10 分钟内回不满、会一直留到进程重启。
 - 会话串行锁是单进程内存锁，多副本之间不共享；跨副本串行需要 Redis 或数据库锁。
 - 幂等记录保存在 SQLite 的 `idempotency_records`，P1 没有 TTL 或清理任务，key 会持续增长。
 - 幂等记录在 assistant 消息（或审批中断）落库后才写入；服务在这两步之间崩溃时，客户端重试仍可能重复执行该回合。
 - 模型重试与故障转移见「模型重试与故障转移」；重试会额外消耗 token，且不计入配额校验的预算预估。
 - 可观测性自身的限制（成本只覆盖模型 token、崩溃丢未 flush 记录、指标单进程内存态、`/metrics` 无鉴权、恢复后的回合拆成两条 trace）见「可观测性与成本」末尾。
 - 真实 E2E 依赖账号可用的模型；模型名或账号不可用时需调整 `.env`。
+- 单会话消息超过 1000 条时前端只加载最早的 1000 条（接口从 `created_at ASC` 的起点分页），最新的消息看不到；需要看最新内容时只能新建会话或直接查库。
+- 前端只面向本机开发：没有生产构建部署、没有 SSR、Go 服务不托管静态产物；Mermaid 在回答完成后渲染，流式期间保留源码，支持展开查看；`tool_call`/`tool_result` 只有一行摘要，没有完整工具时间线，没有 usage/成本面板。
+- 前端刷新会丢失未提交的审批：`approval_id` 只存在于当前 SSE 流里，没有后端持久化入口，需要重新发起那一轮。SSE 断线不自动重连（后端也没有 `Last-Event-ID` 续传）；同一会话的请求由后端串行锁排队，前端只阻止重复提交。
+- 容器部署是单实例：数据在命名卷 `eino-agent-data`（`docker compose down -v` 会连库一起删）、镜像**不含** `.env`（密钥只经 `env_file` 注入）、`terminal_exec` 依赖镜像内的 `/bin/sh`（因此用 alpine 而不是 scratch/distroless）。Linux 宿主上 `./workspace` 需要归 uid 10001（`chown -R 10001:10001 workspace`）才能被工具写入；容器也不提供 TLS 终止、反向代理与多副本。
 
 ## P1 不包含
 
-React 前端与 Markdown/Mermaid 渲染、审批弹窗；etcd 热更新；容器化与 CI/CD；Windows 支持。RAG 已随 P4 落地（见「检索增强（RAG）」）；MCP 客户端已随 P5 落地（见「MCP 工具接入」）；Skills 已随 P6 落地（见「Skills（技能注入）」）；数据库报表已随 P7 落地（见「数据库报表（db_report）」）；模型自动重试与故障转移已随 P8 落地（见「模型重试与故障转移」）；JWT 鉴权与多用户分域已随 P9 落地（见「鉴权与多用户」）。
+etcd 热更新；Windows 支持。React 前端 MVP 已随 P13 落地（会话/流式对话/审批/令牌/Markdown+代码高亮，见「用前端界面」），Mermaid 渲染已随 P14 落地；完整工具时间线与 usage/成本面板仍未做。
 
 ## 目录
 
 ```
+Dockerfile            多阶段构建：golang:1.26-alpine → alpine:3.22，非 root，双二进制
+.dockerignore         构建上下文排除项（.env、.git、data、workspace 等）
+docker-compose.yml    单服务编排：eino-agent-server + eino-agent-data/-net
+.github/workflows/    ci.yml（默认门槛）、e2e.yml（手动，需真实 Key）
 cmd/server/           进程入口：配置、依赖装配、优雅退出
+cmd/tokenctl/         运维命令：吊销令牌/用户、查看与清理吊销记录
 internal/agent/       ADK 装配、提示词、审批中间件、ForceAnswer
-internal/auth/        JWT 校验（HS256、exp/sub 必填）
+internal/auth/        JWT 校验（HS256、exp/sub 必填）、令牌哈希
 internal/conversation/ 会话编排、事件映射、历史与画像
 internal/httpx/       Gin 路由、SSE、会话接口、中间件
 internal/egress/      HTTP 出站域名白名单
@@ -618,10 +754,11 @@ internal/rag/         RAG：分块、BM25、向量、RRF 融合、索引器
 internal/mcp/         MCP 客户端、工具桥接、状态管理
 internal/skill/       技能扫描（SKILL.md）、read_skill 工具
 internal/report/      只读 SQLite 报表查询（db_schema / db_query）
-internal/store/       SQLite 持久化（会话、消息、审批、检查点、RAG chunk）
+internal/store/       SQLite 持久化（会话、消息、审批、检查点、RAG chunk、吊销表）
 internal/telemetry/   OTel 追踪、Prometheus 指标、成本计价、HTTP 中间件
 internal/tool/        工作区、终端、HTTP 工具与安全限制
-scripts/              e2e.sh（真实 Key）、coverage.sh（覆盖率门槛）
+web/                  Vite + React + TS 前端（dev 代理到 8088）
+scripts/              e2e.sh（真实 Key）、coverage.sh（覆盖率门槛）、jwt.sh（铸造测试令牌）
 config.yaml           结构化默认配置
 .env.example          环境变量模板（Key 留空）
 ```

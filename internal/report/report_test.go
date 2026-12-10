@@ -183,6 +183,52 @@ func TestOpenRejectsMissingOrInvalidFile(t *testing.T) {
 	}
 }
 
+// TestOpenAcceptsRelativePath guards the DSN construction: a relative path
+// used to be serialised into the URI's authority slot (file://./agent.db), so
+// every start with the default config.yaml failed before the report tool ran.
+func TestOpenAcceptsRelativePath(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "agent.db"), time.Second)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	// Chdir so the relative path resolves to the temp directory, and restore
+	// the working directory for the rest of the package.
+	previous, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(previous); err != nil {
+			t.Errorf("restore cwd: %v", err)
+		}
+	})
+
+	rep, err := report.Open("./agent.db", report.Options{})
+	if err != nil {
+		t.Fatalf("Open(\"./agent.db\"): %v", err)
+	}
+	defer func() { _ = rep.Close() }()
+
+	// Schema() reads sqlite_master through the same connection, so a non-empty
+	// table list proves the read-only link really works. Query() cannot be used
+	// here: the guardrail rejects system tables.
+	schema, err := rep.Schema(context.Background())
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	if len(schema.Tables) == 0 {
+		t.Fatal("schema listed no tables")
+	}
+}
+
 func TestOpenRejectsNegativeOptions(t *testing.T) {
 	path := newTestDB(t)
 	for _, opts := range []report.Options{

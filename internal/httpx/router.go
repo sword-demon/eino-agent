@@ -54,6 +54,11 @@ type Deps struct {
 	// Auth enables bearer-token authentication when non-nil. Nil keeps the
 	// single-user demo behavior: requests act as conversation.DemoUserID.
 	Auth *auth.Verifier
+	// Revocations is the token/user revocation lookup consulted after the
+	// signature is verified. It is optional only so tests and degraded builds can
+	// omit it: cmd/server always wires it, and leaving it nil in production
+	// disables revocation entirely.
+	Revocations RevocationChecker
 	// Recorder is optional; when nil the server still runs, just without traces.
 	Recorder *telemetry.Recorder
 	// Telemetry serves the usage, cost and trace queries. It is optional; when
@@ -110,10 +115,16 @@ func NewRouter(deps Deps) http.Handler {
 		router.Use(corsMiddleware(deps.CORS))
 	}
 	if deps.RateLimit.Enabled {
-		router.Use(rateLimitMiddleware(deps.RateLimit))
+		router.Use(rateLimitMiddleware(deps.RateLimit, deps.Recorder))
 	}
 	if deps.Auth != nil {
-		router.Use(authMiddleware(deps.Auth))
+		router.Use(authMiddleware(deps.Auth, deps.Revocations, deps.Recorder, logger))
+	}
+	// The user bucket needs an identity, so it can only sit behind the auth
+	// middleware. The IP bucket stays in front of it as the unauthenticated
+	// fallback: CORS -> IP bucket -> auth -> user bucket -> handler.
+	if deps.RateLimit.Enabled && deps.Auth != nil {
+		router.Use(userRateLimitMiddleware(deps.RateLimit, deps.Recorder))
 	}
 
 	workspaceRoot := strings.TrimSpace(deps.WorkspaceRoot)

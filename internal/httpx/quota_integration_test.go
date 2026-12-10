@@ -199,7 +199,7 @@ func TestQuotaStatusDisabledByDefault(t *testing.T) {
 func TestQuotaStatusEnabledWithUsage(t *testing.T) {
 	fake := &fakeModel{reply: "ok"}
 	handler, st := newQuotaTestRouter(t, fake, nil)
-	base := time.Now().Add(-time.Hour)
+	base := time.Now().UTC().Add(-time.Hour)
 	seedQuotaUsage(t, st, "s1", base, 2000, nil)
 	cost := int64(500)
 	seedQuotaUsage(t, st, "s1", base.Add(time.Minute), 1000, &cost)
