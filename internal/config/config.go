@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"eino-agent/internal/auth"
 	"eino-agent/internal/egress"
 	"eino-agent/internal/telemetry"
 
@@ -34,6 +35,7 @@ const (
 // environment variables (usually loaded from .env); YAML holds the rest.
 type Config struct {
 	Server    ServerConfig    `mapstructure:"server"`
+	Auth      AuthConfig      `mapstructure:"auth"`
 	RateLimit RateLimitConfig `mapstructure:"rate_limit"`
 	Quota     QuotaConfig     `mapstructure:"quota"`
 	CORS      CORSConfig      `mapstructure:"cors"`
@@ -110,6 +112,14 @@ type ModelPrice struct {
 	InputCacheHit  float64 `mapstructure:"input_cache_hit"`
 	InputCacheMiss float64 `mapstructure:"input_cache_miss"`
 	Output         float64 `mapstructure:"output"`
+}
+
+// AuthConfig turns on bearer-token authentication. Tokens are issued outside
+// this service; only the shared HS256 secret lives here. With Enabled false the
+// API keeps the single-user demo behavior.
+type AuthConfig struct {
+	Enabled   bool   `mapstructure:"enabled"`
+	JWTSecret string `mapstructure:"jwt_secret"`
 }
 
 // RateLimitConfig configures the per-client token bucket in front of the API.
@@ -257,6 +267,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("server.idle_timeout", 60*time.Second)
 	v.SetDefault("server.max_body_bytes", int64(1<<20))
 	v.SetDefault("server.sse_heartbeat", 15*time.Second)
+	v.SetDefault("auth.enabled", false)
+	v.SetDefault("auth.jwt_secret", "")
 	v.SetDefault("rate_limit.enabled", true)
 	v.SetDefault("rate_limit.rps", 20.0)
 	v.SetDefault("rate_limit.burst", 40)
@@ -354,6 +366,9 @@ func applyEnv(cfg *Config) error {
 	if value, ok := os.LookupEnv("LOG_FORMAT"); ok {
 		cfg.Logging.Format = value
 	}
+	if value, ok := os.LookupEnv("AUTH_JWT_SECRET"); ok {
+		cfg.Auth.JWTSecret = value
+	}
 	if value, ok := os.LookupEnv("CORS_ALLOWED_ORIGINS"); ok {
 		cfg.CORS.AllowedOrigins = splitList(value)
 	}
@@ -362,6 +377,9 @@ func applyEnv(cfg *Config) error {
 	}
 
 	var err error
+	if cfg.Auth.Enabled, err = envBool("AUTH_ENABLED", cfg.Auth.Enabled); err != nil {
+		return err
+	}
 	if cfg.RateLimit.Enabled, err = envBool("RATE_LIMIT_ENABLED", cfg.RateLimit.Enabled); err != nil {
 		return err
 	}
@@ -565,6 +583,9 @@ func (c *Config) Validate() error {
 			return errors.New("rate_limit burst must be positive when rate limiting is enabled")
 		}
 	}
+	if err := c.validateAuth(); err != nil {
+		return err
+	}
 	if err := c.validateQuota(); err != nil {
 		return err
 	}
@@ -757,6 +778,19 @@ func (c *Config) validateMCP() error {
 		default:
 			return fmt.Errorf("mcp server %q: transport must be stdio or http, got %q", server.Name, server.Transport)
 		}
+	}
+	return nil
+}
+
+// validateAuth rejects an enabled auth section without a usable shared secret.
+// While auth is disabled the secret is inert, so any value is accepted.
+func (c *Config) validateAuth() error {
+	c.Auth.JWTSecret = strings.TrimSpace(c.Auth.JWTSecret)
+	if !c.Auth.Enabled {
+		return nil
+	}
+	if len(c.Auth.JWTSecret) < auth.MinSecretBytes {
+		return fmt.Errorf("auth jwt_secret must be at least %d bytes when auth is enabled; set AUTH_JWT_SECRET", auth.MinSecretBytes)
 	}
 	return nil
 }
