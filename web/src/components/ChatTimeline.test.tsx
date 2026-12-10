@@ -3,7 +3,7 @@
  *  - ToolTimeline: live streaming tool events, history replay, call/result pairing
  *  - UsagePanel: renders usage & cost, hides when absent, handles unpriced
  */
-import { act, render, screen, within } from '@testing-library/react'
+import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it } from 'vitest'
 import { ChatTimeline, UsagePanel, type LiveTurn } from './ChatTimeline'
@@ -17,7 +17,6 @@ import {
 // Helpers
 // ---------------------------------------------------------------------------
 
-const noUsage = {} as MessageItem
 function makeMessage(overrides: Partial<MessageItem> = {}): MessageItem {
   return {
     id: 'm1', role: 'assistant', content: '回答内容',
