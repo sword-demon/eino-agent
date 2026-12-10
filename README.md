@@ -136,6 +136,35 @@ docker compose down -v                     # 连 eino-agent-data 一起删（SQL
 - `telemetry` 与 `pricing` **只能**在 `config.yaml` 里配置，没有对应的环境变量。详见「可观测性与成本」。
 - `CONFIG_PATH` 可指定其他 YAML 文件。
 
+### 热更新支持
+
+修改 `config.yaml` 文件后 viper 自动检测生效，或发 `kill -HUP <pid>` 立即触发；不需要重启。见 `docs/adr/0015-config-hot-reload.md`。
+
+**环境变量仍然优先**：启动时用 env 覆盖过的字段（例如 `RATE_LIMIT_USER_RPS`）在重载时继续以 env 为准，改 `config.yaml` 不会生效；这种情况下服务日志会输出 `file values shadowed by environment variables` 并列出字段名，不会静默忽略。
+
+| 字段 | 触发方式 |
+| --- | --- |
+| `rate_limit.rps` / `burst` / `user_rps` / `user_burst` | 文件变化 或 SIGHUP；存量桶令牌归零，与重启语义一致 |
+| `quota.enabled` / `token_limit` / `cost_limit_micros` | 文件变化 或 SIGHUP |
+| `pricing.models` / `currency` / `version` | 文件变化 或 SIGHUP |
+| `logging.level` | 文件变化 或 SIGHUP；不替换 handler，不重建 goroutine |
+
+以下字段**需要重启**（热更新会输出 Warn 并跳过）：
+
+| 字段 | 原因 |
+| --- | --- |
+| `server.addr` | HTTP 服务器已绑定端口 |
+| `sqlite.path` | 数据库文件句柄在启动时打开 |
+| `auth.enabled` / `auth.jwt_secret` | JWT 中间件在 router 装配时固定 |
+| `cors.allowed_origins` 等 | CORS 中间件在 router 装配时固定 |
+| `workspace.root` | Workspace 在启动时校验并建立 |
+| `quota.period` | 窗口语义（`none`/`daily`）中途切换会让"累计"含义漂移，保留启动值 |
+| 其余字段（`agent.*`、`deepseek.model`、`retry`/`failover`、`telemetry.*`、`mcp.*`、`rag.*`） | 本轮未接入热更；改文件不会生效，需重启 |
+
+热更不做完整校验：把 `rate_limit.rps`/`burst` 写成 0 或负数会被拒绝并保留当前值，其余字段的非法值可能让相关功能异常——改完配置先用 `go run ./cmd/server` 试一次再下发。
+
+
+
 完整变量与默认值见 `.env.example`。常用项：
 
 | 变量 | 默认值 | 说明 |

@@ -227,3 +227,7 @@ _Avoid_: Confirm modal, permission prompt
 **图表渲染（Diagram Rendering）**:
 将已完成回答的 Mermaid 围栏源码经同步 rehype 标记、隔离异步布局转换为 SVG 图片的过程；流式视图只显示源码，完成后渲染，失败保留源码。安全与队列决策见 `docs/adr/0014-mermaid-rendering.md`。
 _Avoid_: Inline SVG injection, live diagram editor
+
+**配置热更新（Config Hot Reload）**:
+不重启进程就让部分配置生效：`config.Watch` 用进程级 viper 实例监听 `config.yaml`，SIGHUP 复用同一重载路径；限流/配额/价格表经 `atomic.Pointer` 原子替换，日志级别经 `slog.LevelVar` 调整。环境变量在重载时仍优先于文件，被 env 钉住的字段改文件无效并输出 Warn。决策见 `docs/adr/0015-config-hot-reload.md`。
+_Avoid_: Live config push, restartless deploy
