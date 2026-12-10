@@ -109,7 +109,8 @@ func TestTerminalPolicyAllowsWorkspaceCommands(t *testing.T) {
 
 func TestTerminalPolicyAllowsTemporaryWrites(t *testing.T) {
 	root := t.TempDir()
-	target := filepath.Join(t.TempDir(), "terminal-temp.txt")
+	tempDir := t.TempDir()
+	target := filepath.Join(tempDir, "terminal-temp.txt")
 	got := runTerminal(t, root, terminalArgs{Command: "echo ok > " + target})
 	if got.Code != 0 {
 		t.Fatalf("result = %+v, want success", got)

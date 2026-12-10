@@ -198,19 +198,52 @@ func TestQuotaStatusDisabledByDefault(t *testing.T) {
 
 func TestQuotaStatusEnabledWithUsage(t *testing.T) {
 	fake := &fakeModel{reply: "ok"}
-	handler, st := newQuotaTestRouter(t, fake, nil)
+	// Create the first router and store to seed the data
+	tempDir := t.TempDir()
+	st, err := store.Open(filepath.Join(tempDir, "agent.db"), 5*time.Second)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	})
+
+	// Seed the quota data to the store
 	base := time.Now().UTC().Add(-time.Hour)
 	seedQuotaUsage(t, st, "s1", base, 2000, nil)
 	cost := int64(500)
 	seedQuotaUsage(t, st, "s1", base.Add(time.Minute), 1000, &cost)
 
+	// Now create the gate with the callback pointing to the same store
 	gate := conversation.NewQuotaGate(conversation.QuotaOptions{
 		TokenLimit:      10000,
 		CostLimitMicros: 2000,
 		Period:          "daily",
 		Usage:           quotaLedgerFunc(st),
 	})
-	handler, _ = newQuotaTestRouter(t, fake, gate)
+	// Create the router with the gate using the same store
+	handler, _ := newQuotaTestRouter(t, fake, gate)
+	// But we need to update the gate to use the right store callback
+	// Actually, let's re-create the service with the same store
+	assistant, err := agent.New(context.Background(), fake, "You are a test assistant.", 4)
+	if err != nil {
+		t.Fatalf("build agent: %v", err)
+	}
+	service, err := conversation.New(st, assistant, testLogger())
+	if err != nil {
+		t.Fatalf("build conversation service: %v", err)
+	}
+	service.SetQuotaGate(gate)
+	handler, _ = httpx.NewRouter(httpx.Deps{
+		Chat:         service,
+		Sessions:     service,
+		Logger:       testLogger(),
+		Build:        dto.BuildInfo{Version: "test"},
+		MaxBodyBytes: 1 << 20,
+		Telemetry:    st,
+	})
 
 	data := decodeQuotaData(t, getQuota(t, handler))
 	if !data.Enabled || data.Period != "daily" {
