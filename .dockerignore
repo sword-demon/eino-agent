@@ -1,0 +1,26 @@
+# Secrets never enter the image: .env holds the real DEEPSEEK_API_KEY and is
+# injected at run time instead.
+.env
+
+# VCS and repository metadata are not build inputs.
+.git
+.github
+.scratch
+docs
+
+# Runtime state and user projects stay on the host (or in named volumes).
+data
+workspace
+*.db
+*.db-shm
+*.db-wal
+
+# Frontend dependencies and build output stay on the host; the image does not
+# embed the web app, they would only bloat the build context.
+web/node_modules
+web/dist
+
+# Local build and coverage output.
+cover.out
+server
+tokenctl

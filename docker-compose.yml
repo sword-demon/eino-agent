@@ -1,0 +1,58 @@
+# Single-service orchestration for eino-agent. Every resource name shares the
+# eino-agent prefix (ADR-0012 D1); configuration keys and the SERVER_/AUTH_
+# environment prefixes are domain prefixes and stay unchanged.
+name: eino-agent
+
+services:
+  server:
+    image: ${EINO_AGENT_IMAGE:-eino-agent/server:local}
+    build:
+      context: .
+      # Literal defaults: only EINO_AGENT_IMAGE and EINO_AGENT_PORT may be
+      # interpolated. Override with `docker compose build --build-arg`.
+      args:
+        VERSION: dev
+        COMMIT: unknown
+        BUILT_AT: unknown
+    container_name: eino-agent-server
+    restart: unless-stopped
+    # shutdown_timeout is 10s and SSE write timeout 90s: the default 10s grace
+    # would cut a stream mid-turn.
+    stop_grace_period: 30s
+    # The repository has a .env with the real key; CI and fresh clones do not,
+    # so a missing file must not break `docker compose config`.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      SERVER_ADDR: 0.0.0.0:8088
+      SQLITE_PATH: /data/agent.db
+      WORKSPACE_ROOT: /workspace
+      CONFIG_PATH: /app/config.yaml
+    ports:
+      - "127.0.0.1:${EINO_AGENT_PORT:-8088}:8088"
+    volumes:
+      # SQLite (with WAL) lives in a named volume; the workspace stays a bind
+      # mount because skills/ and user projects belong to the host.
+      - eino-agent-data:/data
+      - ./workspace:/workspace
+      - ./config.yaml:/app/config.yaml:ro
+    networks:
+      - eino-agent-net
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+networks:
+  eino-agent-net:
+    name: eino-agent-net
+
+volumes:
+  eino-agent-data:
+    name: eino-agent-data

@@ -16,3 +16,9 @@
 # Stray go build output (`go build` in the repo root); anchored so it cannot
 # shadow cmd/server's test files.
 /server
+/tokenctl
+
+# Frontend build output and local env files (Vite convention).
+web/node_modules/
+web/dist/
+*.local

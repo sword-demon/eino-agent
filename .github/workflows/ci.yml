@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Go build, vet, test and coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test ./... -count=1
+      - name: Race
+        run: go test -race ./... -count=1
+      - name: Coverage gate
+        run: ./scripts/coverage.sh
+
+  image:
+    name: Build image and smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: |
+          docker build \
+            --build-arg VERSION=ci \
+            --build-arg COMMIT="${GITHUB_SHA::7}" \
+            -t eino-agent/server:ci .
+      - name: Start container
+        # A placeholder key satisfies startup validation; nothing in this job
+        # calls the model.
+        run: |
+          docker run -d --name eino-agent-server-ci \
+            -e DEEPSEEK_API_KEY=ci-placeholder \
+            -p 18088:8088 eino-agent/server:ci
+      - name: Wait for /healthz
+        run: |
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18088/healthz >/dev/null; then
+              echo "healthy after ${attempt}s"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "container did not become healthy in 30s" >&2
+          docker logs eino-agent-server-ci >&2 || true
+          exit 1
+      - name: Run tokenctl inside the container
+        run: docker exec eino-agent-server-ci eino-agent-tokenctl list
+      - name: Remove container
+        if: always()
+        run: docker rm -f eino-agent-server-ci || true
+
+  web:
+    name: Frontend build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install
+        working-directory: web
+        run: npm ci
+      - name: Build (tsc + vite)
+        working-directory: web
+        run: npm run build
+      - name: Test (vitest)
+        working-directory: web
+        run: npm test -- --run
+
+  compose:
+    name: Validate compose file
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: docker compose config
+        # A missing compose plugin must fail this job, not be skipped.
+        run: |
+          docker compose version
+          docker compose config --quiet

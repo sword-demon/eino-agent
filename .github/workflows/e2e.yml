@@ -1,0 +1,41 @@
+name: E2E
+
+# Real-model acceptance run. It costs money and needs network access to the
+# provider, so it never runs on push or pull_request: trigger it by hand.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  e2e:
+    name: Real-model acceptance run
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check DEEPSEEK_API_KEY is configured
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          if [ -z "$DEEPSEEK_API_KEY" ]; then
+            echo "::error::DEEPSEEK_API_KEY secret is not set; scripts/e2e.sh needs a real model key"
+            exit 1
+          fi
+      - name: Check e2e prerequisites
+        run: |
+          command -v curl
+          command -v python3
+      - name: Run e2e
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: ./scripts/e2e.sh
