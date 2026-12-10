@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloudwego/eino/callbacks"
@@ -62,6 +63,9 @@ type Recorder struct {
 	metrics  *metrics
 	spans    *spanBuffer
 	now      func() time.Time
+	// prices is updated atomically on config hot-reload. Turn.summary reads
+	// only this pointer so each turn sees the price table current at flush time.
+	prices atomic.Pointer[PriceTable]
 }
 
 // TurnAttrs identifies the turn being traced. UserID is copied onto every
@@ -124,7 +128,7 @@ func New(ctx context.Context, cfg Config, st Store, logger *slog.Logger) (*Recor
 	}
 
 	provider := sdktrace.NewTracerProvider(options...)
-	return &Recorder{
+	r := &Recorder{
 		cfg:      cfg,
 		store:    st,
 		logger:   logger,
@@ -135,7 +139,9 @@ func New(ctx context.Context, cfg Config, st Store, logger *slog.Logger) (*Recor
 		metrics:  instruments,
 		spans:    buffer,
 		now:      time.Now,
-	}, nil
+	}
+	r.prices.Store(cfg.Prices)
+	return r, nil
 }
 
 // Close flushes and shuts down the tracer and meter providers.
@@ -312,6 +318,28 @@ func (r *Recorder) RecordAuthRejected(ctx context.Context, reason string) {
 	r.metrics.recordAuthRejected(ctx, reason)
 }
 
+// priceFor prices one model call against the live table. Hot-reload swaps the
+// table while turns are running, so callers must not read the startup snapshot
+// in cfg.Prices; a nil table means "unpriced" and is handled by Cost.
+func (r *Recorder) priceFor(model string, usage Usage) (micros int64, currency, version string, priced bool) {
+	table := r.prices.Load()
+	micros, priced = table.Cost(model, usage)
+	if !priced {
+		return 0, "", "", false
+	}
+	return micros, table.Currency(), table.Version(), true
+}
+
+// SetPriceTable atomically replaces the price table used by all subsequent
+// Turn.summary() calls. This is the hot-reload path; previously started turns
+// that have not yet been flushed will see the new table.
+func (r *Recorder) SetPriceTable(pt *PriceTable) {
+	if r == nil {
+		return
+	}
+	r.prices.Store(pt)
+}
+
 func turnFrom(ctx context.Context) *Turn {
 	turn, _ := ctx.Value(turnKey{}).(*Turn)
 	return turn
@@ -402,7 +430,9 @@ func (t *Turn) summary() Summary {
 	}
 	// An unpriced turn still names the currency it would have been billed in.
 	if summary.Currency == "" {
-		summary.Currency = t.recorder.cfg.Prices.Currency()
+		if pt := t.recorder.prices.Load(); pt != nil {
+			summary.Currency = pt.Currency()
+		}
 	}
 	if summary.Currency == "" {
 		summary.Currency = DefaultCurrency

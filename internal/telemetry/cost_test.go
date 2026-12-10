@@ -148,3 +148,38 @@ func TestNewPriceTableValidatesEntries(t *testing.T) {
 		t.Fatalf("empty table = (%v, %v), want a usable CNY table", table, err)
 	}
 }
+
+// Hot reload replaces the table behind the recorder; every new call must be
+// priced with the live table, not the one captured at startup.
+func TestPriceForUsesLiveTable(t *testing.T) {
+	first := newTestTable(t)
+	second, err := NewPriceTable("USD", "2026-02", []PriceEntry{{
+		Name:           "deepseek-flash",
+		InputCacheHit:  0.5,
+		InputCacheMiss: 2,
+		Output:         8,
+	}})
+	if err != nil {
+		t.Fatalf("NewPriceTable: %v", err)
+	}
+	usage := Usage{Prompt: 1000, Cached: 0, Completion: 0, Total: 1000}
+
+	r := &Recorder{}
+	r.prices.Store(first)
+	micros, currency, version, priced := r.priceFor("deepseek-flash", usage)
+	if !priced || micros != 150 || currency != "CNY" || version != "2026-01" {
+		t.Fatalf("first table = (%d,%q,%q,%v), want (150,CNY,2026-01,true)", micros, currency, version, priced)
+	}
+
+	r.SetPriceTable(second)
+	micros, currency, version, priced = r.priceFor("deepseek-flash", usage)
+	if !priced || micros != 2000 || currency != "USD" || version != "2026-02" {
+		t.Fatalf("after reload = (%d,%q,%q,%v), want (2000,USD,2026-02,true)", micros, currency, version, priced)
+	}
+
+	// An empty table means "unpriced" rather than falling back to the old one.
+	r.SetPriceTable(nil)
+	if _, _, _, priced := r.priceFor("deepseek-flash", usage); priced {
+		t.Fatal("nil table still reported a price")
+	}
+}

@@ -242,10 +242,12 @@ func (t *Turn) finishModelCall(ctx context.Context, state *callState, usage Usag
 		attribute.Int("eino.total_tokens", usage.Total),
 	}
 	if status == "ok" {
-		if micros, priced := t.recorder.cfg.Prices.Cost(state.model, usage); priced {
+		// Read the live table: config hot-reload swaps it while turns run, so
+		// the startup snapshot in cfg.Prices would keep charging old prices.
+		if micros, currency, version, priced := t.recorder.priceFor(state.model, usage); priced {
 			call.CostMicros = &micros
-			call.Currency = t.recorder.cfg.Prices.Currency()
-			call.PriceVersion = t.recorder.cfg.Prices.Version()
+			call.Currency = currency
+			call.PriceVersion = version
 			attrs = append(attrs,
 				attribute.Int64(attrCostMicros, micros),
 				attribute.String(attrCurrency, call.Currency),

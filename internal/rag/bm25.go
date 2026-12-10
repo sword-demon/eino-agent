@@ -168,7 +168,10 @@ type BM25Index struct {
 	// termDocs maps each term to the docs containing it with their counts.
 	termDocs map[string]map[string]int
 	docLen   map[string]int
-	avgLen   float64
+	// totalDocLen is the running sum of docLen, kept in sync by add and
+	// remove so the average is O(1) per mutation instead of a full rescan.
+	totalDocLen int
+	avgLen      float64
 }
 
 // NewBM25Index returns an empty index.
@@ -182,9 +185,10 @@ func NewBM25Index() *BM25Index {
 // Add indexes one document under id. Re-adding an id replaces its previous
 // contribution, so callers can rebuild one doc without recreating the index.
 func (idx *BM25Index) Add(id, text string) {
-	idx.Remove(id)
+	idx.removeDoc(id)
 	tokens := Tokenize(text)
 	idx.docLen[id] = len(tokens)
+	idx.totalDocLen += len(tokens)
 
 	counts := make(map[string]int, len(tokens))
 	for _, token := range tokens {
@@ -199,34 +203,39 @@ func (idx *BM25Index) Add(id, text string) {
 		docs[id] = count
 	}
 
-	idx.recomputeAvgLen()
+	idx.updateAvgLen()
 }
 
 // Remove drops one document from the index.
 func (idx *BM25Index) Remove(id string) {
-	if _, ok := idx.docLen[id]; !ok {
+	idx.removeDoc(id)
+	idx.updateAvgLen()
+}
+
+// removeDoc removes id's postings and length contribution. Used as the shared
+// inner step of Remove and the replace path in Add, ensuring a re-added id
+// never counts its old length twice.
+func (idx *BM25Index) removeDoc(id string) {
+	length, ok := idx.docLen[id]
+	if !ok {
 		return
 	}
 	delete(idx.docLen, id)
+	idx.totalDocLen -= length
 	for term, docs := range idx.termDocs {
 		delete(docs, id)
 		if len(docs) == 0 {
 			delete(idx.termDocs, term)
 		}
 	}
-	idx.recomputeAvgLen()
 }
 
-func (idx *BM25Index) recomputeAvgLen() {
+func (idx *BM25Index) updateAvgLen() {
 	if len(idx.docLen) == 0 {
 		idx.avgLen = 0
 		return
 	}
-	total := 0
-	for _, length := range idx.docLen {
-		total += length
-	}
-	idx.avgLen = float64(total) / float64(len(idx.docLen))
+	idx.avgLen = float64(idx.totalDocLen) / float64(len(idx.docLen))
 }
 
 // Search scores every doc matching any query term and returns the topK

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/google/uuid"
@@ -84,7 +85,7 @@ type Service struct {
 	logger       *slog.Logger
 	historyLimit int
 	locks        *keyedLocker
-	quota        *QuotaGate // nil disables the quota check
+	quota        atomic.Pointer[QuotaGate] // nil pointer disables the quota check
 }
 
 const defaultHistoryLimit = 20
@@ -109,7 +110,7 @@ func New(st Store, chatter Chatter, logger *slog.Logger, historyLimit ...int) (*
 // SetQuotaGate installs the budget check applied at the start of every new
 // turn. A nil gate (the default) disables the check; see quota.go.
 func (s *Service) SetQuotaGate(gate *QuotaGate) {
-	s.quota = gate
+	s.quota.Store(gate)
 }
 
 // QuotaStatus snapshots one user's budget and usage for GET /api/quota. It is
@@ -117,7 +118,7 @@ func (s *Service) SetQuotaGate(gate *QuotaGate) {
 // already holds instead of wiring a second capability. Status cannot fail —
 // a failed ledger read reports zero usage (fail open, see quota.go).
 func (s *Service) QuotaStatus(ctx context.Context, userID string) QuotaStatus {
-	return s.quota.Status(ctx, defaultUserID(userID))
+	return s.quota.Load().Status(ctx, defaultUserID(userID))
 }
 
 // ChatInput is one user turn. ProjectPath is a workspace-validated absolute
@@ -224,7 +225,7 @@ func (s *Service) Chat(ctx context.Context, input ChatInput) (_ *ChatOutput, ret
 		return replay, nil
 	}
 
-	if err := s.quota.Check(ctx, defaultUserID(input.UserID)); err != nil {
+	if err := s.quota.Load().Check(ctx, defaultUserID(input.UserID)); err != nil {
 		return nil, err
 	}
 
@@ -483,7 +484,7 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 		return s.replayStream(ctx, replay, emit)
 	}
 
-	if err := s.quota.Check(ctx, defaultUserID(input.UserID)); err != nil {
+	if err := s.quota.Load().Check(ctx, defaultUserID(input.UserID)); err != nil {
 		return s.streamFailure(emit, err)
 	}
 
