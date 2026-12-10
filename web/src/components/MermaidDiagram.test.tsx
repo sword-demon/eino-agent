@@ -213,7 +213,7 @@ describe('MermaidDiagram 安全边界', () => {
     render(<MermaidDiagram source="xss" />)
     await screen.findByRole('img')
     // 没有任何 onclick 属性在 DOM 中执行
-    expect((window as Record<string, unknown>).__xss).toBeUndefined()
+    expect((window as unknown as Record<string, unknown>).__xss).toBeUndefined()
     expect(document.querySelector('[onclick]')).toBeNull()
   })
 

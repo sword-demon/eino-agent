@@ -51,6 +51,7 @@ export function App() {
   const sessionIdRef = useRef<string | null>(null)
   const contentRef = useRef('')
   const statusRef = useRef<string | null>(null)
+  const liveEventsRef = useRef<StreamEvent[]>([])
   const doneRef = useRef(false)
   const interruptRef = useRef<StreamEvent | null>(null)
   const abortRef = useRef<AbortController | null>(null)
@@ -122,20 +123,23 @@ export function App() {
         break
       case 'delta':
         contentRef.current += event.content ?? ''
-        setLive({ content: contentRef.current, status: statusRef.current })
+        setLive({ content: contentRef.current, status: statusRef.current, events: liveEventsRef.current })
         break
       case 'progress':
       case 'observe':
         statusRef.current = describeStatus(event)
-        setLive({ content: contentRef.current, status: statusRef.current })
+        liveEventsRef.current = [...liveEventsRef.current, event]
+        setLive({ content: contentRef.current, status: statusRef.current, events: liveEventsRef.current })
         break
       case 'tool_call':
         statusRef.current = `调用工具 ${event.name ?? ''}`.trim()
-        setLive({ content: contentRef.current, status: statusRef.current })
+        liveEventsRef.current = [...liveEventsRef.current, event]
+        setLive({ content: contentRef.current, status: statusRef.current, events: liveEventsRef.current })
         break
       case 'tool_result':
         statusRef.current = `工具 ${event.name ?? ''} 已返回`
-        setLive({ content: contentRef.current, status: statusRef.current })
+        liveEventsRef.current = [...liveEventsRef.current, event]
+        setLive({ content: contentRef.current, status: statusRef.current, events: liveEventsRef.current })
         break
       case 'interrupt':
         interruptRef.current = event
@@ -165,11 +169,14 @@ export function App() {
           content,
           render_events: [],
           created_at: new Date().toISOString(),
+          ...(event.usage ? { usage: event.usage } : {}),
+          ...(event.cost ? { cost: event.cost } : {}),
         },
       ])
     }
     contentRef.current = ''
     statusRef.current = null
+    liveEventsRef.current = []
     setLive(null)
     setInterrupt(null)
     interruptRef.current = null
@@ -187,6 +194,7 @@ export function App() {
     abortRef.current = null
     contentRef.current = ''
     statusRef.current = null
+    liveEventsRef.current = []
     doneRef.current = false
     interruptRef.current = null
     setPending(false)
@@ -205,7 +213,8 @@ export function App() {
     interruptRef.current = null
     contentRef.current = ''
     statusRef.current = null
-    setLive({ content: '', status: null })
+    liveEventsRef.current = []
+    setLive({ content: '', status: null, events: [] })
     setPending(true)
     setError(null)
     setStalled(false)
