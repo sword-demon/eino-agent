@@ -19,6 +19,7 @@ type ModelCall struct {
 	TraceID          string    `gorm:"type:text;not null"`
 	TurnID           string    `gorm:"type:text;not null;index:idx_model_calls_turn"`
 	SessionID        string    `gorm:"type:text;not null;index:idx_model_calls_session_started,priority:1"`
+	UserID           string    `gorm:"type:text;not null;default:'';index:idx_model_calls_user_started,priority:1"`
 	MessageID        *string   `gorm:"type:text"`
 	Agent            string    `gorm:"type:text;not null"`
 	Model            string    `gorm:"type:text;not null"`
@@ -31,7 +32,7 @@ type ModelCall struct {
 	PriceVersion     string    `gorm:"type:text;not null;default:''"`
 	Status           string    `gorm:"type:text;not null"`
 	ErrorMessage     string    `gorm:"type:text;not null;default:''"`
-	StartedAt        time.Time `gorm:"not null;index:idx_model_calls_session_started,priority:2;index:idx_model_calls_started"`
+	StartedAt        time.Time `gorm:"not null;index:idx_model_calls_session_started,priority:2;index:idx_model_calls_started;index:idx_model_calls_user_started,priority:2"`
 	DurationMS       int64     `gorm:"column:duration_ms;not null"`
 }
 
@@ -58,22 +59,26 @@ type Span struct {
 }
 
 // AggregateQuery selects one breakdown of model calls. GroupBy is model, agent
-// or session; zero From/To mean unbounded; SessionID narrows to one session.
-// To is inclusive: it comes from a user-supplied report range.
+// or session; zero From/To mean unbounded; SessionID narrows to one session and
+// UserID to one user (empty means all users). To is inclusive: it comes from a
+// user-supplied report range.
 type AggregateQuery struct {
 	GroupBy   string
 	From      time.Time
 	To        time.Time
 	SessionID string
+	UserID    string
 }
 
 // SumQuery folds model calls over a time window into one usage row. Zero
 // From/To mean unbounded, which is how the unbounded (period "none") quota
-// window is expressed. Unlike AggregateQuery, To is exclusive so a daily
-// window is the half-open [dayStart, dayEnd) and adjacent days do not overlap.
+// window is expressed. Empty UserID means all users; the quota always passes
+// one. Unlike AggregateQuery, To is exclusive so a daily window is the
+// half-open [dayStart, dayEnd) and adjacent days do not overlap.
 type SumQuery struct {
-	From time.Time
-	To   time.Time
+	From   time.Time
+	To     time.Time
+	UserID string
 }
 
 // UsageTotals is the raw usage the quota checks and the /api/quota status
@@ -303,6 +308,9 @@ func (s *Store) AggregateModelCalls(ctx context.Context, query AggregateQuery) (
 	if sessionID := strings.TrimSpace(query.SessionID); sessionID != "" {
 		db = db.Where("session_id = ?", sessionID)
 	}
+	if userID := strings.TrimSpace(query.UserID); userID != "" {
+		db = db.Where("user_id = ?", userID)
+	}
 
 	var rows []AggregateRow
 	if err := db.Scan(&rows).Error; err != nil {
@@ -326,6 +334,9 @@ func (s *Store) SumModelCallUsage(ctx context.Context, query SumQuery) (UsageTot
 	}
 	if !query.To.IsZero() {
 		db = db.Where("started_at < ?", query.To.UTC())
+	}
+	if userID := strings.TrimSpace(query.UserID); userID != "" {
+		db = db.Where("user_id = ?", userID)
 	}
 
 	var totals UsageTotals

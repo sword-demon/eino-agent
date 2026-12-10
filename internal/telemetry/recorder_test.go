@@ -114,7 +114,7 @@ func TestTraceIDForNonUUIDIsStable(t *testing.T) {
 func TestTurnUsesRequestIDAndRecordsModelCall(t *testing.T) {
 	recorder, captured := newTestRecorder(t, true)
 	ctx := WithTraceID(context.Background(), requestID)
-	ctx, turn := recorder.StartTurn(ctx, TurnAttrs{SessionID: "session-1", TurnID: "turn-1"})
+	ctx, turn := recorder.StartTurn(ctx, TurnAttrs{SessionID: "session-1", UserID: "user-1", TurnID: "turn-1"})
 	if turn == nil {
 		t.Fatal("StartTurn returned no turn")
 	}
@@ -138,6 +138,9 @@ func TestTurnUsesRequestIDAndRecordsModelCall(t *testing.T) {
 	}
 	if call.Agent != "compose" || call.Model != "test-model" || call.Status != "ok" {
 		t.Fatalf("call = %+v", call)
+	}
+	if call.UserID != "user-1" {
+		t.Fatalf("call user id = %q, want user-1", call.UserID)
 	}
 	if call.PromptTokens != 1000 || call.CachedTokens != 400 || call.CompletionTokens != 100 || call.TotalTokens != 1100 {
 		t.Fatalf("call tokens = %+v", call)

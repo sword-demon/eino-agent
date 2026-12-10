@@ -54,9 +54,9 @@ func newQuotaTestRouter(t *testing.T, chatModel *fakeModel, gate *conversation.Q
 	return handler, st
 }
 
-func quotaLedgerFunc(st *store.Store) func(ctx context.Context, from, to time.Time) (store.UsageTotals, error) {
-	return func(ctx context.Context, from, to time.Time) (store.UsageTotals, error) {
-		return st.SumModelCallUsage(ctx, store.SumQuery{From: from, To: to})
+func quotaLedgerFunc(st *store.Store) func(ctx context.Context, userID string, from, to time.Time) (store.UsageTotals, error) {
+	return func(ctx context.Context, userID string, from, to time.Time) (store.UsageTotals, error) {
+		return st.SumModelCallUsage(ctx, store.SumQuery{UserID: userID, From: from, To: to})
 	}
 }
 
@@ -67,6 +67,7 @@ func seedQuotaUsage(t *testing.T, st *store.Store, sessionID string, started tim
 		TraceID:          "trace-" + sessionID,
 		TurnID:           "turn-" + sessionID,
 		SessionID:        sessionID,
+		UserID:           conversation.DemoUserID,
 		Agent:            "compose",
 		Model:            "test-model",
 		PromptTokens:     int(tokens) * 6 / 10,
@@ -246,7 +247,7 @@ func TestChatRejectionCarriesQuotaEnvelope(t *testing.T) {
 	if err := json.Unmarshal(envelope.Data, &payload); err != nil {
 		t.Fatalf("decode quota payload %q: %v", string(envelope.Data), err)
 	}
-	if payload.Scope != "global" || payload.Period != "none" {
+	if payload.Scope != "user" || payload.Period != "none" {
 		t.Fatalf("payload = %+v", payload)
 	}
 	if payload.Token == nil || payload.Token.Limit != 1500 || payload.Token.Observed != 2000 {

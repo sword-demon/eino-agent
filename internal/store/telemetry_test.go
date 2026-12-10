@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -328,6 +329,89 @@ func TestSumModelCallUsageWindow(t *testing.T) {
 	}
 	if single.TotalTokens != 1100 || single.CostMicros != 160 || single.ModelCalls != 1 {
 		t.Fatalf("single row = %+v, want one 1100-token priced call", single)
+	}
+}
+
+func TestUsageFiltersByUser(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	a := newModelCall("a-1", "turn-a", "session-a", "compose", "m", base)
+	a.UserID = "user-a"
+	b := newModelCall("b-1", "turn-b", "session-b", "compose", "m", base.Add(time.Second))
+	b.UserID = "user-b"
+	if err := st.SaveTelemetry(ctx, []ModelCall{a, b}, nil); err != nil {
+		t.Fatalf("SaveTelemetry: %v", err)
+	}
+
+	for _, tc := range []struct {
+		user string
+		want int64
+	}{
+		{"user-a", 1},
+		{"user-b", 1},
+		{"user-c", 0},
+		{"", 2}, // an empty filter means all users
+	} {
+		sum, err := st.SumModelCallUsage(ctx, SumQuery{UserID: tc.user})
+		if err != nil {
+			t.Fatalf("SumModelCallUsage(%q): %v", tc.user, err)
+		}
+		if sum.ModelCalls != tc.want {
+			t.Fatalf("SumModelCallUsage(%q) calls = %d, want %d", tc.user, sum.ModelCalls, tc.want)
+		}
+		rows, err := st.AggregateModelCalls(ctx, AggregateQuery{GroupBy: "model", UserID: tc.user})
+		if err != nil {
+			t.Fatalf("AggregateModelCalls(%q): %v", tc.user, err)
+		}
+		var calls int64
+		for _, row := range rows {
+			calls += row.ModelCalls
+		}
+		if calls != tc.want {
+			t.Fatalf("AggregateModelCalls(%q) calls = %d, want %d", tc.user, calls, tc.want)
+		}
+	}
+}
+
+func TestOpenBackfillsModelCallUserID(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "agent.db")
+
+	st, err := Open(path, time.Second)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	session, err := st.CreateSession(ctx, "user-1", "")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	// A pre-P9 row only knew its session; reopening must fill user_id.
+	legacy := newModelCall("legacy-1", "turn-1", session.ID, "compose", "m", time.Now().UTC())
+	legacy.UserID = ""
+	if err := st.SaveTelemetry(ctx, []ModelCall{legacy}, nil); err != nil {
+		t.Fatalf("SaveTelemetry: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(path, time.Second)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	got, err := reopened.SumModelCallUsage(ctx, SumQuery{UserID: "user-1"})
+	if err != nil {
+		t.Fatalf("SumModelCallUsage: %v", err)
+	}
+	if got.ModelCalls != 1 {
+		t.Fatalf("backfilled calls = %d, want 1", got.ModelCalls)
 	}
 }
 

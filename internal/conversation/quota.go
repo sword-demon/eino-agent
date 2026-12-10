@@ -16,9 +16,9 @@ import (
 // budget. Use errors.As with *QuotaExceededError for the details.
 var ErrQuotaExceeded = errors.New("quota exceeded")
 
-// QuotaScope is the single quota domain of this single-user service: the
-// global ledger (spec D2). Multi-user quotas would widen this later.
-const QuotaScope = "global"
+// QuotaScope labels the budget domain. Limits apply per user (P9): one user
+// exhausting a budget never rejects another user's turn.
+const QuotaScope = "user"
 
 // QuotaStatus is the GET /api/quota snapshot: the configured budget, the
 // window's observed usage, and what is left. A disabled quota reports
@@ -33,9 +33,10 @@ type QuotaStatus struct {
 	ResetAt         *time.Time
 }
 
-// UsageFunc aggregates the model-call ledger over [from, to). Zero from/to
-// mean unbounded. It is the seam that keeps the gate free of store details.
-type UsageFunc func(ctx context.Context, from, to time.Time) (store.UsageTotals, error)
+// UsageFunc aggregates one user's model-call ledger over [from, to). Zero
+// from/to mean unbounded. It is the seam that keeps the gate free of store
+// details.
+type UsageFunc func(ctx context.Context, userID string, from, to time.Time) (store.UsageTotals, error)
 
 // QuotaDimension is one exceeded quota dimension: the configured limit and
 // what the ledger already shows.
@@ -111,9 +112,10 @@ func NewQuotaGate(opts QuotaOptions) *QuotaGate {
 	}
 }
 
-// Check rejects the turn when either dimension is over its limit. Errors from
-// the usage source are logged and swallowed: the turn proceeds (fail open).
-func (g *QuotaGate) Check(ctx context.Context) error {
+// Check rejects the user's turn when either dimension is over its limit.
+// Errors from the usage source are logged and swallowed: the turn proceeds
+// (fail open).
+func (g *QuotaGate) Check(ctx context.Context, userID string) error {
 	if g == nil || (g.tokenLimit == 0 && g.costLimitMicros == 0) {
 		return nil
 	}
@@ -121,7 +123,7 @@ func (g *QuotaGate) Check(ctx context.Context) error {
 		return nil
 	}
 	from, to, resetAt := g.window(g.nowOrNow())
-	totals, err := g.usage(ctx, from, to)
+	totals, err := g.usage(ctx, userID, from, to)
 	if err != nil {
 		g.logger.Warn("quota check failed; failing open", "error", err, "period", g.period)
 		return nil
@@ -167,16 +169,16 @@ func (g *QuotaGate) window(now time.Time) (time.Time, time.Time, *time.Time) {
 	return dayStart, dayEnd, &dayEnd
 }
 
-// Status snapshots the current window's usage and remaining budget for
+// Status snapshots the user's current window usage and remaining budget for
 // GET /api/quota. A disabled gate (or one without a usage source) reports
 // Enabled=false. Usage-source errors fail open here too: the status endpoint
 // then shows zero observed usage rather than a 500.
-func (g *QuotaGate) Status(ctx context.Context) QuotaStatus {
+func (g *QuotaGate) Status(ctx context.Context, userID string) QuotaStatus {
 	if g == nil || g.usage == nil || (g.tokenLimit == 0 && g.costLimitMicros == 0) {
 		return QuotaStatus{Enabled: false}
 	}
 	from, to, resetAt := g.window(g.nowOrNow())
-	totals, err := g.usage(ctx, from, to)
+	totals, err := g.usage(ctx, userID, from, to)
 	if err != nil {
 		g.logger.Warn("quota status failed; reporting zero usage", "error", err, "period", g.period)
 		totals = store.UsageTotals{}

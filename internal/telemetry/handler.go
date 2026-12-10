@@ -223,6 +223,7 @@ func (t *Turn) finishModelCall(ctx context.Context, state *callState, usage Usag
 		TraceID:          t.traceID,
 		TurnID:           t.turnID,
 		SessionID:        t.sessionID,
+		UserID:           t.userID,
 		Agent:            state.agent,
 		Model:            state.model,
 		PromptTokens:     usage.Prompt,

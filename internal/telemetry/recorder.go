@@ -64,9 +64,11 @@ type Recorder struct {
 	now      func() time.Time
 }
 
-// TurnAttrs identifies the turn being traced.
+// TurnAttrs identifies the turn being traced. UserID is copied onto every
+// model-call record so per-user quotas and cost reports can filter the ledger.
 type TurnAttrs struct {
 	SessionID   string
+	UserID      string
 	TurnID      string
 	ProjectPath string
 }
@@ -188,6 +190,7 @@ func (r *Recorder) StartTurn(ctx context.Context, attrs TurnAttrs) (context.Cont
 		traceID:   span.SpanContext().TraceID().String(),
 		turnID:    attrs.TurnID,
 		sessionID: attrs.SessionID,
+		userID:    attrs.UserID,
 		span:      span,
 		httpState: httpStateFrom(ctx),
 		started:   r.now(),
@@ -303,6 +306,7 @@ type Turn struct {
 	traceID   string
 	turnID    string
 	sessionID string
+	userID    string
 	span      trace.Span
 	// httpState is the request's root span; the middleware ends and persists it
 	// after the response, once the final status is known. Nil for non-HTTP runs

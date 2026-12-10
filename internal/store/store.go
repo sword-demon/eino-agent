@@ -160,6 +160,13 @@ func Open(path string, busyTimeout time.Duration) (*Store, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("sqlite path %q: migrate schema: %w", path, err)
 	}
+	// Rows written before model_calls.user_id existed (P9) take their session
+	// owner. Idempotent: only empty ids are touched, so this also repairs rows
+	// whose session was missing at write time once the session exists.
+	if err := db.Exec(`UPDATE model_calls SET user_id = COALESCE((SELECT user_id FROM sessions WHERE sessions.id = model_calls.session_id), '') WHERE user_id = ''`).Error; err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("sqlite path %q: backfill model call users: %w", path, err)
+	}
 	return &Store{db: db}, nil
 }
 

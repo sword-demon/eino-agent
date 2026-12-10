@@ -19,8 +19,8 @@ func seedModelCalls(t *testing.T, st *store.Store, calls ...store.ModelCall) {
 }
 
 func quotaLedger(st *store.Store) UsageFunc {
-	return func(ctx context.Context, from, to time.Time) (store.UsageTotals, error) {
-		return st.SumModelCallUsage(ctx, store.SumQuery{From: from, To: to})
+	return func(ctx context.Context, userID string, from, to time.Time) (store.UsageTotals, error) {
+		return st.SumModelCallUsage(ctx, store.SumQuery{UserID: userID, From: from, To: to})
 	}
 }
 
@@ -30,6 +30,7 @@ func quotaCall(id, sessionID string, started time.Time, costMicros *int64) store
 		TraceID:          "trace-" + id,
 		TurnID:           "turn-" + id,
 		SessionID:        sessionID,
+		UserID:           DemoUserID,
 		Agent:            "compose",
 		Model:            "test-model",
 		PromptTokens:     600,
@@ -139,7 +140,7 @@ func TestQuotaGateFailureFailsOpenEndToEnd(t *testing.T) {
 	gate := NewQuotaGate(QuotaOptions{
 		TokenLimit: 1,
 		Period:     "none",
-		Usage: func(ctx context.Context, from, to time.Time) (store.UsageTotals, error) {
+		Usage: func(ctx context.Context, userID string, from, to time.Time) (store.UsageTotals, error) {
 			return store.UsageTotals{}, errors.New("db down")
 		},
 	})

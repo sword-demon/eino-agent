@@ -112,12 +112,12 @@ func (s *Service) SetQuotaGate(gate *QuotaGate) {
 	s.quota = gate
 }
 
-// QuotaStatus snapshots the current budget and usage for GET /api/quota. It is
+// QuotaStatus snapshots one user's budget and usage for GET /api/quota. It is
 // part of the ChatService surface: the HTTP layer type-asserts the service it
 // already holds instead of wiring a second capability. Status cannot fail —
 // a failed ledger read reports zero usage (fail open, see quota.go).
-func (s *Service) QuotaStatus(ctx context.Context) QuotaStatus {
-	return s.quota.Status(ctx)
+func (s *Service) QuotaStatus(ctx context.Context, userID string) QuotaStatus {
+	return s.quota.Status(ctx, defaultUserID(userID))
 }
 
 // ChatInput is one user turn. ProjectPath is a workspace-validated absolute
@@ -224,7 +224,7 @@ func (s *Service) Chat(ctx context.Context, input ChatInput) (_ *ChatOutput, ret
 		return replay, nil
 	}
 
-	if err := s.quota.Check(ctx); err != nil {
+	if err := s.quota.Check(ctx, defaultUserID(input.UserID)); err != nil {
 		return nil, err
 	}
 
@@ -483,7 +483,7 @@ func (s *Service) ChatStream(ctx context.Context, input ChatInput, emit StreamSi
 		return s.replayStream(ctx, replay, emit)
 	}
 
-	if err := s.quota.Check(ctx); err != nil {
+	if err := s.quota.Check(ctx, defaultUserID(input.UserID)); err != nil {
 		return s.streamFailure(emit, err)
 	}
 
@@ -1130,6 +1130,7 @@ func usageOf(summary telemetry.Summary) TurnUsage {
 func (s *Service) startTurn(ctx context.Context, runCtx context.Context, session *store.Session, turnID string) (context.Context, *turnFlusher) {
 	runCtx, _ = telemetry.RecorderFrom(ctx).StartTurn(runCtx, telemetry.TurnAttrs{
 		SessionID:   session.ID,
+		UserID:      session.UserID,
 		TurnID:      turnID,
 		ProjectPath: session.ProjectPath,
 	})

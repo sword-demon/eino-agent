@@ -314,8 +314,8 @@ func run() error {
 			TokenLimit:      cfg.Quota.TokenLimit,
 			CostLimitMicros: cfg.Quota.CostLimitMicros,
 			Period:          cfg.Quota.Period,
-			Usage: func(ctx context.Context, from, to time.Time) (store.UsageTotals, error) {
-				return st.SumModelCallUsage(ctx, store.SumQuery{From: from, To: to})
+			Usage: func(ctx context.Context, userID string, from, to time.Time) (store.UsageTotals, error) {
+				return st.SumModelCallUsage(ctx, store.SumQuery{UserID: userID, From: from, To: to})
 			},
 			Logger: logger,
 		}))

@@ -17,7 +17,7 @@ import (
 // the router type-asserts the chat service it already holds instead of wiring
 // a second capability.
 type quotaSource interface {
-	QuotaStatus(ctx context.Context) conversation.QuotaStatus
+	QuotaStatus(ctx context.Context, userID string) conversation.QuotaStatus
 }
 
 func (h *handler) quotaStatus(c *gin.Context) {
@@ -26,7 +26,7 @@ func (h *handler) quotaStatus(c *gin.Context) {
 		c.JSON(http.StatusOK, dto.Error(dto.CodeInternal, "internal server error", traceID(c)))
 		return
 	}
-	c.JSON(http.StatusOK, dto.OK(quotaStatusDTO(h.chat.(quotaSource).QuotaStatus(c.Request.Context())), traceID(c)))
+	c.JSON(http.StatusOK, dto.OK(quotaStatusDTO(h.chat.(quotaSource).QuotaStatus(c.Request.Context(), requestUserID(c))), traceID(c)))
 }
 
 // quotaStatusDTO converts the conversation-layer status into the wire shape.

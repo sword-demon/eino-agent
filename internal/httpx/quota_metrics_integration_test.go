@@ -77,7 +77,7 @@ func overLimitGate(logger *slog.Logger) *conversation.QuotaGate {
 	return conversation.NewQuotaGate(conversation.QuotaOptions{
 		TokenLimit: 100,
 		Period:     "daily",
-		Usage: func(ctx context.Context, from, to time.Time) (store.UsageTotals, error) {
+		Usage: func(ctx context.Context, userID string, from, to time.Time) (store.UsageTotals, error) {
 			return store.UsageTotals{TotalTokens: 200, ModelCalls: 1}, nil
 		},
 		Logger: logger,
@@ -94,7 +94,7 @@ func TestQuotaRejectionIncrementsMetric(t *testing.T) {
 	}
 
 	body := scrapeMetrics(t, handler)
-	requireMetricValue(t, body, `quota_rejected_total{scope="global"}`, "1")
+	requireMetricValue(t, body, `quota_rejected_total{scope="user"}`, "1")
 }
 
 func TestQuotaRejectionLogsDetails(t *testing.T) {
@@ -107,7 +107,7 @@ func TestQuotaRejectionLogsDetails(t *testing.T) {
 
 	text := logs.String()
 	for _, want := range []string{
-		"quota exceeded", `scope=global`, `period=daily`,
+		"quota exceeded", `scope=user`, `period=daily`,
 		`token_observed=200`, `token_limit=100`, `reset_at=`,
 	} {
 		if !strings.Contains(text, want) {
