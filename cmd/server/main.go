@@ -345,6 +345,19 @@ func run() error {
 		}
 		logger.Info("auth enabled")
 	}
+
+	// Event router (front desk). Off by default: while disabled nothing is
+	// built and the service behaves exactly as without the feature.
+	var eventsHandler http.Handler
+	if cfg.Router.Enabled {
+		handler, closeEvents, err := assembleRouter(cfg.Router, logger, chatModel, subAgentTools)
+		if err != nil {
+			return fmt.Errorf("build event router: %w", err)
+		}
+		defer closeEvents()
+		eventsHandler = handler
+	}
+
 	router, rateLimitUpdater := httpx.NewRouter(httpx.Deps{
 		Chat:          service,
 		Sessions:      service,
@@ -375,6 +388,7 @@ func run() error {
 		RAG:         ragPipeline,
 		MCP:         mcpStatus,
 		Skills:      skillStatus,
+		Events:      eventsHandler,
 		Recorder:    recorder,
 		Telemetry:   st,
 	})

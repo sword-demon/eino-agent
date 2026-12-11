@@ -28,7 +28,7 @@ type ChatService interface {
 // SessionService is the application capability behind the session endpoints.
 type SessionService interface {
 	ListSessions(ctx context.Context, userID string, limit, offset int) (conversation.SessionPage, error)
-	GetSession(ctx context.Context, userID, id string) (*store.Session, error)
+	GetSession(ctx context.Context, userID, id string) (conversation.Session, error)
 	ListMessages(ctx context.Context, userID, id string, limit, offset int) (conversation.MessagePage, error)
 	DeleteSession(ctx context.Context, userID, id string) error
 }
@@ -74,6 +74,10 @@ type Deps struct {
 	// Skills mounts GET /api/skills. When nil the endpoint is not registered
 	// (404) — the skills feature is off without scanned skills.
 	Skills skillLister
+	// Events mounts POST /api/events/{channel}, the inbound webhook gateway for
+	// the event router. When nil the route does not exist (404) — the router
+	// feature is off unless router.enabled is set.
+	Events http.Handler
 }
 
 type handler struct {
@@ -189,6 +193,7 @@ func NewRouter(deps Deps) (http.Handler, RateLimitUpdater) {
 	if deps.Skills != nil {
 		router.GET("/api/skills", h.skills)
 	}
+	mountEvents(router, deps.Events)
 	return router, &rateLimitUpdaterImpl{ip: ipLimiter, user: userLimiter}
 }
 

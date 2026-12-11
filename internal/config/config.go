@@ -50,6 +50,7 @@ type Config struct {
 	Telemetry TelemetryConfig `mapstructure:"telemetry"`
 	Pricing   PricingConfig   `mapstructure:"pricing"`
 	Logging   LoggingConfig   `mapstructure:"logging"`
+	Router    RouterConfig    `mapstructure:"router"`
 }
 
 // EmbeddingConfig configures the optional embedding backend used by RAG.
@@ -227,6 +228,27 @@ type LoggingConfig struct {
 	Format string `mapstructure:"format"`
 }
 
+// RouterConfig enables the event router (the front desk: channels in, tasks
+// dispatched to workers out). It is off by default; while disabled nothing is
+// wired and the service behaves exactly as without the feature.
+//
+// Every channel secret is required for its channel to accept deliveries at all:
+// an unconfigured secret rejects rather than accepts, so enabling the router
+// without secrets cannot expose an open webhook.
+type RouterConfig struct {
+	Enabled     bool   `mapstructure:"enabled"`
+	MaxParallel int    `mapstructure:"max_parallel"`
+	MaxAttempts int    `mapstructure:"max_attempts"`
+	IMSecret    string `mapstructure:"im_secret"`
+	// GitHubSecret verifies X-Hub-Signature-256; GitHubSecret must match the
+	// webhook secret configured on the repository.
+	GitHubSecret string `mapstructure:"github_secret"`
+	EmailSecret  string `mapstructure:"email_secret"`
+	// NotifyURL, when set, receives a POST per finished task so results can be
+	// pushed back to the channel that raised the event.
+	NotifyURL string `mapstructure:"notify_url"`
+}
+
 // Load resolves configuration from defaults, an optional YAML file, and
 // environment variables, in that order. .env is loaded first when present.
 // The full runtime configuration is validated.
@@ -346,6 +368,13 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("telemetry.retention_days", 30)
 	v.SetDefault("telemetry.otlp_trace_endpoint", "")
 	v.SetDefault("pricing.currency", "CNY")
+	v.SetDefault("router.enabled", false)
+	v.SetDefault("router.max_parallel", 4)
+	v.SetDefault("router.max_attempts", 3)
+	v.SetDefault("router.im_secret", "")
+	v.SetDefault("router.github_secret", "")
+	v.SetDefault("router.email_secret", "")
+	v.SetDefault("router.notify_url", "")
 	v.SetDefault("logging.level", "info")
 	v.SetDefault("logging.format", "json")
 }
@@ -402,9 +431,32 @@ func applyEnv(cfg *Config) error {
 	if value, ok := os.LookupEnv("HTTP_ALLOWED_HOSTS"); ok {
 		cfg.Tools.HTTPAllowedHosts = splitList(value)
 	}
+	// Router secrets arrive through the environment like every other secret;
+	// the YAML file stays free of them.
+	if value, ok := os.LookupEnv("ROUTER_IM_SECRET"); ok {
+		cfg.Router.IMSecret = value
+	}
+	if value, ok := os.LookupEnv("ROUTER_GITHUB_SECRET"); ok {
+		cfg.Router.GitHubSecret = value
+	}
+	if value, ok := os.LookupEnv("ROUTER_EMAIL_SECRET"); ok {
+		cfg.Router.EmailSecret = value
+	}
+	if value, ok := os.LookupEnv("ROUTER_NOTIFY_URL"); ok {
+		cfg.Router.NotifyURL = value
+	}
 
 	var err error
 	if cfg.Auth.Enabled, err = envBool("AUTH_ENABLED", cfg.Auth.Enabled); err != nil {
+		return err
+	}
+	if cfg.Router.Enabled, err = envBool("ROUTER_ENABLED", cfg.Router.Enabled); err != nil {
+		return err
+	}
+	if cfg.Router.MaxParallel, err = envInt("ROUTER_MAX_PARALLEL", cfg.Router.MaxParallel); err != nil {
+		return err
+	}
+	if cfg.Router.MaxAttempts, err = envInt("ROUTER_MAX_ATTEMPTS", cfg.Router.MaxAttempts); err != nil {
 		return err
 	}
 	if cfg.RateLimit.Enabled, err = envBool("RATE_LIMIT_ENABLED", cfg.RateLimit.Enabled); err != nil {
@@ -757,6 +809,21 @@ func (c *Config) Validate() error {
 	case "text", "json":
 	default:
 		return fmt.Errorf("logging format %q must be text or json", c.Logging.Format)
+	}
+	// A disabled router ignores its numeric fields entirely: the feature is off,
+	// so a stale value in the file must not block startup.
+	if c.Router.Enabled {
+		if c.Router.MaxParallel < 0 {
+			return errors.New("router max_parallel must not be negative")
+		}
+		if c.Router.MaxAttempts < 0 {
+			return errors.New("router max_attempts must not be negative")
+		}
+		if strings.TrimSpace(c.Router.NotifyURL) != "" {
+			if _, err := url.Parse(c.Router.NotifyURL); err != nil {
+				return fmt.Errorf("router notify_url: %w", err)
+			}
+		}
 	}
 	return nil
 }

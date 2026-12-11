@@ -32,6 +32,26 @@ var authPublicPaths = map[string]bool{
 	"/metrics":     true,
 }
 
+// authPublicPrefixes are path subtrees exempt from bearer authentication. The
+// inbound webhook gateway lives here because an external provider cannot hold a
+// token; each channel authenticates its delivery with its own HMAC signature.
+// The endpoint is still rate-limited by the IP bucket in front of this
+// middleware.
+var authPublicPrefixes = []string{"/api/events/"}
+
+// isAuthPublic reports whether path skips bearer authentication.
+func isAuthPublic(path string) bool {
+	if authPublicPaths[path] {
+		return true
+	}
+	for _, prefix := range authPublicPrefixes {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // authMiddleware rejects requests without a valid, unrevoked bearer token. It
 // is only installed when a verifier is configured (router.go). It answers only
 // "who are you" (401); resource ownership stays in the handlers (403 or not
@@ -42,7 +62,7 @@ var authPublicPaths = map[string]bool{
 // a 500, never a pass: failing open would silently re-enable revoked tokens.
 func authMiddleware(verifier *auth.Verifier, revocations RevocationChecker, recorder *telemetry.Recorder, logger *slog.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if c.Request.Method == http.MethodOptions || authPublicPaths[c.Request.URL.Path] {
+		if c.Request.Method == http.MethodOptions || isAuthPublic(c.Request.URL.Path) {
 			c.Next()
 			return
 		}

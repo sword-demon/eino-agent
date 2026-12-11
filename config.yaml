@@ -126,3 +126,21 @@ pricing:
 logging:
   level: "info"
   format: "json"
+
+router:
+  # 事件路由（前台）：接收 IM / GitHub / 邮件事件，维护共享上下文，把任务分派给
+  # Worker 执行。默认关闭，关闭时 /api/events/{channel} 不存在，系统行为与无此功能一致。
+  enabled: false
+  # 并行执行的 Worker 数，<=0 取默认 4。
+  max_parallel: 4
+  # 单个任务的最大尝试次数（含首次），<=0 取默认 3。
+  max_attempts: 3
+  # 渠道签名密钥只从环境变量读取（ROUTER_IM_SECRET / ROUTER_GITHUB_SECRET /
+  # ROUTER_EMAIL_SECRET）。未配置密钥的渠道会拒绝所有请求，而不是放行。
+  # GitHub 渠道校验 X-Hub-Signature-256，需与仓库 webhook 的 secret 一致。
+  im_secret: ""
+  github_secret: ""
+  email_secret: ""
+  # 留空表示不回推结果；填 http(s) 地址则每个任务结束时 POST 一条
+  # {"channel": "...", "text": "..."}。例：http://127.0.0.1:9001/hooks/result
+  notify_url: ""
