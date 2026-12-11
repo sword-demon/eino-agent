@@ -52,6 +52,7 @@ type Config struct {
 	Logging   LoggingConfig   `mapstructure:"logging"`
 	Router    RouterConfig    `mapstructure:"router"`
 	Harness   HarnessConfig   `mapstructure:"harness"`
+	Guard     GuardConfig     `mapstructure:"guard"`
 }
 
 // EmbeddingConfig configures the optional embedding backend used by RAG.
@@ -325,6 +326,29 @@ type RouterConfig struct {
 	TriageWhitelist []string `mapstructure:"triage_whitelist"`
 }
 
+// GuardConfig holds the hard constraints: the permission fence, the sandbox profile and
+// the per-session budget cap. None of them can be overridden by a task.
+type GuardConfig struct {
+	Enabled bool `mapstructure:"enabled"`
+	// SandboxIsolation is the execution boundary ("container", "microvm", "process").
+	// An empty value takes the built-in container profile.
+	SandboxIsolation string `mapstructure:"sandbox_isolation"`
+	// SandboxNetwork allows outbound traffic inside the sandbox; the egress allowlist
+	// still applies.
+	SandboxNetwork bool `mapstructure:"sandbox_network"`
+	// SandboxWriteRoots are the only writable paths inside the sandbox.
+	SandboxWriteRoots []string `mapstructure:"sandbox_write_roots"`
+	// SandboxReadOnlyBinds are host paths mounted read-only.
+	SandboxReadOnlyBinds []string `mapstructure:"sandbox_read_only_binds"`
+	// SessionTokenCap and SessionCostCapMicros are the hard per-session ceilings. A
+	// zero value disables that dimension. Exceeding either aborts the session; there is
+	// no degraded mode.
+	SessionTokenCap      int64 `mapstructure:"session_token_cap"`
+	SessionCostCapMicros int64 `mapstructure:"session_cost_cap_micros"`
+	// FenceTTLMinutes bounds how long a permission grant lives (default 60).
+	FenceTTLMinutes int `mapstructure:"fence_ttl_minutes"`
+}
+
 // HarnessConfig turns on storage-compute separation, long-horizon memory and the
 // external watchdog. Off by default: none of it is needed for an interactive service.
 type HarnessConfig struct {
@@ -509,6 +533,14 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("harness.watchdog_interval_seconds", 30)
 	v.SetDefault("harness.watchdog_stall_seconds", 600)
 	v.SetDefault("harness.watchdog_max_recoveries", 3)
+	v.SetDefault("guard.enabled", true)
+	v.SetDefault("guard.sandbox_isolation", "container")
+	v.SetDefault("guard.sandbox_network", false)
+	v.SetDefault("guard.sandbox_write_roots", []string{"/workspace"})
+	v.SetDefault("guard.sandbox_read_only_binds", []string{})
+	v.SetDefault("guard.session_token_cap", 0)
+	v.SetDefault("guard.session_cost_cap_micros", 0)
+	v.SetDefault("guard.fence_ttl_minutes", 60)
 	v.SetDefault("logging.level", "info")
 	v.SetDefault("logging.format", "json")
 }
@@ -672,6 +704,21 @@ func applyEnv(cfg *Config) error {
 		return err
 	}
 	if cfg.Harness.WatchdogMaxRecoveries, err = envInt("HARNESS_WATCHDOG_MAX_RECOVERIES", cfg.Harness.WatchdogMaxRecoveries); err != nil {
+		return err
+	}
+	if cfg.Guard.Enabled, err = envBool("GUARD_ENABLED", cfg.Guard.Enabled); err != nil {
+		return err
+	}
+	if value, ok := os.LookupEnv("GUARD_SANDBOX_ISOLATION"); ok {
+		cfg.Guard.SandboxIsolation = value
+	}
+	if cfg.Guard.SandboxNetwork, err = envBool("GUARD_SANDBOX_NETWORK", cfg.Guard.SandboxNetwork); err != nil {
+		return err
+	}
+	if cfg.Guard.SessionTokenCap, err = envInt64("GUARD_SESSION_TOKEN_CAP", cfg.Guard.SessionTokenCap); err != nil {
+		return err
+	}
+	if cfg.Guard.SessionCostCapMicros, err = envInt64("GUARD_SESSION_COST_CAP_MICROS", cfg.Guard.SessionCostCapMicros); err != nil {
 		return err
 	}
 	if cfg.RateLimit.Enabled, err = envBool("RATE_LIMIT_ENABLED", cfg.RateLimit.Enabled); err != nil {

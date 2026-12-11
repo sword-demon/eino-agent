@@ -384,6 +384,17 @@ func run() error {
 		routerForWatchdog = eventsRouter
 	}
 
+	// Hard constraints and their inventory. The catalog is built from what is actually
+	// enabled, so it cannot claim a protection the deployment does not have.
+	controlCatalog, err := buildControlCatalog(cfg)
+	if err != nil {
+		return fmt.Errorf("build control catalog: %w", err)
+	}
+	logControlInventory(controlCatalog, logger)
+	if _, err := buildSandboxProfile(cfg.Guard); err != nil {
+		return fmt.Errorf("invalid sandbox profile: %w", err)
+	}
+
 	// Harness + watchdog: durable session state, device execution and an external
 	// control loop. Off unless enabled; nothing here changes the interactive path.
 	if cfg.Harness.Enabled {

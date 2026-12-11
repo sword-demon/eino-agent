@@ -214,3 +214,20 @@ harness:
   watchdog_interval_seconds: 30
   watchdog_stall_seconds: 600
   watchdog_max_recoveries: 3
+
+guard:
+  # 安全护栏：三道硬约束。全部不可由任务本身修改。
+  enabled: true
+  # 执行环境默认隔离。可选 container / microvm / process；"none" 会被拒绝。
+  sandbox_isolation: container
+  # 沙箱内是否允许出网（仍受 egress 白名单约束）。
+  sandbox_network: false
+  # 沙箱内唯一可写路径；read_only_binds 是只读挂载的宿主路径。
+  sandbox_write_roots: ["/workspace"]
+  sandbox_read_only_binds: []
+  # 单会话硬上限：任一维度超限立即中止，没有降级模式。0 表示该维度不限制。
+  session_token_cap: 0
+  session_cost_cap_micros: 0
+  # 权限授予的有效期（分钟）。到期即失效，避免遗留的宽授权长期存在。
+  fence_ttl_minutes: 60
+
