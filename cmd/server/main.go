@@ -28,6 +28,7 @@ import (
 	"eino-agent/internal/mcp"
 	"eino-agent/internal/rag"
 	"eino-agent/internal/report"
+	"eino-agent/internal/router"
 	"eino-agent/internal/skill"
 	"eino-agent/internal/store"
 	"eino-agent/internal/telemetry"
@@ -167,9 +168,24 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("build http tool: %w", err)
 	}
-	mainTools := make([]einoTool.BaseTool, 0, len(workspaceTools)+2)
+	mainTools := make([]einoTool.BaseTool, 0, len(workspaceTools)+4)
 	mainTools = append(mainTools, workspaceTools...)
 	mainTools = append(mainTools, terminalTool, httpTool)
+
+	// The async layer is built here, before the agent, so the interactive agent
+	// can offer async_start: a user must be able to fire a long job and keep
+	// talking instead of waiting for the turn to finish. The pool and router it
+	// dispatches through are assembled later; the layer is bound to them then,
+	// and no job can start before the gateway is reachable.
+	var asyncLayer *asyncStack
+	if cfg.Router.Enabled {
+		asyncLayer = newAsyncStack(logger)
+		asyncTools, err := asyncLayer.tools()
+		if err != nil {
+			return fmt.Errorf("build async tools: %w", err)
+		}
+		mainTools = append(mainTools, asyncTools...)
+	}
 
 	// RAG wiring: without an embedding key the retriever degrades to pure
 	// BM25 (explicit, logged — not silent).
@@ -348,14 +364,34 @@ func run() error {
 
 	// Event router (front desk). Off by default: while disabled nothing is
 	// built and the service behaves exactly as without the feature.
-	var eventsHandler http.Handler
+	var eventsHandler, eventStatusHandler http.Handler
+	var routerForWatchdog *router.Router
 	if cfg.Router.Enabled {
-		handler, closeEvents, err := assembleRouter(cfg.Router, logger, chatModel, subAgentTools)
+		handler, statusHandler, eventsRouter, closeEvents, err := assembleRouter(
+			cfg.Router, logger, chatModel, subAgentTools, asyncLayer,
+			routerEmbedder(embedder), cfg.DeepSeek.Model,
+		)
 		if err != nil {
 			return fmt.Errorf("build event router: %w", err)
 		}
 		defer closeEvents()
+		// Asynchronous results belong in the conversation that asked for them,
+		// not only in an outbound webhook: the next turn has to be able to read
+		// them as history.
+		asyncLayer.bindSession(service)
 		eventsHandler = handler
+		eventStatusHandler = statusHandler
+		routerForWatchdog = eventsRouter
+	}
+
+	// Harness + watchdog: durable session state, device execution and an external
+	// control loop. Off unless enabled; nothing here changes the interactive path.
+	if cfg.Harness.Enabled {
+		stack, err := assembleHarness(cfg.Harness, logger, routerForWatchdog)
+		if err != nil {
+			return fmt.Errorf("assemble harness: %w", err)
+		}
+		defer stack.stop()
 	}
 
 	router, rateLimitUpdater := httpx.NewRouter(httpx.Deps{
@@ -389,6 +425,7 @@ func run() error {
 		MCP:         mcpStatus,
 		Skills:      skillStatus,
 		Events:      eventsHandler,
+		EventStatus: eventStatusHandler,
 		Recorder:    recorder,
 		Telemetry:   st,
 	})

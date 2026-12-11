@@ -901,6 +901,29 @@ func (s *Service) Resume(ctx context.Context, input ResumeInput, emit StreamSink
 	return nil
 }
 
+// AppendNotice writes a system-authored message into a session. It exists for
+// asynchronous job results: those arrive outside any HTTP request, belong to the
+// conversation that started the job, and must become part of its history so the
+// next turn's ReAct loop can read them. No ownership check applies — the caller
+// is the process itself and the session was already accepted when the job was
+// started.
+func (s *Service) AppendNotice(ctx context.Context, sessionID, content string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return ErrSessionNotFound
+	}
+	if strings.TrimSpace(content) == "" {
+		return nil
+	}
+	if _, err := s.store.AppendMessage(ctx, sessionID, store.RoleAssistant, content); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrSessionNotFound
+		}
+		return err
+	}
+	return nil
+}
+
 // Session is the conversation-layer view of a persisted session. It carries
 // only the fields callers outside this package need; store-layer ORM details
 // (gorm.DeletedAt, table annotations) stay inside the store package.

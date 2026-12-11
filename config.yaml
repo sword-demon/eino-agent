@@ -144,3 +144,73 @@ router:
   # 留空表示不回推结果；填 http(s) 地址则每个任务结束时 POST 一条
   # {"channel": "...", "text": "..."}。例：http://127.0.0.1:9001/hooks/result
   notify_url: ""
+  # 一级初筛：用规则把社交噪音（+1 / LGTM / 自动回复）挡在决策之前。
+  # 默认开启；关闭后每个事件都会走到 Router 决策（接模型时每个都花钱）。
+  filter_enabled: true
+  # 本 Agent 的 @ 句柄。配了才启用“只处理点名消息”的第二级判断：
+  # 未点名且没有关键词的闲聊不会派发任务。留空时任何 "@xxx" 都算提及。
+  # 例：["vetta", "assistant"]
+  mention_names: []
+  # 证据门控：命中“报错”类意图的复现任务，必须先有堆栈/日志行/请求 ID/复现步骤
+  # 之一，否则不派发，直接回复模板化澄清（不产生任何模型调用）。纯规则实现。
+  evidence_gate_enabled: true
+  # 级联阈值：证据通过后用规则分类器评估“可复现性”，置信度 ≥ 该值直接派发，
+  # 否则升级到完整 Worker（可能双重付费，比例见 router 的结构化日志与 Stats）。
+  cascade_threshold: 0.75
+  # 语义缓存：在决策之前按嵌入相似度复用历史结果。需要 embedding 后端；
+  # 精确重复零模型调用，改写重复只花一次 embedding。默认关闭（嵌入本身有成本）。
+  semantic_cache_enabled: false
+  # 相似度阈值（0..1）与条目上限、TTL。缓存键包含模型版本与权限版本。
+  cache_similarity: 0.95
+  cache_max_entries: 512
+  cache_ttl_hours: 24
+  # 异步接入：网关只做验签/解析/入队，立即返回 202 + job_id，决策在后台执行。
+  # 队列满时返回 503（让提供方重试），而不是把事件丢掉。
+  intake_workers: 4
+  intake_queue_size: 256
+  # 单个事件的处理上限；超时记为 failed 并保留原因。
+  intake_timeout_seconds: 120
+  # 关闭时等待队列排空的上限：关机时长由这个数字决定，而不是由最慢的后端调用决定。
+  intake_drain_timeout_seconds: 5
+  # 作业状态台账（GET /api/events/jobs/{job_id}）：条数与保留时长。
+  job_max_entries: 4096
+  job_ttl_hours: 24
+  # 成本层 1：字节指纹去重（传输重复）。同一来源+会话+内容的重复投递在该窗口内
+  # 直接短路，不产生任何模型调用。窗口只需覆盖提供方的重试阶梯。
+  dedupe_byte_ttl_seconds: 300
+  # 成本层 2：过滤判定记忆。被判为噪音的内容在更长窗口内不再重新初筛；
+  # 必须长于字节窗口，否则一次重试就会重新付一次初筛。
+  dedupe_filtered_ttl_seconds: 86400
+  dedupe_max_entries: 8192
+  # 成本层 4：语义指纹去重（同一请求换措辞）。需要 embedding 后端；
+  # 只在字节层未命中的事件上运行，因此代价被限制在穿透量上。
+  semantic_dedupe_enabled: false
+  semantic_dedupe_ttl_seconds: 3600
+  semantic_dedupe_similarity: 0.97
+  # 成本层 3：初筛预算熔断（与 Worker 执行预算分开计算）。
+  # 0 表示不启用；soft 比例触发"降级为纯规则"，hard 比例触发"只放行白名单"。
+  triage_budget_tokens: 0
+  triage_window_minutes: 60
+  triage_soft_ratio: 0.8
+  triage_hard_ratio: 1.0
+  # 每次初筛的 token 估算：门禁发生在调用之前，只能按估算记账。
+  triage_cost_per_call: 800
+  # 硬阈值下仍放行的来源：渠道名、发送者身份，或 "channel:actor"。
+  triage_whitelist: []
+
+harness:
+  # 存算分离：会话状态全部落在 state_db / state_dir，Harness 进程不保存任何会话状态。
+  # 多实例/重启/换机器都能续跑同一会话。同时启用设备注册与租约队列：任务按设备排队，
+  # 设备上线时领取（间歇在线设备），租约超时自动回到队列。
+  enabled: false
+  # 共享状态库：多实例指向同一个 SQLite 文件即可互换（优先级高于 state_dir）。
+  # 这就是"会话状态持久化到云端"的部署形态——Harness 进程不持有任何会话状态。
+  state_db: ""
+  state_dir: data/harness
+  # 本实例作为执行设备的身份；留空表示不注册为可调度设备。
+  device_id: ""
+  # 外部 Watchdog：独立控制回路，同时监控基础设施（状态存储可达、队列是否有人领取）
+  # 与任务进展（心跳停滞）。每小时检查由 interval 决定，恢复次数超限后升级而非无限重试。
+  watchdog_interval_seconds: 30
+  watchdog_stall_seconds: 600
+  watchdog_max_recoveries: 3

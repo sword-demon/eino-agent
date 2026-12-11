@@ -19,9 +19,16 @@ const eventRoute = "/api/events/:channel"
 // (GitHub, a mail relay, an IM platform) cannot present a bearer token, so each
 // channel proves itself with a shared-secret signature instead. Bearer
 // authentication still protects every other endpoint.
-func mountEvents(router *gin.Engine, events http.Handler) {
+func mountEvents(router *gin.Engine, events http.Handler, status http.Handler) {
 	if events == nil {
 		return
 	}
 	router.POST(eventRoute, gin.WrapH(events))
+	if status == nil {
+		return
+	}
+	// The job surfaces share the gateway's authentication model: the job id is an
+	// unguessable capability, and a provider has no bearer token to present.
+	router.GET("/api/events/jobs/:job_id", gin.WrapH(status))
+	router.GET("/api/events/jobs/:job_id/stream", gin.WrapH(status))
 }

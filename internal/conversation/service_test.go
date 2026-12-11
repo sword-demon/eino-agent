@@ -1141,3 +1141,39 @@ func TestChatStreamReplaysInterruptedTurn(t *testing.T) {
 		t.Fatalf("messages = %+v, want only the user turn", messages)
 	}
 }
+
+// TestAppendNoticeLandsInHistory: an asynchronous job result must be readable by
+// the session's next turn, which is what "the result returns to the session"
+// means concretely.
+func TestAppendNoticeLandsInHistory(t *testing.T) {
+	svc, st, _ := newTestService(t)
+	ctx := context.Background()
+	session, err := st.CreateSession(ctx, DemoUserID, "")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	if err := svc.AppendNotice(ctx, session.ID, "后台作业完成：连接池上限已调整。"); err != nil {
+		t.Fatalf("AppendNotice: %v", err)
+	}
+	page, err := svc.ListMessages(ctx, DemoUserID, session.ID, 10, 0)
+	if err != nil {
+		t.Fatalf("ListMessages: %v", err)
+	}
+	if len(page.Items) != 1 {
+		t.Fatalf("messages = %d, want the notice", len(page.Items))
+	}
+	if page.Items[0].Role != RoleAssistant {
+		t.Fatalf("role = %q, want assistant", page.Items[0].Role)
+	}
+	if !strings.Contains(page.Items[0].Content, "连接池上限已调整") {
+		t.Fatalf("content = %q", page.Items[0].Content)
+	}
+
+	if err := svc.AppendNotice(ctx, "", "x"); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("empty session id error = %v, want ErrSessionNotFound", err)
+	}
+	if err := svc.AppendNotice(ctx, session.ID, "   "); err != nil {
+		t.Fatalf("blank content should be a no-op, got %v", err)
+	}
+}

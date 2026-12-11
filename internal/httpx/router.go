@@ -78,6 +78,9 @@ type Deps struct {
 	// the event router. When nil the route does not exist (404) — the router
 	// feature is off unless router.enabled is set.
 	Events http.Handler
+	// EventStatus mounts GET /api/events/jobs/{id} and its /stream sibling: the
+	// poll and push surfaces for an accepted event. Nil leaves them unmounted.
+	EventStatus http.Handler
 }
 
 type handler struct {
@@ -193,7 +196,7 @@ func NewRouter(deps Deps) (http.Handler, RateLimitUpdater) {
 	if deps.Skills != nil {
 		router.GET("/api/skills", h.skills)
 	}
-	mountEvents(router, deps.Events)
+	mountEvents(router, deps.Events, deps.EventStatus)
 	return router, &rateLimitUpdaterImpl{ip: ipLimiter, user: userLimiter}
 }
 

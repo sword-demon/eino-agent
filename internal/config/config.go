@@ -51,6 +51,7 @@ type Config struct {
 	Pricing   PricingConfig   `mapstructure:"pricing"`
 	Logging   LoggingConfig   `mapstructure:"logging"`
 	Router    RouterConfig    `mapstructure:"router"`
+	Harness   HarnessConfig   `mapstructure:"harness"`
 }
 
 // EmbeddingConfig configures the optional embedding backend used by RAG.
@@ -247,6 +248,106 @@ type RouterConfig struct {
 	// NotifyURL, when set, receives a POST per finished task so results can be
 	// pushed back to the channel that raised the event.
 	NotifyURL string `mapstructure:"notify_url"`
+	// FilterEnabled turns on the first-stage screen that drops noise before the
+	// router spends a decision on it. On by default: without it every "+1" costs
+	// a model call once the router is model-backed.
+	FilterEnabled bool `mapstructure:"filter_enabled"`
+	// MentionNames are the handles that address this agent ("@"+name). A mention
+	// raises confidence; it is not required, because reacting to unaddressed
+	// signals (a red build) is the point of the event kernel.
+	MentionNames []string `mapstructure:"mention_names"`
+	// EvidenceGateEnabled turns on the rule-based evidence check that refuses a
+	// defect report with no stack trace, log line, request id or repro steps.
+	EvidenceGateEnabled bool `mapstructure:"evidence_gate_enabled"`
+	// CascadeThreshold is the reproducibility confidence at or above which a
+	// gated report skips the expensive path (0..1, default 0.75).
+	CascadeThreshold float64 `mapstructure:"cascade_threshold"`
+	// SemanticCacheEnabled turns on the embedding-similarity result cache. It
+	// needs an embedding backend and costs one embedding call per event, so it is
+	// off unless the deployment has measured that it pays.
+	SemanticCacheEnabled bool `mapstructure:"semantic_cache_enabled"`
+	// CacheSimilarity is the cosine threshold for a cache hit (0..1, default
+	// 0.95). Lower values reuse more and risk serving a near-miss answer.
+	CacheSimilarity float64 `mapstructure:"cache_similarity"`
+	// CacheTTLHours bounds how long a cached result stays usable (default 24).
+	CacheTTLHours int `mapstructure:"cache_ttl_hours"`
+	// CacheMaxEntries bounds the cache size (default 512).
+	CacheMaxEntries int `mapstructure:"cache_max_entries"`
+	// IntakeWorkers is how many accepted events are processed at once, off the
+	// request path (default 4).
+	IntakeWorkers int `mapstructure:"intake_workers"`
+	// IntakeQueueSize bounds the pending queue (default 256). A full queue answers
+	// 503 so the sender retries instead of the event being dropped.
+	IntakeQueueSize int `mapstructure:"intake_queue_size"`
+	// IntakeTimeoutSeconds bounds one queued decision (default 120).
+	IntakeTimeoutSeconds int `mapstructure:"intake_timeout_seconds"`
+	// IntakeDrainTimeoutSeconds bounds how long shutdown waits for queued work
+	// (default 5). Shutdown is bounded by this number, not by the slowest backend
+	// call.
+	IntakeDrainTimeoutSeconds int `mapstructure:"intake_drain_timeout_seconds"`
+	// JobMaxEntries and JobTTLHours bound the job status ledger
+	// (default 4096 entries, 24h).
+	JobMaxEntries int `mapstructure:"job_max_entries"`
+	JobTTLHours   int `mapstructure:"job_ttl_hours"`
+	// DedupeByteTTLSeconds is the transport-duplicate window: the same bytes from
+	// the same source and session within it are short-circuited without a model
+	// call (default 300).
+	DedupeByteTTLSeconds int `mapstructure:"dedupe_byte_ttl_seconds"`
+	// DedupeFilteredTTLSeconds is the verdict window: content already judged noise
+	// is not re-triaged. Must outlive the transport window (default 86400).
+	DedupeFilteredTTLSeconds int `mapstructure:"dedupe_filtered_ttl_seconds"`
+	// DedupeMaxEntries bounds both fingerprint tables (default 8192).
+	DedupeMaxEntries int `mapstructure:"dedupe_max_entries"`
+	// SemanticDedupeEnabled turns on the embedding-based duplicate layer: the same
+	// request phrased differently is caught before the triage (default false; it
+	// costs one embedding per surviving event).
+	SemanticDedupeEnabled bool `mapstructure:"semantic_dedupe_enabled"`
+	// SemanticDedupeTTLSeconds and SemanticDedupeSimilarity configure that layer
+	// (default 1h, 0.97).
+	SemanticDedupeTTLSeconds int     `mapstructure:"semantic_dedupe_ttl_seconds"`
+	SemanticDedupeSimilarity float64 `mapstructure:"semantic_dedupe_similarity"`
+	// TriageBudgetTokens is the per-window token budget for the model triage. Zero
+	// disables the breaker (default 0).
+	TriageBudgetTokens int64 `mapstructure:"triage_budget_tokens"`
+	// TriageWindowMinutes is the accounting window (default 60).
+	TriageWindowMinutes int `mapstructure:"triage_window_minutes"`
+	// TriageSoftRatio degrades the triage to rules at this consumed fraction
+	// (default 0.8); TriageHardRatio limits processing to whitelisted sources at
+	// this one (default 1.0).
+	TriageSoftRatio float64 `mapstructure:"triage_soft_ratio"`
+	TriageHardRatio float64 `mapstructure:"triage_hard_ratio"`
+	// TriageCostPerCall is the token estimate charged per triage call
+	// (default 800). Gating happens before the call, so an estimate is all a
+	// decision can be based on.
+	TriageCostPerCall int64 `mapstructure:"triage_cost_per_call"`
+	// TriageWhitelist holds channel names, actor identities or "channel:actor"
+	// pairs that survive the hard threshold.
+	TriageWhitelist []string `mapstructure:"triage_whitelist"`
+}
+
+// HarnessConfig turns on storage-compute separation, long-horizon memory and the
+// external watchdog. Off by default: none of it is needed for an interactive service.
+type HarnessConfig struct {
+	Enabled bool `mapstructure:"enabled"`
+	// StateDB, when set, is a SQLite file used as the shared state store: several
+	// harness instances point at one file, which is what makes them interchangeable.
+	// It takes precedence over StateDir.
+	StateDB string `mapstructure:"state_db"`
+	// StateDir is where per-session state lives. It is the only durable state the
+	// harness has; pointing it at a shared volume is what makes the harness
+	// stateless across instances.
+	StateDir string `mapstructure:"state_dir"`
+	// DeviceID is this instance's execution target identity. An empty value means
+	// "this process is the only device".
+	DeviceID string `mapstructure:"device_id"`
+	// WatchdogIntervalSeconds is the health-check period (default 30).
+	WatchdogIntervalSeconds int `mapstructure:"watchdog_interval_seconds"`
+	// WatchdogStallSeconds is how long a session may go without progress before the
+	// watchdog acts (default 600).
+	WatchdogStallSeconds int `mapstructure:"watchdog_stall_seconds"`
+	// WatchdogMaxRecoveries bounds rescue attempts per session before escalation
+	// (default 3).
+	WatchdogMaxRecoveries int `mapstructure:"watchdog_max_recoveries"`
 }
 
 // Load resolves configuration from defaults, an optional YAML file, and
@@ -375,6 +476,39 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("router.github_secret", "")
 	v.SetDefault("router.email_secret", "")
 	v.SetDefault("router.notify_url", "")
+	v.SetDefault("router.filter_enabled", true)
+	v.SetDefault("router.mention_names", []string{})
+	v.SetDefault("router.evidence_gate_enabled", true)
+	v.SetDefault("router.cascade_threshold", 0.75)
+	v.SetDefault("router.semantic_cache_enabled", false)
+	v.SetDefault("router.cache_similarity", 0.95)
+	v.SetDefault("router.cache_ttl_hours", 24)
+	v.SetDefault("router.cache_max_entries", 512)
+	v.SetDefault("router.intake_workers", 4)
+	v.SetDefault("router.intake_queue_size", 256)
+	v.SetDefault("router.intake_timeout_seconds", 120)
+	v.SetDefault("router.intake_drain_timeout_seconds", 5)
+	v.SetDefault("router.job_max_entries", 4096)
+	v.SetDefault("router.job_ttl_hours", 24)
+	v.SetDefault("router.dedupe_byte_ttl_seconds", 300)
+	v.SetDefault("router.dedupe_filtered_ttl_seconds", 86400)
+	v.SetDefault("router.dedupe_max_entries", 8192)
+	v.SetDefault("router.semantic_dedupe_enabled", false)
+	v.SetDefault("router.semantic_dedupe_ttl_seconds", 3600)
+	v.SetDefault("router.semantic_dedupe_similarity", 0.97)
+	v.SetDefault("router.triage_budget_tokens", 0)
+	v.SetDefault("router.triage_window_minutes", 60)
+	v.SetDefault("router.triage_soft_ratio", 0.8)
+	v.SetDefault("router.triage_hard_ratio", 1.0)
+	v.SetDefault("router.triage_cost_per_call", 800)
+	v.SetDefault("router.triage_whitelist", []string{})
+	v.SetDefault("harness.enabled", false)
+	v.SetDefault("harness.state_db", "")
+	v.SetDefault("harness.state_dir", "data/harness")
+	v.SetDefault("harness.device_id", "")
+	v.SetDefault("harness.watchdog_interval_seconds", 30)
+	v.SetDefault("harness.watchdog_stall_seconds", 600)
+	v.SetDefault("harness.watchdog_max_recoveries", 3)
 	v.SetDefault("logging.level", "info")
 	v.SetDefault("logging.format", "json")
 }
@@ -445,6 +579,9 @@ func applyEnv(cfg *Config) error {
 	if value, ok := os.LookupEnv("ROUTER_NOTIFY_URL"); ok {
 		cfg.Router.NotifyURL = value
 	}
+	if value, ok := os.LookupEnv("ROUTER_MENTION_NAMES"); ok {
+		cfg.Router.MentionNames = splitList(value)
+	}
 
 	var err error
 	if cfg.Auth.Enabled, err = envBool("AUTH_ENABLED", cfg.Auth.Enabled); err != nil {
@@ -457,6 +594,84 @@ func applyEnv(cfg *Config) error {
 		return err
 	}
 	if cfg.Router.MaxAttempts, err = envInt("ROUTER_MAX_ATTEMPTS", cfg.Router.MaxAttempts); err != nil {
+		return err
+	}
+	if cfg.Router.FilterEnabled, err = envBool("ROUTER_FILTER_ENABLED", cfg.Router.FilterEnabled); err != nil {
+		return err
+	}
+	if cfg.Router.EvidenceGateEnabled, err = envBool("ROUTER_EVIDENCE_GATE_ENABLED", cfg.Router.EvidenceGateEnabled); err != nil {
+		return err
+	}
+	if cfg.Router.SemanticCacheEnabled, err = envBool("ROUTER_SEMANTIC_CACHE_ENABLED", cfg.Router.SemanticCacheEnabled); err != nil {
+		return err
+	}
+	if cfg.Router.CascadeThreshold, err = envFloat("ROUTER_CASCADE_THRESHOLD", cfg.Router.CascadeThreshold); err != nil {
+		return err
+	}
+	if cfg.Router.CacheSimilarity, err = envFloat("ROUTER_CACHE_SIMILARITY", cfg.Router.CacheSimilarity); err != nil {
+		return err
+	}
+	if cfg.Router.CacheTTLHours, err = envInt("ROUTER_CACHE_TTL_HOURS", cfg.Router.CacheTTLHours); err != nil {
+		return err
+	}
+	if cfg.Router.CacheMaxEntries, err = envInt("ROUTER_CACHE_MAX_ENTRIES", cfg.Router.CacheMaxEntries); err != nil {
+		return err
+	}
+	if cfg.Router.IntakeWorkers, err = envInt("ROUTER_INTAKE_WORKERS", cfg.Router.IntakeWorkers); err != nil {
+		return err
+	}
+	if cfg.Router.IntakeQueueSize, err = envInt("ROUTER_INTAKE_QUEUE_SIZE", cfg.Router.IntakeQueueSize); err != nil {
+		return err
+	}
+	if cfg.Router.IntakeTimeoutSeconds, err = envInt("ROUTER_INTAKE_TIMEOUT_SECONDS", cfg.Router.IntakeTimeoutSeconds); err != nil {
+		return err
+	}
+	if cfg.Router.IntakeDrainTimeoutSeconds, err = envInt("ROUTER_INTAKE_DRAIN_TIMEOUT_SECONDS", cfg.Router.IntakeDrainTimeoutSeconds); err != nil {
+		return err
+	}
+	if cfg.Router.JobMaxEntries, err = envInt("ROUTER_JOB_MAX_ENTRIES", cfg.Router.JobMaxEntries); err != nil {
+		return err
+	}
+	if cfg.Router.JobTTLHours, err = envInt("ROUTER_JOB_TTL_HOURS", cfg.Router.JobTTLHours); err != nil {
+		return err
+	}
+	if cfg.Router.DedupeByteTTLSeconds, err = envInt("ROUTER_DEDUPE_BYTE_TTL_SECONDS", cfg.Router.DedupeByteTTLSeconds); err != nil {
+		return err
+	}
+	if cfg.Router.DedupeFilteredTTLSeconds, err = envInt("ROUTER_DEDUPE_FILTERED_TTL_SECONDS", cfg.Router.DedupeFilteredTTLSeconds); err != nil {
+		return err
+	}
+	if cfg.Router.SemanticDedupeEnabled, err = envBool("ROUTER_SEMANTIC_DEDUPE_ENABLED", cfg.Router.SemanticDedupeEnabled); err != nil {
+		return err
+	}
+	if cfg.Router.TriageBudgetTokens, err = envInt64("ROUTER_TRIAGE_BUDGET_TOKENS", cfg.Router.TriageBudgetTokens); err != nil {
+		return err
+	}
+	if cfg.Router.TriageSoftRatio, err = envFloat("ROUTER_TRIAGE_SOFT_RATIO", cfg.Router.TriageSoftRatio); err != nil {
+		return err
+	}
+	if cfg.Router.TriageHardRatio, err = envFloat("ROUTER_TRIAGE_HARD_RATIO", cfg.Router.TriageHardRatio); err != nil {
+		return err
+	}
+	if cfg.Harness.Enabled, err = envBool("HARNESS_ENABLED", cfg.Harness.Enabled); err != nil {
+		return err
+	}
+	if value, ok := os.LookupEnv("HARNESS_STATE_DIR"); ok {
+		cfg.Harness.StateDir = value
+	}
+	if value, ok := os.LookupEnv("HARNESS_STATE_DB"); ok {
+		cfg.Harness.StateDB = value
+	}
+	if value, ok := os.LookupEnv("HARNESS_DEVICE_ID"); ok {
+		cfg.Harness.DeviceID = value
+	}
+	if cfg.Harness.WatchdogIntervalSeconds, err = envInt("HARNESS_WATCHDOG_INTERVAL_SECONDS", cfg.Harness.WatchdogIntervalSeconds); err != nil {
+		return err
+	}
+	if cfg.Harness.WatchdogStallSeconds, err = envInt("HARNESS_WATCHDOG_STALL_SECONDS", cfg.Harness.WatchdogStallSeconds); err != nil {
+		return err
+	}
+	if cfg.Harness.WatchdogMaxRecoveries, err = envInt("HARNESS_WATCHDOG_MAX_RECOVERIES", cfg.Harness.WatchdogMaxRecoveries); err != nil {
 		return err
 	}
 	if cfg.RateLimit.Enabled, err = envBool("RATE_LIMIT_ENABLED", cfg.RateLimit.Enabled); err != nil {
