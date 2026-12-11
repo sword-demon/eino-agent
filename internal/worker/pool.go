@@ -63,6 +63,13 @@ type Pool struct {
 	cond    *sync.Cond
 	pending int
 	closed  bool
+	// queued holds ids that are in the queue but not yet picked up by a
+	// worker; cancels holds the cancel func of every task currently running.
+	// Both are guarded by mu so Cancel can tell "queued", "running" and
+	// "unknown or already finished" apart without draining the channel.
+	queued          map[string]struct{}
+	cancels         map[string]context.CancelFunc
+	canceledPending map[string]struct{}
 }
 
 // New builds a pool and starts its workers. It never returns nil; a pool with
@@ -103,16 +110,19 @@ func New(opts PoolOptions) *Pool {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &Pool{
-		runners:     runners,
-		maxAttempts: maxAttempts,
-		backoff:     backoff,
-		sink:        opts.Sink,
-		logger:      logger,
-		now:         now,
-		sleep:       sleep,
-		ctx:         ctx,
-		cancel:      cancel,
-		queue:       make(chan Task, queueSize),
+		runners:         runners,
+		maxAttempts:     maxAttempts,
+		backoff:         backoff,
+		sink:            opts.Sink,
+		logger:          logger,
+		now:             now,
+		sleep:           sleep,
+		ctx:             ctx,
+		cancel:          cancel,
+		queue:           make(chan Task, queueSize),
+		queued:          make(map[string]struct{}, queueSize),
+		cancels:         make(map[string]context.CancelFunc),
+		canceledPending: make(map[string]struct{}),
 	}
 	p.cond = sync.NewCond(&p.mu)
 	for i := 0; i < maxParallel; i++ {
@@ -148,10 +158,45 @@ func (p *Pool) Dispatch(ctx context.Context, task Task) (string, error) {
 	select {
 	case p.queue <- task:
 		p.pending++
+		p.queued[task.ID] = struct{}{}
 		return task.ID, nil
 	default:
 		return "", ErrQueueFull
 	}
+}
+
+// Cancel stops a queued or running task by id. It reports whether the task was
+// known to the pool (queued or running). Cancelled tasks report StatusCanceled
+// through the Sink exactly once, like any other outcome.
+//
+// A queued task is deliberately not pulled back out of the channel: removing an
+// item from the middle of a channel is impossible without draining it, and a
+// drain would corrupt the pending count Wait and Close depend on. The id is
+// marked instead and runTask turns it into a cancelled result without ever
+// starting the runner.
+func (p *Pool) Cancel(taskID string) bool {
+	if taskID == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if cancel, running := p.cancels[taskID]; running {
+		cancel()
+		return true
+	}
+	if _, queued := p.queued[taskID]; queued {
+		p.canceledPending[taskID] = struct{}{}
+		return true
+	}
+	return false
+}
+
+// forgetRunning drops a task's cancel handle. Called once the outcome is fixed
+// so Cancel reports false for a task that is already reporting its result.
+func (p *Pool) forgetRunning(taskID string) {
+	p.mu.Lock()
+	delete(p.cancels, taskID)
+	p.mu.Unlock()
 }
 
 // Wait blocks until every submitted task has finished. It is for tests and
@@ -208,8 +253,42 @@ func (p *Pool) work() {
 // affect any other task.
 func (p *Pool) runTask(task Task) {
 	started := p.now()
+	// The child context is the cancellation handle of this task; cancelling it
+	// cannot touch any other task.
 	ctx, cancel := context.WithCancel(p.ctx)
 	defer cancel()
+	defer p.forgetRunning(task.ID)
+
+	// Claim the task: the queued→running transition and the cancellation check
+	// happen under one lock. Cancel therefore either marks the id before this
+	// point (and the runner never starts) or finds the cancel func above (and
+	// the runner is interrupted) — nothing falls between the two cases.
+	p.mu.Lock()
+	delete(p.queued, task.ID)
+	_, canceledBeforeStart := p.canceledPending[task.ID]
+	if canceledBeforeStart {
+		delete(p.canceledPending, task.ID)
+	} else {
+		p.cancels[task.ID] = cancel
+	}
+	p.mu.Unlock()
+
+	if canceledBeforeStart {
+		// The runner never ran, so Attempts stays 0: reporting 1 would claim an
+		// attempt that produced no side effects and no output.
+		p.forgetRunning(task.ID)
+		finished := p.now()
+		p.emit(Result{
+			TaskID:     task.ID,
+			Kind:       task.Kind,
+			Status:     StatusCanceled,
+			StartedAt:  started,
+			FinishedAt: finished,
+			Duration:   finished.Sub(started),
+		})
+		p.finish()
+		return
+	}
 
 	runner, err := p.runners.Get(task.Kind)
 	output := ""
@@ -245,6 +324,10 @@ func (p *Pool) runTask(task Task) {
 		}
 	}
 
+	// The outcome is fixed from here on: stop offering the cancel handle so a
+	// later Cancel reports false instead of "cancelling" a task that is about
+	// to report an outcome it already decided.
+	p.forgetRunning(task.ID)
 	finished := p.now()
 	result := Result{
 		TaskID:     task.ID,

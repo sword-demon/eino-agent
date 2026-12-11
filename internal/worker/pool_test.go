@@ -401,3 +401,253 @@ func TestBackoffDoublesAndCaps(t *testing.T) {
 		}
 	}
 }
+
+func TestPoolCancelsRunningTask(t *testing.T) {
+	collector := &resultCollector{}
+	entered := make(chan struct{}, 1)
+	pool := New(PoolOptions{
+		Runners: Registry{"blocked": RunnerFunc(func(ctx context.Context, task Task) (string, error) {
+			entered <- struct{}{}
+			<-ctx.Done()
+			return "", ctx.Err()
+		})},
+		Sink:  collector.sink,
+		Sleep: noSleep,
+	})
+	t.Cleanup(pool.Close)
+
+	id, err := pool.Dispatch(context.Background(), Task{Kind: "blocked"})
+	if err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	<-entered // the runner is definitely running now
+
+	if !pool.Cancel(id) {
+		t.Fatal("Cancel reported a running task as unknown")
+	}
+	pool.Wait()
+
+	results := collector.all()
+	if len(results) != 1 {
+		t.Fatalf("results = %d, want exactly one", len(results))
+	}
+	if results[0].Status != StatusCanceled {
+		t.Fatalf("status = %q, want canceled", results[0].Status)
+	}
+	if results[0].TaskID != id {
+		t.Fatalf("task id = %q, want %q", results[0].TaskID, id)
+	}
+	// One attempt started, so the count is 1 (not 0: the runner really ran).
+	if results[0].Attempts != 1 {
+		t.Fatalf("attempts = %d, want 1", results[0].Attempts)
+	}
+	// A finished task is no longer cancellable.
+	if pool.Cancel(id) {
+		t.Fatal("Cancel accepted an already finished task")
+	}
+}
+
+func TestPoolCancelsQueuedTask(t *testing.T) {
+	collector := &resultCollector{}
+	release := make(chan struct{})
+	entered := make(chan struct{}, 4)
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+	var ranOnce atomic.Int32
+	var ranSecond atomic.Int32
+	pool := New(PoolOptions{
+		Runners: Registry{"hold": RunnerFunc(func(ctx context.Context, task Task) (string, error) {
+			entered <- struct{}{}
+			if ranOnce.Add(1) == 1 {
+				<-release
+			} else {
+				ranSecond.Add(1)
+			}
+			return "ok", nil
+		})},
+		MaxParallel: 1,
+		QueueSize:   4,
+		Sink:        collector.sink,
+		Sleep:       noSleep,
+	})
+	t.Cleanup(func() {
+		closeRelease()
+		pool.Close()
+	})
+
+	first, err := pool.Dispatch(context.Background(), Task{Kind: "hold"})
+	if err != nil {
+		t.Fatalf("dispatch first: %v", err)
+	}
+	<-entered // the single worker is busy with the first task
+
+	queuedID, err := pool.Dispatch(context.Background(), Task{Kind: "hold"})
+	if err != nil {
+		t.Fatalf("dispatch queued: %v", err)
+	}
+	// The second task is still in the queue; cancelling it must work.
+	if !pool.Cancel(queuedID) {
+		t.Fatal("Cancel reported a queued task as unknown")
+	}
+
+	closeRelease()
+	pool.Wait()
+
+	queued, ok := collector.byTask(queuedID)
+	if !ok {
+		t.Fatal("cancelled queued task reported no result")
+	}
+	if queued.Status != StatusCanceled {
+		t.Fatalf("queued task status = %q, want canceled", queued.Status)
+	}
+	// The runner never started for the queued task, so no attempt is counted.
+	if queued.Attempts != 0 {
+		t.Fatalf("queued task attempts = %d, want 0", queued.Attempts)
+	}
+	if got := ranSecond.Load(); got != 0 {
+		t.Fatalf("runner ran %d times for the cancelled queued task, want 0", got)
+	}
+
+	firstResult, ok := collector.byTask(first)
+	if !ok || firstResult.Status != StatusOK {
+		t.Fatalf("first task result = %+v, want ok", firstResult)
+	}
+	if got := len(collector.all()); got != 2 {
+		t.Fatalf("results = %d, want exactly two", got)
+	}
+}
+
+func TestPoolCancelUnknownID(t *testing.T) {
+	collector := &resultCollector{}
+	pool := New(PoolOptions{
+		Runners: Registry{"k": RunnerFunc(func(ctx context.Context, task Task) (string, error) {
+			return "ok", nil
+		})},
+		Sink: collector.sink,
+	})
+	t.Cleanup(pool.Close)
+
+	if pool.Cancel("does-not-exist") {
+		t.Fatal("Cancel accepted an unknown id")
+	}
+	if pool.Cancel("") {
+		t.Fatal("Cancel accepted an empty id")
+	}
+
+	id, err := pool.Dispatch(context.Background(), Task{Kind: "k"})
+	if err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	pool.Wait()
+	// The task has finished and reported; it is unknown again.
+	if pool.Cancel(id) {
+		t.Fatal("Cancel accepted a finished id")
+	}
+}
+
+func TestPoolCancelDoesNotAffectOtherTasks(t *testing.T) {
+	collector := &resultCollector{}
+	blockedEntered := make(chan struct{}, 1)
+	otherEntered := make(chan struct{}, 1)
+	pool := New(PoolOptions{
+		Runners: Registry{
+			"victim": RunnerFunc(func(ctx context.Context, task Task) (string, error) {
+				blockedEntered <- struct{}{}
+				<-ctx.Done()
+				return "", ctx.Err()
+			}),
+			"survivor": RunnerFunc(func(ctx context.Context, task Task) (string, error) {
+				otherEntered <- struct{}{}
+				// Stay alive past the victim's cancellation.
+				select {
+				case <-ctx.Done():
+					return "", ctx.Err()
+				case <-time.After(20 * time.Millisecond):
+					return "survived", nil
+				}
+			}),
+		},
+		MaxParallel: 2,
+		Sink:        collector.sink,
+		Sleep:       noSleep,
+	})
+	t.Cleanup(pool.Close)
+
+	victimID, err := pool.Dispatch(context.Background(), Task{Kind: "victim"})
+	if err != nil {
+		t.Fatalf("dispatch victim: %v", err)
+	}
+	survivorID, err := pool.Dispatch(context.Background(), Task{Kind: "survivor"})
+	if err != nil {
+		t.Fatalf("dispatch survivor: %v", err)
+	}
+	<-blockedEntered
+	<-otherEntered
+
+	if !pool.Cancel(victimID) {
+		t.Fatal("Cancel rejected the running victim")
+	}
+	pool.Wait()
+
+	victim, ok := collector.byTask(victimID)
+	if !ok || victim.Status != StatusCanceled {
+		t.Fatalf("victim result = %+v, want canceled", victim)
+	}
+	survivor, ok := collector.byTask(survivorID)
+	if !ok {
+		t.Fatal("survivor reported no result")
+	}
+	if survivor.Status != StatusOK || survivor.Output != "survived" {
+		t.Fatalf("survivor result = %+v, want ok/survived", survivor)
+	}
+}
+
+func TestPoolCancelRacesClose(t *testing.T) {
+	collector := &resultCollector{}
+	pool := New(PoolOptions{
+		Runners: Registry{"k": RunnerFunc(func(ctx context.Context, task Task) (string, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		})},
+		MaxParallel: 4,
+		QueueSize:   32,
+		Sink:        collector.sink,
+		Sleep:       noSleep,
+	})
+
+	// Fill the pool so cancels hit running and queued tasks at the same time as
+	// Close flips its own state.
+	ids := make([]string, 0, 12)
+	for i := 0; i < 12; i++ {
+		id, err := pool.Dispatch(context.Background(), Task{Kind: "k"})
+		if err != nil {
+			t.Fatalf("dispatch %d: %v", i, err)
+		}
+		ids = append(ids, id)
+	}
+
+	var wg sync.WaitGroup
+	for _, id := range ids[:6] {
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			pool.Cancel(id)
+		}(id)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		pool.Close()
+	}()
+	wg.Wait()
+
+	// Close waits for the drain, so every accepted task has reported by now.
+	if got := len(collector.all()); got != len(ids) {
+		t.Fatalf("results = %d, want one per dispatched task (%d)", got, len(ids))
+	}
+	for _, result := range collector.all() {
+		if result.Status != StatusCanceled {
+			t.Fatalf("task %s status = %q, want canceled", result.TaskID, result.Status)
+		}
+	}
+}

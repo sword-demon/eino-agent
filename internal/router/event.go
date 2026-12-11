@@ -27,8 +27,12 @@ import (
 // ChannelEvent is one event as it arrived from a channel, normalised into the
 // shape the router and the shared context work with.
 type ChannelEvent struct {
-	ID         string
-	Channel    string
+	ID      string
+	Channel string
+	// Kind is what the event is about (chat, CI, issue, ...), independent of
+	// the transport that carried it. Empty means "classify me"; normalizeEvent
+	// fills it in.
+	Kind       EventKind
 	SourceID   string
 	Actor      string
 	Subject    string
@@ -104,6 +108,21 @@ type Notifier interface {
 type Handled struct {
 	Duplicate bool
 	TaskIDs   []string
+	// Filtered reports that the first-stage screen rejected the event as noise.
+	// Nothing was recorded and nothing was dispatched.
+	Filtered bool
+	// FilterReason explains a filtered verdict for the sender's logs.
+	FilterReason string
+	// CacheHit reports that the event was answered from the semantic cache: no
+	// decision and no worker ran.
+	CacheHit bool
+	// Clarification carries the message sent when an event reached the router but
+	// lacked the evidence a repro task needs.
+	Clarification string
+	// DedupeLayer names the cost layer that short-circuited the event:
+	// "transport", "semantic", "filtered_replay" or "budget". Empty when the event
+	// was processed normally.
+	DedupeLayer string
 }
 
 // Errors the gateway maps to HTTP status codes.
@@ -151,6 +170,9 @@ func normalizeEvent(ev ChannelEvent, now time.Time) ChannelEvent {
 	}
 	if ev.Metadata == nil {
 		ev.Metadata = map[string]string{}
+	}
+	if ev.Kind == "" {
+		ev.Kind = Classify(ev)
 	}
 	return ev
 }

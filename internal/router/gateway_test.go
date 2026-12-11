@@ -3,10 +3,13 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // postEvent sends one signed delivery to the gateway handler.
@@ -181,4 +184,188 @@ type agentFunc func(ctx context.Context, snapshot string, ev ChannelEvent) ([]Ta
 
 func (f agentFunc) Decide(ctx context.Context, snapshot string, ev ChannelEvent) ([]Task, error) {
 	return f(ctx, snapshot, ev)
+}
+
+// TestGatewayReportsFilteredEvent: a screened-out delivery is a successful
+// delivery that produced no work, so the sender must see 200 with an explicit
+// reason instead of guessing why task_ids is empty.
+func TestGatewayReportsFilteredEvent(t *testing.T) {
+	const secret = "im-secret"
+	dispatcher := &fakeDispatcher{}
+	router := New(RouterOptions{
+		Channels:   []Channel{&IMChannel{Secret: secret}},
+		Dispatcher: dispatcher,
+		Filter:     RuleFilter{MentionNames: []string{"vetta"}},
+	})
+
+	body := `{"id":"evt-noise","sender":"bob","title":"","text":"+1"}`
+	recorder := postEvent(t, router.Handler(), "im", signMessage(secret, []byte(body)), body)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 for a filtered delivery", recorder.Code)
+	}
+	payload := decodeEnvelope(t, recorder)
+	data, ok := payload.Data.(map[string]any)
+	if !ok {
+		t.Fatalf("data = %#v, want an object", payload.Data)
+	}
+	if filtered, _ := data["filtered"].(bool); !filtered {
+		t.Fatalf("filtered = %#v, want true (%s)", data["filtered"], recorder.Body.String())
+	}
+	if reason, _ := data["reason"].(string); reason == "" {
+		t.Fatal("filtered response carries no reason")
+	}
+	if got := len(dispatcher.recorded()); got != 0 {
+		t.Fatalf("a filtered delivery dispatched %d task(s)", got)
+	}
+}
+
+// newAsyncGateway builds a router with an intake and returns both handlers.
+func newAsyncGateway(t *testing.T, secret string, worker int) (*Router, http.Handler, http.Handler) {
+	t.Helper()
+	rt := New(RouterOptions{
+		Channels:   []Channel{&IMChannel{Secret: secret}},
+		Dispatcher: &fakeDispatcher{},
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	intake := NewIntake(rt, IntakeOptions{Workers: worker, QueueSize: 8})
+	rt.SetIntake(intake)
+	t.Cleanup(intake.Close)
+	return rt, rt.Handler(), rt.StatusHandler()
+}
+
+// TestGatewayAcceptsAsynchronously: the reply is 202 with a job handle, not 200
+// with the decision. That is what removes the decision from the request path.
+func TestGatewayAcceptsAsynchronously(t *testing.T) {
+	const secret = "im-secret"
+	_, gateway, status := newAsyncGateway(t, secret, 1)
+
+	body := `{"id":"evt-async","sender":"alice","title":"panic","text":"index out of range"}`
+	recorder := postEvent(t, gateway, "im", signMessage(secret, []byte(body)), body)
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202 (body %s)", recorder.Code, recorder.Body.String())
+	}
+	if got := recorder.Header().Get("Location"); got == "" {
+		t.Fatal("202 has no Location header")
+	}
+
+	var accepted struct {
+		Data struct {
+			JobID     string `json:"job_id"`
+			State     string `json:"state"`
+			StatusURL string `json:"status_url"`
+			StreamURL string `json:"stream_url"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &accepted); err != nil {
+		t.Fatalf("decode %q: %v", recorder.Body.String(), err)
+	}
+	if accepted.Data.JobID == "" || accepted.Data.StatusURL == "" || accepted.Data.StreamURL == "" {
+		t.Fatalf("incomplete 202 payload: %s", recorder.Body.String())
+	}
+	if accepted.Data.State != string(JobPending) {
+		t.Fatalf("state = %q, want pending", accepted.Data.State)
+	}
+
+	// Poll to a terminal state.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		request := httptest.NewRequest(http.MethodGet, accepted.Data.StatusURL, nil)
+		response := httptest.NewRecorder()
+		status.ServeHTTP(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("status endpoint returned %d", response.Code)
+		}
+		var view struct {
+			Data struct {
+				State   string   `json:"state"`
+				TaskIDs []string `json:"task_ids"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &view); err != nil {
+			t.Fatalf("decode status %q: %v", response.Body.String(), err)
+		}
+		if view.Data.State == string(JobSucceeded) {
+			if len(view.Data.TaskIDs) != 1 {
+				t.Fatalf("task ids = %v, want one", view.Data.TaskIDs)
+			}
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("job never reached a terminal state")
+}
+
+// TestGatewayStatusUnknownJob: an unknown id is a 404, not an empty 200.
+func TestGatewayStatusUnknownJob(t *testing.T) {
+	_, _, status := newAsyncGateway(t, "s", 1)
+	request := httptest.NewRequest(http.MethodGet, "/api/events/jobs/job-doesnotexist", nil)
+	recorder := httptest.NewRecorder()
+	status.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", recorder.Code)
+	}
+}
+
+// TestGatewayRejectsInvalidInputBeforeQueueing: a delivery that will never succeed
+// must fail synchronously, so the queue is not a graveyard of invalid work.
+func TestGatewayRejectsInvalidInputBeforeQueueing(t *testing.T) {
+	const secret = "im-secret"
+	rt, gateway, _ := newAsyncGateway(t, secret, 1)
+
+	// Wrong signature.
+	body := `{"id":"bad","sender":"alice","text":"panic"}`
+	bad := postEvent(t, gateway, "im", signMessage("wrong-secret", []byte(body)), body)
+	if bad.Code != http.StatusUnauthorized {
+		t.Fatalf("bad signature status = %d, want 401", bad.Code)
+	}
+	if bad.Header().Get("Location") != "" {
+		t.Fatal("a rejected delivery was given a job location")
+	}
+
+	// Valid signature, invalid payload.
+	broken := `{"id":`
+	bad = postEvent(t, gateway, "im", signMessage(secret, []byte(broken)), broken)
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("bad payload status = %d, want 400", bad.Code)
+	}
+	if bad.Header().Get("Location") != "" {
+		t.Fatal("an invalid payload was given a job location")
+	}
+
+	// Neither attempt may have created a job.
+	if intake := rt.Intake(); intake != nil {
+		if _, found := intake.Job("bad"); found {
+			t.Fatal("a rejected delivery created a job")
+		}
+	}
+}
+
+// TestGatewayStreamPushesTerminalState: the SSE surface carries the state changes,
+// so an interactive channel can show progress without polling.
+func TestGatewayStreamPushesTerminalState(t *testing.T) {
+	const secret = "im-secret"
+	_, gateway, status := newAsyncGateway(t, secret, 1)
+
+	body := `{"id":"evt-stream","sender":"alice","title":"panic","text":"index out of range"}`
+	accepted := postEvent(t, gateway, "im", signMessage(secret, []byte(body)), body)
+	var payload struct {
+		Data struct {
+			JobID string `json:"job_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(accepted.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode %q: %v", accepted.Body.String(), err)
+	}
+
+	request := httptest.NewRequest(http.MethodGet, "/api/events/jobs/"+payload.Data.JobID+"/stream", nil)
+	response := httptest.NewRecorder()
+	status.ServeHTTP(response, request)
+
+	stream := response.Body.String()
+	if !strings.Contains(stream, "event: state") {
+		t.Fatalf("stream carries no state events: %q", stream)
+	}
+	if !strings.Contains(stream, string(JobSucceeded)) {
+		t.Fatalf("stream never reported success: %q", stream)
+	}
 }

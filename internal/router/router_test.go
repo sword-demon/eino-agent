@@ -447,11 +447,11 @@ func TestRouterDiscardsDecisionSuppliedID(t *testing.T) {
 	dispatcher := &fakeDispatcher{}
 	rt := New(RouterOptions{Dispatcher: dispatcher, Agent: fixedIDAgent{}})
 
-	first, err := rt.Handle(context.Background(), ChannelEvent{ID: "e1", Channel: "im"})
+	first, err := rt.Handle(context.Background(), ChannelEvent{ID: "e1", Channel: "im", Body: "first report"})
 	if err != nil {
 		t.Fatalf("Handle first: %v", err)
 	}
-	second, err := rt.Handle(context.Background(), ChannelEvent{ID: "e2", Channel: "im"})
+	second, err := rt.Handle(context.Background(), ChannelEvent{ID: "e2", Channel: "im", Body: "second report"})
 	if err != nil {
 		t.Fatalf("Handle second: %v", err)
 	}
@@ -506,5 +506,254 @@ func TestSharedContextCapsStoredEventBody(t *testing.T) {
 	shared.mu.Unlock()
 	if got > maxStoredEventBodyBytes+len("…") {
 		t.Fatalf("stored body = %d bytes, want <= %d", got, maxStoredEventBodyBytes)
+	}
+}
+
+// TestRouterScreensNoiseBeforeDeciding: stage 1 must stop noise before it costs
+// a dedupe slot, a shared-context entry or a decision.
+func TestRouterScreensNoiseBeforeDeciding(t *testing.T) {
+	dispatcher := &fakeDispatcher{}
+	rt := New(RouterOptions{
+		Dispatcher: dispatcher,
+		Filter:     RuleFilter{MentionNames: []string{"vetta"}},
+		Context:    NewSharedContext(),
+	})
+	handled, err := rt.Handle(context.Background(), ChannelEvent{ID: "noise-1", Channel: "im", Body: "+1"})
+	if err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if !handled.Filtered {
+		t.Fatalf("social noise was not filtered: %+v", handled)
+	}
+	if handled.FilterReason == "" {
+		t.Fatal("filtered event has no reason")
+	}
+	if got := len(dispatcher.recorded()); got != 0 {
+		t.Fatalf("a filtered event dispatched %d task(s)", got)
+	}
+	if snapshot := rt.Context().Snapshot(); contains(snapshot, "noise-1") {
+		t.Fatalf("a filtered event was recorded in the shared context:\n%s", snapshot)
+	}
+}
+
+// TestRouterScreensInUnmentionedCIFailure: the proactive path — nobody @s the
+// agent, the build is red, the router still dispatches.
+func TestRouterScreensInUnmentionedCIFailure(t *testing.T) {
+	dispatcher := &fakeDispatcher{}
+	rt := New(RouterOptions{
+		Dispatcher: dispatcher,
+		Filter:     RuleFilter{MentionNames: []string{"vetta"}},
+	})
+	handled, err := rt.Handle(context.Background(), ChannelEvent{
+		ID:       "ci-1",
+		Channel:  "github",
+		Actor:    "github-actions[bot]",
+		Subject:  "workflow_run completed",
+		Body:     "Build failed: TestRouter flaked",
+		Metadata: map[string]string{"github_event": "workflow_run"},
+	})
+	if err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if handled.Filtered {
+		t.Fatalf("an unmentioned CI failure was screened out: %+v", handled)
+	}
+	recorded := dispatcher.recorded()
+	if len(recorded) != 1 {
+		t.Fatalf("dispatched %d tasks, want 1", len(recorded))
+	}
+	if recorded[0].Kind != KindRepro {
+		t.Fatalf("kind = %q, want repro (a failing build is a repro task)", recorded[0].Kind)
+	}
+	if got := recorded[0].Metadata["channel"]; got != "github" {
+		t.Fatalf("task channel = %q, want github", got)
+	}
+}
+
+// TestRouterDeliversAsyncCallbackToOriginChannel: an async completion is shipped
+// back to the channel that asked, and must not start another job (that would be
+// an unbounded loop of paid runs).
+func TestRouterDeliversAsyncCallbackToOriginChannel(t *testing.T) {
+	dispatcher := &fakeDispatcher{}
+	notifier := &recordingNotifier{}
+	rt := New(RouterOptions{Dispatcher: dispatcher, Notifier: notifier})
+
+	handled, err := rt.Handle(context.Background(), ChannelEvent{
+		ID:      "callback:job-1",
+		Channel: "callback",
+		Kind:    KindCallback,
+		Subject: "async job finished: done",
+		Body:    "连接池上限已调整为 50。",
+		Metadata: map[string]string{
+			"job_id":         "job-1",
+			"operation":      "repro",
+			"status":         "done",
+			"origin_channel": "im",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if len(handled.TaskIDs) != 0 || len(dispatcher.recorded()) != 0 {
+		t.Fatal("a callback event dispatched a task; the loop would never end")
+	}
+
+	notifier.mu.Lock()
+	defer notifier.mu.Unlock()
+	if len(notifier.channels) != 1 || notifier.channels[0] != "im" {
+		t.Fatalf("notified channels = %v, want [im]", notifier.channels)
+	}
+	if !contains(notifier.texts[0], "连接池上限已调整为 50") {
+		t.Fatalf("callback output was not delivered: %q", notifier.texts[0])
+	}
+}
+
+// TestRouterFormatsResultPerChannel: the same result renders as a short IM nudge
+// and as a structured report for GitHub.
+func TestRouterFormatsResultPerChannel(t *testing.T) {
+	long := strings.Repeat("根因是连接池耗尽，需要上调上限并加超时。", 30)
+	for _, tc := range []struct {
+		channel string
+		assert  func(t *testing.T, text string)
+	}{
+		{
+			channel: "im",
+			assert: func(t *testing.T, text string) {
+				if words := CountWords(text); words > defaultIMWordBudget {
+					t.Fatalf("IM reply has %d words, want <= %d", words, defaultIMWordBudget)
+				}
+			},
+		},
+		{
+			channel: "github",
+			assert: func(t *testing.T, text string) {
+				for _, heading := range []string{"## 背景", "## 改动说明", "## 验证结果"} {
+					if !contains(text, heading) {
+						t.Fatalf("GitHub report is missing %q:\n%s", heading, text)
+					}
+				}
+			},
+		},
+	} {
+		t.Run(tc.channel, func(t *testing.T) {
+			dispatcher := &fakeDispatcher{}
+			notifier := &recordingNotifier{}
+			rt := New(RouterOptions{Dispatcher: dispatcher, Notifier: notifier})
+			handled, err := rt.Handle(context.Background(), ChannelEvent{ID: "fmt-" + tc.channel, Channel: tc.channel, Body: "fix it"})
+			if err != nil {
+				t.Fatalf("Handle: %v", err)
+			}
+			rt.OnTaskResult(Result{TaskID: handled.TaskIDs[0], Kind: KindRepro, Status: StatusOK, Output: long})
+
+			notifier.mu.Lock()
+			defer notifier.mu.Unlock()
+			if len(notifier.texts) != 1 {
+				t.Fatalf("notified %d times, want 1", len(notifier.texts))
+			}
+			tc.assert(t, notifier.texts[0])
+		})
+	}
+}
+
+// TestPlanForRanksByKind: stage 2 must turn structure into priority, so a failed
+// rollout outranks a failing build, which outranks a routine review request.
+func TestPlanForRanksByKind(t *testing.T) {
+	cases := []struct {
+		name     string
+		ev       ChannelEvent
+		wantKind string
+		wantPrio int
+		worth    bool
+	}{
+		{"deploy failure", ChannelEvent{Kind: KindDeploy}, KindRepro, 9, true},
+		{"ci failure", ChannelEvent{Kind: KindCI}, KindRepro, 8, true},
+		{"issue", ChannelEvent{Kind: KindIssue, Subject: "PR #2"}, KindReview, 5, true},
+		{"review keyword", ChannelEvent{Kind: KindChat, Body: "please review"}, KindReview, 6, true},
+		{"bug keyword", ChannelEvent{Kind: KindChat, Body: "login panic"}, KindRepro, 7, true},
+		{"callback is not dispatched", ChannelEvent{Kind: KindCallback}, "", 0, false},
+		{"chat default", ChannelEvent{Kind: KindChat, Body: "hello"}, KindRepro, ruleTaskPriority, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kind, priority, worth := (RuleRouterAgent{}).planFor(tc.ev)
+			if worth != tc.worth || kind != tc.wantKind || priority != tc.wantPrio {
+				t.Fatalf("planFor = (%q, %d, %v), want (%q, %d, %v)",
+					kind, priority, worth, tc.wantKind, tc.wantPrio, tc.worth)
+			}
+		})
+	}
+}
+
+// TestRouterStageTwoCanRefuseWork: passing stage 1 does not guarantee a task.
+// The callback event is delivered, and a decision to dispatch nothing is a
+// success (no error, no phantom dedupe entry).
+func TestRouterStageTwoCanRefuseWork(t *testing.T) {
+	dispatcher := &fakeDispatcher{}
+	rt := New(RouterOptions{Dispatcher: dispatcher, Context: NewSharedContext()})
+
+	handled, err := rt.Handle(context.Background(), ChannelEvent{
+		ID: "cb-refuse", Channel: "callback", Kind: KindCallback,
+	})
+	if err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if len(handled.TaskIDs) != 0 || len(dispatcher.recorded()) != 0 {
+		t.Fatal("stage 2 dispatched a task for a callback event")
+	}
+	if !rt.Context().IsDuplicate("cb-refuse") {
+		t.Fatal("the callback was not deduplicated")
+	}
+}
+
+// TestStageTwoRefusesUnaddressedChat: with handles configured, a chat message
+// that neither names the agent nor asks for anything is not work. Without this
+// branch stage 2 could only re-rank, never decide — the "two-stage" intake would
+// be one stage with a comment.
+func TestStageTwoRefusesUnaddressedChat(t *testing.T) {
+	agent := RuleRouterAgent{MentionNames: []string{"vetta"}}
+	if _, _, worth := agent.planFor(ChannelEvent{Kind: KindChat, Channel: "im", Body: "hello everyone"}); worth {
+		t.Fatal("stage 2 dispatched an unaddressed chat message")
+	}
+	kind, _, worth := agent.planFor(ChannelEvent{Kind: KindChat, Channel: "im", Body: "@vetta 帮我看看这个"})
+	if !worth || kind != KindRepro {
+		t.Fatalf("addressed chat = (%q, %v), want an addressed repro task", kind, worth)
+	}
+	// A structural kind never depends on wording.
+	if _, _, worth := agent.planFor(ChannelEvent{Kind: KindCI}); !worth {
+		t.Fatal("stage 2 refused a CI outcome")
+	}
+}
+
+// TestRuleFilterAdmitsMentionWithoutConfiguredHandles: the default deployment has
+// no mention_names, and an explicit "@bot" there must still count. Treating
+// "no configured names" as "nobody can address us" silently drops the one class
+// of message that is certainly meant for the agent.
+func TestRuleFilterAdmitsMentionWithoutConfiguredHandles(t *testing.T) {
+	verdict, err := (RuleFilter{}).Screen(context.Background(), ChannelEvent{
+		Channel: "im", Body: "@assistant 把这个 CSV 转成 JSON",
+	})
+	if err != nil {
+		t.Fatalf("Screen: %v", err)
+	}
+	if !verdict.Relevant {
+		t.Fatalf("an @ mention was dropped with no handles configured: %+v", verdict)
+	}
+}
+
+// TestRuleFilterAdmitsStructuralKinds: a successful pipeline or deployment is a
+// signal by type. Dropping it on "no keyword" is how a workflow notification
+// disappears.
+func TestRuleFilterAdmitsStructuralKinds(t *testing.T) {
+	for _, ev := range []ChannelEvent{
+		{Channel: "github", Metadata: map[string]string{"github_event": "deployment_status"}, Body: "deployed to prod"},
+		{Channel: "github", Metadata: map[string]string{"github_event": "workflow_run"}, Body: "completed"},
+	} {
+		verdict, err := (RuleFilter{}).Screen(context.Background(), ev)
+		if err != nil {
+			t.Fatalf("Screen: %v", err)
+		}
+		if !verdict.Relevant {
+			t.Fatalf("structural event was screened out: %+v", verdict)
+		}
 	}
 }
