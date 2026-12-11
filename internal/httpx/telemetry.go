@@ -406,13 +406,13 @@ func spanItem(span store.Span) dto.SpanItem {
 
 // messageUsage attaches each assistant message's usage in one query. Messages
 // without recorded calls (user turns, interrupted turns) stay empty.
-func (h *handler) messageUsage(ctx context.Context, messages []store.Message) map[string]dto.UsageCost {
+func (h *handler) messageUsage(ctx context.Context, messages []conversation.Message) map[string]dto.UsageCost {
 	if h.telemetry == nil {
 		return nil
 	}
 	ids := make([]string, 0, len(messages))
 	for _, message := range messages {
-		if message.Role == store.RoleAssistant {
+		if message.Role == conversation.RoleAssistant {
 			ids = append(ids, message.ID)
 		}
 	}

@@ -7,8 +7,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"eino-agent/internal/conversation"
 	"eino-agent/internal/dto"
-	"eino-agent/internal/store"
 )
 
 const (
@@ -53,7 +53,7 @@ func (h *handler) getSession(c *gin.Context) {
 		h.sessionFailure(c, "get session", err)
 		return
 	}
-	c.JSON(http.StatusOK, dto.OK(sessionItem(*session), traceID(c)))
+	c.JSON(http.StatusOK, dto.OK(sessionItem(session), traceID(c)))
 }
 
 func (h *handler) listMessages(c *gin.Context) {
@@ -85,7 +85,7 @@ func (h *handler) listMessages(c *gin.Context) {
 			CreatedAt:    message.CreatedAt,
 		}
 		// Only assistant messages carry usage; a user turn has no model calls.
-		if recorded, ok := usage[message.ID]; ok && message.Role == store.RoleAssistant {
+		if recorded, ok := usage[message.ID]; ok && message.Role == conversation.RoleAssistant {
 			usageValue, cost := recorded.Usage, recorded.Cost
 			item.Usage = &usageValue
 			item.Cost = &cost
@@ -145,7 +145,7 @@ func parsePage(c *gin.Context, defaultLimit, maxLimit int) (int, int, bool) {
 	return limit, offset, true
 }
 
-func sessionItem(session store.Session) dto.SessionItem {
+func sessionItem(session conversation.Session) dto.SessionItem {
 	return dto.SessionItem{
 		ID:          session.ID,
 		Title:       session.Title,

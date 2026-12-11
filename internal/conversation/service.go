@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cloudwego/eino/schema"
 	"github.com/google/uuid"
@@ -900,40 +901,103 @@ func (s *Service) Resume(ctx context.Context, input ResumeInput, emit StreamSink
 	return nil
 }
 
+// Session is the conversation-layer view of a persisted session. It carries
+// only the fields callers outside this package need; store-layer ORM details
+// (gorm.DeletedAt, table annotations) stay inside the store package.
+type Session struct {
+	ID          string
+	UserID      string
+	Title       string
+	ProjectPath string
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+// Message is the conversation-layer view of a persisted message.
+// Role constants mirror store.Role so callers outside this package never
+// need to import the store layer just to compare message roles.
+const (
+	RoleUser      = string(store.RoleUser)
+	RoleAssistant = string(store.RoleAssistant)
+)
+
+type Message struct {
+	ID           string
+	SessionID    string
+	Role         string // "user" or "assistant"
+	Content      string
+	RenderEvents string
+	CreatedAt    time.Time
+}
+
 // SessionPage is one page of a user's sessions.
 type SessionPage struct {
-	Items      []store.Session
+	Items      []Session
 	HasMore    bool
 	NextOffset int
 }
 
 // MessagePage is one page of a session's messages.
 type MessagePage struct {
-	Items      []store.Message
+	Items      []Message
 	HasMore    bool
 	NextOffset int
 }
 
+func sessionFromStore(s *store.Session) Session {
+	return Session{
+		ID:          s.ID,
+		UserID:      s.UserID,
+		Title:       s.Title,
+		ProjectPath: s.ProjectPath,
+		CreatedAt:   s.CreatedAt,
+		UpdatedAt:   s.UpdatedAt,
+	}
+}
+
+func messageFromStore(m store.Message) Message {
+	return Message{
+		ID:           m.ID,
+		SessionID:    m.SessionID,
+		Role:         string(m.Role),
+		Content:      m.Content,
+		RenderEvents: m.RenderEvents,
+		CreatedAt:    m.CreatedAt,
+	}
+}
+
 func (s *Service) ListSessions(ctx context.Context, userID string, limit, offset int) (SessionPage, error) {
 	userID = defaultUserID(userID)
-	items, hasMore, err := s.store.ListSessionsPage(ctx, userID, limit, offset)
+	storeItems, hasMore, err := s.store.ListSessionsPage(ctx, userID, limit, offset)
 	if err != nil {
 		return SessionPage{}, err
+	}
+	items := make([]Session, len(storeItems))
+	for i := range storeItems {
+		items[i] = sessionFromStore(&storeItems[i])
 	}
 	return SessionPage{Items: items, HasMore: hasMore, NextOffset: offset + len(items)}, nil
 }
 
-func (s *Service) GetSession(ctx context.Context, userID, id string) (*store.Session, error) {
-	return s.ownedSession(ctx, defaultUserID(userID), id)
+func (s *Service) GetSession(ctx context.Context, userID, id string) (Session, error) {
+	session, err := s.ownedSession(ctx, defaultUserID(userID), id)
+	if err != nil {
+		return Session{}, err
+	}
+	return sessionFromStore(session), nil
 }
 
 func (s *Service) ListMessages(ctx context.Context, userID, id string, limit, offset int) (MessagePage, error) {
 	if _, err := s.ownedSession(ctx, defaultUserID(userID), id); err != nil {
 		return MessagePage{}, err
 	}
-	items, hasMore, err := s.store.ListMessagesPage(ctx, id, limit, offset)
+	storeItems, hasMore, err := s.store.ListMessagesPage(ctx, id, limit, offset)
 	if err != nil {
 		return MessagePage{}, err
+	}
+	items := make([]Message, len(storeItems))
+	for i, m := range storeItems {
+		items[i] = messageFromStore(m)
 	}
 	return MessagePage{Items: items, HasMore: hasMore, NextOffset: offset + len(items)}, nil
 }
