@@ -32,6 +32,12 @@ type Options struct {
 	// ModelFailoverConfig; nil leaves that layer off.
 	ModelRetry    *adk.ModelRetryConfig
 	ModelFailover *adk.ModelFailoverConfig[*schema.Message]
+	// SubAgentInstruction overrides the guidance appended when sub-agents are
+	// present. The built-in text names this service's three interactive
+	// sub-agents, so a caller that brings its own (the background workers) must
+	// supply guidance that matches its actual toolset instead of inheriting
+	// routing advice for tools it does not have.
+	SubAgentInstruction string
 }
 
 // ErrInterrupted reports that the run stopped for a user approval decision.
@@ -67,6 +73,16 @@ const subAgentInstruction = "\n\n可用子 Agent：repo_analyzer（整体分析�
 	"当用户要求数据统计、用量/成本分析或数据库报表时，必须调用 db_report；" +
 	"简单问题或单个只读工具能解决时可以直接处理。不要用零散工具调用替代整体仓库分析。" +
 	"子 Agent 的最终回答会直接返回给用户。"
+
+// subAgentGuidance picks the paragraph appended when sub-agents are present: a
+// caller-supplied override wins, otherwise the built-in routing advice for this
+// service's interactive sub-agents applies.
+func subAgentGuidance(override string) string {
+	if strings.TrimSpace(override) != "" {
+		return override
+	}
+	return subAgentInstruction
+}
 
 // New builds the main agent around an injected chat model. Tests supply a fake
 // model; production supplies the DeepSeek-backed OpenAI-compatible model.
@@ -136,7 +152,7 @@ func NewWithSubAgentsAndOptions(ctx context.Context, chatModel model.BaseModel[*
 		instruction = strings.TrimSpace(instruction) + terminalInstruction
 	}
 	if len(subAgents) > 0 {
-		instruction = strings.TrimSpace(instruction) + subAgentInstruction
+		instruction = strings.TrimSpace(instruction) + subAgentGuidance(options.SubAgentInstruction)
 	}
 
 	config := &adk.ChatModelAgentConfig{
