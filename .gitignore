@@ -56,3 +56,6 @@ ehthumbs.db
 *.log
 npm-debug.log*
 .scratch/
+
+# Understand-Anything generated artifacts
+.ua/
